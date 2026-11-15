@@ -15,19 +15,11 @@ pub fn visible_span_ns(width_px: f64, ns_per_pixel: u64, m: u32) -> f64 {
     f64::from(m.clamp(4, 63)) * live_span_ns(width_px, ns_per_pixel) / 4.0
 }
 
-/// Index of the first point with timestamp ≥ `shown − m·S/4`.
-pub fn first_visible_index(timestamps: impl Fn(usize) -> u64, len: usize, shown: u64, span_ns: f64) -> usize {
+/// Oldest timestamp inside the visible window, `shown − m·S/4` rounded up; points at or after it are
+/// drawn (with `Series::first_at_or_after`).
+pub fn oldest_visible_ns(shown: u64, span_ns: f64) -> u64 {
     let oldest = shown as f64 - span_ns;
-    let (mut lo, mut hi) = (0usize, len);
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        if (timestamps(mid) as f64) < oldest {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    lo
+    if oldest <= 0.0 { 0 } else { oldest.ceil() as u64 }
 }
 
 /// Ratio `r` solving `1 + r + r² + r³ = m`, by bisection on [0, m].
@@ -238,10 +230,18 @@ mod tests {
     }
 
     #[test]
-    fn first_visible_binary_search() {
-        let ts = [10u64, 20, 30, 40, 50];
-        assert_eq!(first_visible_index(|i| ts[i], ts.len(), 50, 25.0), 2);
-        assert_eq!(first_visible_index(|i| ts[i], ts.len(), 50, 100.0), 0);
-        assert_eq!(first_visible_index(|i| ts[i], ts.len(), 50, 0.0), 4);
+    fn oldest_visible_matches_first_at_or_after() {
+        use insider_core::history::{Point, Series};
+        let mut s = Series::new(u64::MAX);
+        for t in [10u64, 20, 30, 40, 50] {
+            s.push(Point::value(t, 1.0));
+        }
+        let first = |shown, span| s.first_at_or_after(oldest_visible_ns(shown, span));
+        assert_eq!(first(50, 25.0), 2);
+        assert_eq!(first(50, 100.0), 0);
+        assert_eq!(first(50, 0.0), 4);
+        assert_eq!(first(50, 29.5), 2);
+        assert_eq!(first(50, 30.0), 1);
+        assert_eq!(oldest_visible_ns(10, 20.0), 0);
     }
 }

@@ -25,7 +25,7 @@ pub fn read() -> Load {
     };
     Load {
         load1: at(0),
-        // getloadavg gives them, so they are filled
+        // getloadavg also gives the 5 and 15 minute averages
         load5: at(1),
         load15: at(2),
         ..Load::default()

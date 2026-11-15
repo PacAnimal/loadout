@@ -1,5 +1,7 @@
 //! tiny-skia rasteriser producing straight RGBA8 buffers.
 
+use std::collections::VecDeque;
+
 use tiny_skia::{
     BlendMode, FillRule, GradientStop, IntSize, LineCap, LineJoin, LinearGradient, Mask, Paint, PathBuilder, Pixmap,
     PixmapPaint, Point, SpreadMode, Stroke, StrokeDash, Transform,
@@ -11,7 +13,7 @@ use crate::meter::{
     VFD_EDGE_INSET, VFD_EDGE_WIDTH, VFD_GLOSS_STOPS, VFD_HALO_PASSES, VFD_RADIUS, lit_count, skin_halo_alpha,
     vfd_halo_alpha,
 };
-use crate::path::{AxisRange, GraphGeometry, GraphPoint, PathCmd, PlotRect, build_series_path};
+use crate::path::{AxisRange, GraphGeometry, PathCmd, PlotRect, Point as HistPoint, build_series_path};
 use crate::timex::TimeMap;
 
 /// Straight (non-premultiplied) RGBA8 image, rows top to bottom.
@@ -79,7 +81,7 @@ impl Default for DownwardBloom {
 /// One series of a graph.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SeriesSpec<'a> {
-    pub points: &'a [GraphPoint],
+    pub points: &'a VecDeque<HistPoint>,
     pub range: AxisRange,
     /// Overrides the palette series colour.
     pub color: Option<Rgba>,
@@ -96,7 +98,7 @@ pub struct SeriesSpec<'a> {
 }
 
 impl<'a> SeriesSpec<'a> {
-    pub fn new(points: &'a [GraphPoint], range: AxisRange) -> Self {
+    pub fn new(points: &'a VecDeque<HistPoint>, range: AxisRange) -> Self {
         Self {
             points,
             range,
@@ -887,9 +889,9 @@ mod tests {
         u32::from(p[0]) + u32::from(p[1]) + u32::from(p[2])
     }
 
-    fn flat_series(v: f64, n: u64, shown: u64) -> Vec<GraphPoint> {
+    fn flat_series(v: f64, n: u64, shown: u64) -> VecDeque<HistPoint> {
         (0..n)
-            .map(|i| GraphPoint::new(shown - (n - 1 - i) * 10 * NPP, v))
+            .map(|i| HistPoint::value(shown - (n - 1 - i) * 10 * NPP, v))
             .collect()
     }
 
@@ -973,8 +975,8 @@ mod tests {
         // shown lags the newest points: they have negative age and map right of the plot
         let pal = Palette::phosphor();
         let shown = 1000 * NPP;
-        let pts: Vec<_> = (0..40u64)
-            .map(|i| GraphPoint::new(shown - 200 * NPP + i * 10 * NPP, 50.0))
+        let pts: VecDeque<_> = (0..40u64)
+            .map(|i| HistPoint::value(shown - 200 * NPP + i * 10 * NPP, 50.0))
             .collect();
         let mut spec = bare_spec(shown);
         spec.padding = 10.0;

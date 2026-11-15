@@ -1,50 +1,11 @@
 //! Plot model, axis ranges and path construction.
 
+use std::collections::VecDeque;
+
+pub use insider_core::history::Point;
+
 use crate::meter::Rect;
 use crate::timex::TimeMap;
-
-/// One history point.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct GraphPoint {
-    pub timestamp_ns: u64,
-    pub value: f64,
-    pub has_value: bool,
-    /// Ends the current line run.
-    pub brk: bool,
-}
-
-impl GraphPoint {
-    pub fn new(timestamp_ns: u64, value: f64) -> Self {
-        Self {
-            timestamp_ns,
-            value,
-            has_value: true,
-            brk: false,
-        }
-    }
-
-    pub fn missing(timestamp_ns: u64) -> Self {
-        Self {
-            timestamp_ns,
-            value: 0.0,
-            has_value: false,
-            brk: false,
-        }
-    }
-
-    pub fn gap(timestamp_ns: u64) -> Self {
-        Self {
-            timestamp_ns,
-            value: 0.0,
-            has_value: false,
-            brk: true,
-        }
-    }
-
-    fn is_drawable(&self) -> bool {
-        self.has_value && !self.brk && self.value.is_finite()
-    }
-}
 
 /// Plot rectangle in device-independent px.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -171,7 +132,7 @@ pub fn memory_range(values: impl IntoIterator<Item = f64>, total_bytes: Option<f
 /// [`memory_range`] over the points inside the graph's visible window `[shown − m·S/4, shown]`.
 /// `points` are used-% history points.
 pub fn memory_range_for(
-    points: &[GraphPoint],
+    points: &VecDeque<Point>,
     geo: &GraphGeometry,
     total_bytes: Option<f64>,
     fixed: bool,
@@ -182,14 +143,6 @@ pub fn memory_range_for(
         .filter(|p| p.is_drawable() && p.timestamp_ns <= geo.shown_ns && p.timestamp_ns as f64 >= oldest)
         .map(|p| p.value);
     memory_range(values, total_bytes, fixed)
-}
-
-/// Network scale in B/s: `max(65 536, previous, current, peak)`.
-pub fn network_scale(previous: f64, current: f64, peak: f64) -> f64 {
-    [previous, current, peak]
-        .into_iter()
-        .filter(|v| v.is_finite())
-        .fold(65_536.0, f64::max)
 }
 
 /// Framework-neutral path command.
@@ -246,17 +199,19 @@ pub struct SeriesPath {
 }
 
 /// Builds one series path. Empty when nothing is drawn.
-pub fn build_series_path(points: &[GraphPoint], range: AxisRange, geo: &GraphGeometry) -> SeriesPath {
+pub fn build_series_path(points: &VecDeque<Point>, range: AxisRange, geo: &GraphGeometry) -> SeriesPath {
     if !geo.is_drawable() || !range.is_drawable() || points.len() < 2 {
         return SeriesPath::default();
     }
     let map = geo.time_map();
     let live = geo.live_span_ns();
     let span = geo.visible_span_ns();
-    let start = crate::timex::first_visible_index(|i| points[i].timestamp_ns, points.len(), geo.shown_ns, span);
+    let oldest = crate::timex::oldest_visible_ns(geo.shown_ns, span);
+    // same rule as insider_core::history::Series::first_at_or_after
+    let start = points.partition_point(|p| p.timestamp_ns < oldest);
     let mut out = SeriesPath::default();
     let mut run: Vec<(f64, f64)> = Vec::new();
-    for p in &points[start..] {
+    for p in points.range(start..) {
         if !p.is_drawable() {
             flush_run(&mut run, geo.smooth, &mut out);
             continue;
@@ -394,12 +349,12 @@ mod tests {
         }
     }
 
-    fn pts(vals: &[f64]) -> Vec<GraphPoint> {
+    fn pts(vals: &[f64]) -> VecDeque<Point> {
         // one point per 10 px ending at the right edge
         let n = vals.len() as u64;
         vals.iter()
             .enumerate()
-            .map(|(i, &v)| GraphPoint::new((100 - (n - 1 - i as u64) * 10) * NPP, v))
+            .map(|(i, &v)| Point::value((100 - (n - 1 - i as u64) * 10) * NPP, v))
             .collect()
     }
 
@@ -434,7 +389,7 @@ mod tests {
         let mut g = geo(true);
         g.plot.h = -1.0;
         assert!(build_series_path(&p, r, &g).cmds.is_empty());
-        assert!(build_series_path(&p[..1], r, &geo(true)).cmds.is_empty());
+        assert!(build_series_path(&pts(&[10.0]), r, &geo(true)).cmds.is_empty());
         assert!(
             build_series_path(&p, AxisRange::new(5.0, 5.0), &geo(true))
                 .cmds
@@ -553,12 +508,9 @@ mod tests {
     }
 
     #[test]
-    fn throughput_and_network() {
+    fn throughput() {
         assert_eq!(throughput_range(0.0, 0.0).max, 1.0);
         assert!((throughput_range(100.0, 200.0).max - 230.0).abs() < 1e-9);
-        assert_eq!(network_scale(0.0, 10.0, 20.0), 65_536.0);
-        assert_eq!(network_scale(70_000.0, 10.0, 20.0), 70_000.0);
-        assert_eq!(network_scale(0.0, 1e6, 20.0), 1e6);
     }
 
     #[test]
@@ -628,13 +580,17 @@ mod tests {
         // plot 100 px, 1 ms/px, uncompressed -> window [0, 100 ms]
         let mut g = geo(true);
         g.shown_ns = 200 * NPP;
-        let p = vec![
-            GraphPoint::new(50 * NPP, 10.0),
-            GraphPoint::new(150 * NPP, 50.0),
-            GraphPoint::new(200 * NPP, 52.0),
-            GraphPoint::missing(200 * NPP),
-            GraphPoint::new(250 * NPP, 90.0),
-        ];
+        let missing = Point {
+            has_value: false,
+            ..Point::value(200 * NPP, 0.0)
+        };
+        let p = VecDeque::from([
+            Point::value(50 * NPP, 10.0),
+            Point::value(150 * NPP, 50.0),
+            Point::value(200 * NPP, 52.0),
+            missing,
+            Point::value(250 * NPP, 90.0),
+        ]);
         let r = memory_range_for(&p, &g, Some(16.0 * gib), false);
         assert_eq!(r, memory_range([50.0, 52.0], Some(16.0 * gib), false));
     }
@@ -650,8 +606,8 @@ mod tests {
     #[test]
     fn only_visible_points_are_walked() {
         let mut p = pts(&[10.0, 20.0, 30.0]);
-        p.insert(0, GraphPoint::new(0, 99.0));
-        p.insert(1, GraphPoint::new(NPP / 2, 99.0));
+        p.push_front(Point::value(NPP / 2, 99.0));
+        p.push_front(Point::value(0, 99.0));
         // 50 px wide -> visible span 50 ms, oldest visible at 50 ms
         let mut g = geo(false);
         g.plot.w = 50.0;

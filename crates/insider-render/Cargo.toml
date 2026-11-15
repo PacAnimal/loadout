@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+insider-core = { version = "0.1.0", path = "../insider-core" }
 tiny-skia = "0.12.0"
 
 [lints]

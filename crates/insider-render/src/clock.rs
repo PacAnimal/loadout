@@ -4,70 +4,18 @@ const NS_PER_MS: u64 = 1_000_000;
 const SNAP_GAP_NS: u64 = 8_000_000_000;
 const RECENT_SAMPLES: usize = 4;
 
-/// Sample clock speed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum UpdateSpeed {
-    /// "Fast", 250 ms.
-    High,
-    /// "High", 500 ms (default).
-    #[default]
-    Medium,
-    /// "Normal", 1000 ms.
-    Normal,
-    /// "Slow", 2000 ms.
-    Slow,
-    /// "Paused", no timed samples.
-    Paused,
+use insider_core::engine::UpdateSpeed;
+
+/// Sample interval in ns; `None` when paused.
+pub fn sample_interval_ns(speed: UpdateSpeed) -> Option<u64> {
+    speed
+        .interval()
+        .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
 }
 
-impl UpdateSpeed {
-    /// Parses the stored settings token; unknown tokens keep the default.
-    pub fn from_token(token: &str) -> Self {
-        match token {
-            "high" => Self::High,
-            "medium" => Self::Medium,
-            "normal" => Self::Normal,
-            "slow" => Self::Slow,
-            "paused" => Self::Paused,
-            _ => Self::default(),
-        }
-    }
-
-    pub fn token(self) -> &'static str {
-        match self {
-            Self::High => "high",
-            Self::Medium => "medium",
-            Self::Normal => "normal",
-            Self::Slow => "slow",
-            Self::Paused => "paused",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::High => "Fast",
-            Self::Medium => "High",
-            Self::Normal => "Normal",
-            Self::Slow => "Slow",
-            Self::Paused => "Paused",
-        }
-    }
-
-    /// Sample interval in ns; `None` when paused.
-    pub fn sample_interval_ns(self) -> Option<u64> {
-        match self {
-            Self::High => Some(250 * NS_PER_MS),
-            Self::Medium => Some(500 * NS_PER_MS),
-            Self::Normal => Some(1000 * NS_PER_MS),
-            Self::Slow => Some(2000 * NS_PER_MS),
-            Self::Paused => None,
-        }
-    }
-
-    /// Interval used for graph geometry: a paused graph uses the `normal` interval.
-    pub fn graph_interval_ns(self) -> u64 {
-        self.sample_interval_ns().unwrap_or(1000 * NS_PER_MS)
-    }
+/// `T` for graph geometry: a paused graph uses the `normal` interval.
+pub fn graph_interval_ns(speed: UpdateSpeed) -> u64 {
+    sample_interval_ns(speed).unwrap_or(1000 * NS_PER_MS)
 }
 
 /// Normalises a stored `visualFrameRate`: 0, 15, 30, 60; anything else is 60.
@@ -290,10 +238,12 @@ mod tests {
 
     #[test]
     fn update_speed_intervals_and_tokens() {
-        assert_eq!(UpdateSpeed::High.sample_interval_ns(), Some(250 * MS));
+        assert_eq!(sample_interval_ns(UpdateSpeed::High), Some(250 * MS));
+        assert_eq!(sample_interval_ns(UpdateSpeed::Paused), None);
         assert_eq!(UpdateSpeed::Medium.label(), "High");
-        assert_eq!(UpdateSpeed::Paused.graph_interval_ns(), S);
-        assert_eq!(UpdateSpeed::from_token("bogus"), UpdateSpeed::Medium);
+        assert_eq!(graph_interval_ns(UpdateSpeed::Paused), S);
+        assert_eq!(graph_interval_ns(UpdateSpeed::Slow), 2 * S);
+        assert_eq!(UpdateSpeed::from_key("bogus"), None);
         assert_eq!(visual_frame_rate(45), 60);
         assert_eq!(visual_frame_rate(0), 0);
     }

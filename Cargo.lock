@@ -644,6 +644,7 @@ dependencies = [
 name = "insider-render"
 version = "0.1.0"
 dependencies = [
+ "insider-core",
  "tiny-skia",
 ]
 
