@@ -1,14 +1,12 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
-}
+//! Terminal layer for insider: capability detection, Kitty protocols, a raw input parser and fallbacks.
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+pub mod caps;
+pub mod graphics;
+pub mod input;
+pub mod keyboard;
+pub mod mouse;
+pub mod term;
+pub mod tty;
 
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
-    }
-}
+pub use caps::{Caps, Detected, Env, detect};
+pub use input::{Event, KeyCode, KeyEvent, KeyKind, Modifiers, MouseButton, MouseEvent, MouseKind, Parser, Reply};

@@ -1,14 +1,21 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
-}
+//! Platform providers. macOS has a real provider; other platforms report `not_supported`.
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+#[cfg(target_os = "macos")]
+mod macos;
 
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
+#[cfg(target_os = "macos")]
+pub use macos::MacProvider;
+
+use insider_core::provider::Provider;
+
+/// The provider for the platform this was built for.
+pub fn default_provider() -> Box<dyn Provider> {
+    #[cfg(target_os = "macos")]
+    {
+        Box::new(MacProvider::new())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Box::new(insider_core::provider::NullProvider)
     }
 }

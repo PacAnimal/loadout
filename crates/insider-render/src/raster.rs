@@ -1,0 +1,1259 @@
+//! tiny-skia rasteriser producing straight RGBA8 buffers.
+
+use tiny_skia::{
+    BlendMode, FillRule, GradientStop, IntSize, LineCap, LineJoin, LinearGradient, Mask, Paint, PathBuilder, Pixmap,
+    PixmapPaint, Point, SpreadMode, Stroke, StrokeDash, Transform,
+};
+
+use crate::color::{Palette, Rgba, skin_positional, vfd_positional};
+use crate::meter::{
+    CELL_RADIUS, GROUND_INSET, GROUND_RADIUS, Orientation, Rect, SKIN_HALO_OUTSET, SKIN_HALO_RADIUS, SegmentLayout,
+    VFD_EDGE_INSET, VFD_EDGE_WIDTH, VFD_GLOSS_STOPS, VFD_HALO_PASSES, VFD_RADIUS, lit_count, skin_halo_alpha,
+    vfd_halo_alpha,
+};
+use crate::path::{AxisRange, GraphGeometry, GraphPoint, PathCmd, PlotRect, build_series_path};
+use crate::timex::TimeMap;
+
+/// Straight (non-premultiplied) RGBA8 image, rows top to bottom.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RgbaImage {
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<u8>,
+}
+
+impl RgbaImage {
+    /// Pixel at (x, y); `None` outside the image or past the end of a short buffer.
+    pub fn pixel(&self, x: u32, y: u32) -> Option<[u8; 4]> {
+        if x >= self.width || y >= self.height {
+            return None;
+        }
+        let i = (y as usize)
+            .checked_mul(self.width as usize)?
+            .checked_add(x as usize)?
+            .checked_mul(4)?;
+        let p = self.data.get(i..i.checked_add(4)?)?;
+        Some([p[0], p[1], p[2], p[3]])
+    }
+
+    /// True when every alpha byte is 255, so the image can be sent as RGB (Kitty f=24).
+    pub fn is_opaque(&self) -> bool {
+        self.data.as_chunks::<4>().0.iter().all(|p| p[3] == 255)
+    }
+
+    /// Takes the pixmap's buffer, demultiplied in place.
+    fn store(&mut self, p: Pixmap) {
+        self.width = p.width();
+        self.height = p.height();
+        self.data = p.take_demultiplied();
+    }
+
+    fn clear(&mut self) {
+        self.width = 0;
+        self.height = 0;
+        self.data.clear();
+    }
+}
+
+/// Downward bloom line drawn instead of the plain glow underlay (kernel-time series in CPU graphs).
+/// Defaults are tuned by eye.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DownwardBloom {
+    /// Downward offset in px.
+    pub dy: f32,
+    pub strength: f32,
+    /// Blur radius in px.
+    pub blur: f32,
+}
+
+impl Default for DownwardBloom {
+    fn default() -> Self {
+        Self {
+            dy: 1.5,
+            strength: 0.5,
+            blur: 3.0,
+        }
+    }
+}
+
+/// One series of a graph.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SeriesSpec<'a> {
+    pub points: &'a [GraphPoint],
+    pub range: AxisRange,
+    /// Overrides the palette series colour.
+    pub color: Option<Rgba>,
+    /// Overrides the palette glow colour.
+    pub glow_color: Option<Rgba>,
+    /// Glow strength g of this graph style; 0 disables the underlay.
+    pub glow_strength: f32,
+    /// `dashedSummaryGraphLines`.
+    pub dashed: bool,
+    /// Draw the end-of-line marker.
+    pub marker: bool,
+    /// Opt-in downward bloom line instead of the plain glow underlay.
+    pub downward_bloom: Option<DownwardBloom>,
+}
+
+impl<'a> SeriesSpec<'a> {
+    pub fn new(points: &'a [GraphPoint], range: AxisRange) -> Self {
+        Self {
+            points,
+            range,
+            color: None,
+            glow_color: None,
+            glow_strength: 1.0,
+            dashed: false,
+            marker: true,
+            downward_bloom: None,
+        }
+    }
+}
+
+/// A whole graph image. The plot covers the image (in device-independent px) minus `padding`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GraphSpec<'a> {
+    pub series: Vec<SeriesSpec<'a>>,
+    pub shown_ns: u64,
+    pub ns_per_pixel: u64,
+    /// History multiplier m (4 = uncompressed); clamped to 4–63.
+    pub multiplier: u32,
+    pub smooth: bool,
+    /// Bloom multiplier b.
+    pub bloom: f32,
+    pub show_grid: bool,
+    pub show_frame: bool,
+    /// Inset of the plot from the image edge, device-independent px.
+    pub padding: f32,
+}
+
+impl<'a> GraphSpec<'a> {
+    pub fn new(shown_ns: u64, ns_per_pixel: u64) -> Self {
+        Self {
+            series: Vec::new(),
+            shown_ns,
+            ns_per_pixel,
+            multiplier: 4,
+            smooth: true,
+            bloom: 0.6,
+            show_grid: true,
+            show_frame: true,
+            padding: 0.0,
+        }
+    }
+
+    /// Plot rect for an image of this size, device-independent px.
+    pub fn plot_rect(&self, width_px: u32, height_px: u32, scale: f32) -> PlotRect {
+        let scale = f64::from(sane_scale(scale));
+        let pad = if self.padding.is_finite() {
+            f64::from(self.padding.max(0.0))
+        } else {
+            0.0
+        };
+        PlotRect::new(
+            pad,
+            pad,
+            f64::from(width_px) / scale - 2.0 * pad,
+            f64::from(height_px) / scale - 2.0 * pad,
+        )
+    }
+
+    /// Path geometry shared by every series of this graph for an image of this size.
+    pub fn geometry(&self, width_px: u32, height_px: u32, scale: f32) -> GraphGeometry {
+        GraphGeometry {
+            plot: self.plot_rect(width_px, height_px, scale),
+            shown_ns: self.shown_ns,
+            ns_per_pixel: self.ns_per_pixel,
+            multiplier: self.multiplier.clamp(4, 63),
+            smooth: self.smooth,
+        }
+    }
+}
+
+fn sane_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 { scale } else { 1.0 }
+}
+
+fn color(c: Rgba) -> tiny_skia::Color {
+    let ch = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+    tiny_skia::Color::from_rgba(ch(c.r), ch(c.g), ch(c.b), ch(c.a)).unwrap_or(tiny_skia::Color::BLACK)
+}
+
+fn paint(c: Rgba, blend: BlendMode) -> Paint<'static> {
+    let mut p = Paint::default();
+    p.set_color(color(c));
+    p.blend_mode = blend;
+    p.anti_alias = true;
+    p
+}
+
+fn to_skia_path(cmds: &[PathCmd]) -> Option<tiny_skia::Path> {
+    let mut pb = PathBuilder::new();
+    for c in cmds {
+        match *c {
+            PathCmd::MoveTo(x, y) => pb.move_to(x as f32, y as f32),
+            PathCmd::LineTo(x, y) => pb.line_to(x as f32, y as f32),
+            PathCmd::CubicTo { c1, c2, to } => pb.cubic_to(
+                c1.0 as f32,
+                c1.1 as f32,
+                c2.0 as f32,
+                c2.1 as f32,
+                to.0 as f32,
+                to.1 as f32,
+            ),
+        }
+    }
+    pb.finish()
+}
+
+fn round_rect(r: Rect, radius: f32) -> Option<tiny_skia::Path> {
+    if r.w.is_nan() || r.h.is_nan() || r.w <= 0.0 || r.h <= 0.0 {
+        return None;
+    }
+    let rad = radius.min(r.w / 2.0).min(r.h / 2.0).max(0.0);
+    let k = rad * 0.552_284_8;
+    let (l, t, rt, b) = (r.x, r.y, r.x + r.w, r.y + r.h);
+    let mut pb = PathBuilder::new();
+    pb.move_to(l + rad, t);
+    pb.line_to(rt - rad, t);
+    pb.cubic_to(rt - rad + k, t, rt, t + rad - k, rt, t + rad);
+    pb.line_to(rt, b - rad);
+    pb.cubic_to(rt, b - rad + k, rt - rad + k, b, rt - rad, b);
+    pb.line_to(l + rad, b);
+    pb.cubic_to(l + rad - k, b, l, b - rad + k, l, b - rad);
+    pb.line_to(l, t + rad);
+    pb.cubic_to(l, t + rad - k, l + rad - k, t, l + rad, t);
+    pb.close();
+    pb.finish()
+}
+
+fn line_path(x0: f32, y0: f32, x1: f32, y1: f32) -> Option<tiny_skia::Path> {
+    let mut pb = PathBuilder::new();
+    pb.move_to(x0, y0);
+    pb.line_to(x1, y1);
+    pb.finish()
+}
+
+/// Odd box widths for three passes approximating a Gaussian with standard deviation `sigma`:
+/// ideal width `sqrt(12σ²/3 + 1)`, the first `m` passes at the lower odd width, the rest 2 wider.
+pub fn gaussian_box_sizes(sigma: f32) -> [usize; 3] {
+    const N: f32 = 3.0;
+    if !sigma.is_finite() || sigma <= 0.0 {
+        return [1, 1, 1];
+    }
+    let s2 = sigma * sigma;
+    let ideal = (12.0 * s2 / N + 1.0).sqrt();
+    let mut wl = (ideal.floor() as usize).max(1);
+    if wl.is_multiple_of(2) {
+        wl -= 1;
+    }
+    let wlf = wl as f32;
+    let m = ((12.0 * s2 - N * wlf * wlf - 4.0 * N * wlf - 3.0 * N) / (-4.0 * wlf - 4.0)).round();
+    let m = m.clamp(0.0, N) as usize;
+    [0, 1, 2].map(|i| if i < m { wl } else { wl + 2 })
+}
+
+/// Gaussian blur approximation with σ = `sigma_px`, on premultiplied data.
+fn blur(pixmap: &mut Pixmap, sigma_px: f32) {
+    let (w, h) = (pixmap.width() as usize, pixmap.height() as usize);
+    let data = pixmap.data_mut();
+    let mut tmp = vec![0u8; data.len()];
+    for size in gaussian_box_sizes(sigma_px) {
+        let r = (size - 1) / 2;
+        if r == 0 {
+            continue;
+        }
+        box_pass(data, &mut tmp, w, h, r, true);
+        box_pass(&tmp, data, w, h, r, false);
+    }
+}
+
+fn box_pass(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize, horizontal: bool) {
+    let (lines, len) = if horizontal { (h, w) } else { (w, h) };
+    if len == 0 {
+        return;
+    }
+    let idx = |line: usize, i: usize| {
+        if horizontal {
+            (line * w + i) * 4
+        } else {
+            (i * w + line) * 4
+        }
+    };
+    let div = (2 * r + 1) as u32;
+    for line in 0..lines {
+        let mut sum = [0u32; 4];
+        for i in 0..=r.min(len - 1) {
+            let p = idx(line, i);
+            for c in 0..4 {
+                sum[c] += u32::from(src[p + c]);
+            }
+        }
+        for i in 0..len {
+            let p = idx(line, i);
+            for c in 0..4 {
+                dst[p + c] = (sum[c] / div) as u8;
+            }
+            if i + r + 1 < len {
+                let q = idx(line, i + r + 1);
+                for c in 0..4 {
+                    sum[c] += u32::from(src[q + c]);
+                }
+            }
+            if i >= r {
+                let q = idx(line, i - r);
+                for c in 0..4 {
+                    sum[c] -= u32::from(src[q + c]);
+                }
+            }
+        }
+    }
+}
+
+// a pixmap built on the caller's buffer allocation
+fn take_pixmap(buf: &mut RgbaImage, width: u32, height: u32) -> Option<Pixmap> {
+    let size = IntSize::from_wh(width, height)?;
+    let len = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    let mut data = std::mem::take(&mut buf.data);
+    data.clear();
+    data.resize(len, 0);
+    Pixmap::from_vec(data, size)
+}
+
+// mask covering the plot rect in device px.
+fn plot_mask(width: u32, height: u32, plot: PlotRect, scale: f32) -> Option<Mask> {
+    let mut mask = Mask::new(width, height)?;
+    let r = tiny_skia::Rect::from_xywh(plot.x as f32, plot.y as f32, plot.w as f32, plot.h as f32)?;
+    mask.fill_path(
+        &PathBuilder::from_rect(r),
+        FillRule::Winding,
+        false,
+        Transform::from_scale(scale, scale),
+    );
+    Some(mask)
+}
+
+/// Renders a line graph to a `width_px × height_px` straight-RGBA image; `scale` = device px per
+/// device-independent px.
+pub fn render_graph(spec: &GraphSpec, palette: &Palette, width_px: u32, height_px: u32, scale: f32) -> RgbaImage {
+    let mut img = RgbaImage::default();
+    render_graph_into(&mut img, spec, palette, width_px, height_px, scale);
+    img
+}
+
+/// [`render_graph`] into a caller-owned image, reusing its buffer. A zero size leaves it empty.
+pub fn render_graph_into(
+    out: &mut RgbaImage,
+    spec: &GraphSpec,
+    palette: &Palette,
+    width_px: u32,
+    height_px: u32,
+    scale: f32,
+) {
+    let Some(mut pm) = take_pixmap(out, width_px, height_px) else {
+        out.clear();
+        return;
+    };
+    let scale = sane_scale(scale);
+    pm.fill(color(palette.graph_bg.with_alpha(1.0)));
+    let ts = Transform::from_scale(scale, scale);
+    let geo = spec.geometry(width_px, height_px, scale);
+    let plot = geo.plot;
+    let has_plot = plot.is_finite() && plot.w > 0.0 && plot.h > 0.0;
+    if spec.show_grid && has_plot {
+        draw_grid(&mut pm, &geo, palette, scale);
+    }
+    let clip = if has_plot {
+        plot_mask(width_px, height_px, plot, scale)
+    } else {
+        None
+    };
+    let hc = palette.high_contrast;
+    let line_w: f32 = if hc { 2.0 } else { 1.0 };
+    let mut markers = Vec::new();
+    for (k, s) in spec.series.iter().take(3).enumerate() {
+        let built = build_series_path(s.points, s.range, &geo);
+        let Some(path) = to_skia_path(&built.cmds) else {
+            continue;
+        };
+        let line_color = s.color.unwrap_or(palette.series[k]);
+        let glow_color = s.glow_color.unwrap_or(palette.series_glow[k]);
+        // high contrast turns glow off.
+        if !hc && spec.bloom > 0.0 {
+            let glow = match s.downward_bloom {
+                Some(d) => GlowPass {
+                    opacity: (d.strength * spec.bloom).min(1.0),
+                    sigma: d.blur,
+                    width: (2.0 * line_w).max(3.0),
+                    dy: d.dy,
+                },
+                None => GlowPass {
+                    opacity: (0.576 * s.glow_strength * spec.bloom).min(1.0),
+                    sigma: (1.6 * line_w).max(2.0),
+                    width: (2.2 * line_w).max(3.0),
+                    dy: 0.0,
+                },
+            };
+            if glow.opacity > 0.0 {
+                draw_glow(&mut pm, &path, glow_color, glow, scale, clip.as_ref());
+            }
+        }
+        let mut stroke = Stroke {
+            width: line_w,
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Stroke::default()
+        };
+        let mut c = line_color;
+        if s.dashed {
+            stroke.dash = StrokeDash::new(vec![3.0 * line_w, 3.0 * line_w], 0.0);
+            c = c.with_alpha(c.a * 0.88);
+        }
+        pm.stroke_path(&path, &paint(c, BlendMode::SourceOver), &stroke, ts, clip.as_ref());
+        if s.marker
+            && built.point_count >= 2
+            && let Some((x, y)) = built.last_point
+            && plot.contains(x, y)
+        {
+            markers.push((x as f32, y as f32));
+        }
+    }
+    for (x, y) in markers {
+        draw_marker(&mut pm, x, y, palette, ts, clip.as_ref());
+    }
+    if spec.show_frame && has_plot {
+        let r = Rect::new(
+            plot.x as f32 + 0.5,
+            plot.y as f32 + 0.5,
+            plot.w as f32 - 1.0,
+            plot.h as f32 - 1.0,
+        );
+        if let Some(p) = round_rect(r, 0.0) {
+            let stroke = Stroke {
+                width: 1.0,
+                ..Stroke::default()
+            };
+            pm.stroke_path(&p, &paint(palette.frame, BlendMode::SourceOver), &stroke, ts, None);
+        }
+    }
+    out.store(pm);
+}
+
+#[derive(Debug, Clone, Copy)]
+struct GlowPass {
+    opacity: f32,
+    /// Blur radius used as σ, device-independent px.
+    sigma: f32,
+    /// Stroke width, device-independent px.
+    width: f32,
+    /// Downward offset, device-independent px.
+    dy: f32,
+}
+
+// blurred additive copy of the stroke on a layer cropped to the path bounds plus the blur reach
+fn draw_glow(pm: &mut Pixmap, path: &tiny_skia::Path, c: Rgba, g: GlowPass, scale: f32, clip: Option<&Mask>) {
+    let sigma = scale * g.sigma;
+    let b = path.bounds();
+    let margin = scale * g.width / 2.0 + 3.0 * sigma + 1.0;
+    let dy = g.dy * scale;
+    let left = (b.left() * scale - margin).floor().max(0.0);
+    let top = (b.top() * scale + dy - margin).floor().max(0.0);
+    let right = (b.right() * scale + margin).ceil().min(pm.width() as f32);
+    let bottom = (b.bottom() * scale + dy + margin).ceil().min(pm.height() as f32);
+    if right <= left || bottom <= top {
+        return;
+    }
+    let Some(mut layer) = Pixmap::new((right - left) as u32, (bottom - top) as u32) else {
+        return;
+    };
+    let stroke = Stroke {
+        width: g.width,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Stroke::default()
+    };
+    let layer_ts = Transform::from_scale(scale, scale).post_translate(-left, dy - top);
+    layer.stroke_path(path, &paint(c, BlendMode::SourceOver), &stroke, layer_ts, None);
+    blur(&mut layer, sigma);
+    let pp = PixmapPaint {
+        opacity: g.opacity,
+        blend_mode: BlendMode::Plus,
+        ..PixmapPaint::default()
+    };
+    pm.draw_pixmap(
+        left as i32,
+        top as i32,
+        layer.as_ref(),
+        &pp,
+        Transform::identity(),
+        clip,
+    );
+}
+
+fn draw_marker(pm: &mut Pixmap, x: f32, y: f32, palette: &Palette, ts: Transform, clip: Option<&Mask>) {
+    let mut pb = PathBuilder::new();
+    pb.move_to(x, y - 6.0);
+    pb.line_to(x - 6.0, y);
+    pb.line_to(x, y + 6.0);
+    pb.close();
+    let Some(p) = pb.finish() else {
+        return;
+    };
+    pm.fill_path(
+        &p,
+        &paint(palette.marker_fill, BlendMode::SourceOver),
+        FillRule::Winding,
+        ts,
+        clip,
+    );
+    let stroke = Stroke {
+        width: 1.3,
+        line_join: LineJoin::Miter,
+        ..Stroke::default()
+    };
+    pm.stroke_path(
+        &p,
+        &paint(palette.marker_outline, BlendMode::SourceOver),
+        &stroke,
+        ts,
+        clip,
+    );
+}
+
+fn draw_grid(pm: &mut Pixmap, geo: &GraphGeometry, palette: &Palette, scale: f32) {
+    let plot = geo.plot;
+    let stroke = Stroke {
+        width: 1.0,
+        ..Stroke::default()
+    };
+    let a0 = palette.grid.a;
+    // crisp 1 device-px lines at pixel centres
+    let snap = |v: f64| ((v * f64::from(scale)).floor() + 0.5) as f32;
+    let (top, bottom) = (snap(plot.y), snap(plot.y + plot.h - 1.0 / f64::from(scale)));
+    let (left, right) = (snap(plot.x), snap(plot.x + plot.w - 1.0 / f64::from(scale)));
+    let live = geo.live_span_ns();
+    let period = geo.ns_per_pixel.saturating_mul(36);
+    if geo.shown_ns != 0 && period != 0 && live > 0.0 {
+        let map = TimeMap::new(geo.multiplier);
+        let phase = geo.shown_ns % period;
+        let limit = geo.visible_span_ns() + period as f64;
+        for i in 0..4096u32 {
+            let age_ns = phase as f64 + f64::from(i) * period as f64;
+            if age_ns > limit {
+                break;
+            }
+            let x = plot.x + plot.w - plot.w * map.distance(age_ns / live);
+            if !x.is_finite() || x < plot.x {
+                break;
+            }
+            let t = ((x - plot.x) / plot.w).clamp(0.0, 1.0) as f32;
+            let alpha = 0.06 + (a0 - 0.06) * t * t;
+            let xs = snap(x);
+            if let Some(p) = line_path(xs, top, xs, bottom) {
+                let c = palette.grid.with_alpha(alpha);
+                pm.stroke_path(
+                    &p,
+                    &paint(c, BlendMode::SourceOver),
+                    &stroke,
+                    Transform::identity(),
+                    None,
+                );
+            }
+        }
+    }
+    let mut y = plot.y;
+    while y <= plot.y + plot.h {
+        let ys = snap(y);
+        if let Some(p) = line_path(left, ys, right, ys) {
+            pm.stroke_path(
+                &p,
+                &paint(palette.grid, BlendMode::SourceOver),
+                &stroke,
+                Transform::identity(),
+                None,
+            );
+        }
+        y += 18.0;
+    }
+}
+
+/// A segmented bar meter, for the VFD meter painter ([`render_meter`]) or the skin meter painter
+/// ([`render_skin_meter`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MeterSpec<'a> {
+    /// Percent; `None` lights nothing.
+    pub value_pct: Option<f64>,
+    pub orientation: Orientation,
+    /// Sub-columns across the bar.
+    pub split: usize,
+    /// Positional palette (VFD: 16 steps; skin: continuous ramp) instead of the palette ramp.
+    pub positional: bool,
+    /// Bloom multiplier b; 0 disables halos.
+    pub bloom: f32,
+    /// Skip halo, gloss and edge.
+    pub flat: bool,
+    /// Gloss weight w (VFD only).
+    pub gloss: f32,
+    /// Fill a ground plate behind the segments (skin painter only).
+    pub ground: bool,
+    /// Per-segment intensities (phosphor decay); overrides `value_pct` lighting when set (VFD only).
+    pub intensities: Option<&'a [f32]>,
+}
+
+impl Default for MeterSpec<'_> {
+    fn default() -> Self {
+        Self {
+            value_pct: None,
+            orientation: Orientation::Horizontal,
+            split: 1,
+            positional: false,
+            bloom: 0.6,
+            flat: false,
+            gloss: 1.0,
+            ground: false,
+            intensities: None,
+        }
+    }
+}
+
+fn image_rect(width_px: u32, height_px: u32, scale: f32) -> Rect {
+    let scale = sane_scale(scale);
+    Rect::new(0.0, 0.0, width_px as f32 / scale, height_px as f32 / scale)
+}
+
+/// VFD segment layout used by [`render_meter`] for an image of this size, so callers can compute
+/// phosphor intensities per segment.
+pub fn meter_layout(spec: &MeterSpec, width_px: u32, height_px: u32, scale: f32) -> SegmentLayout {
+    SegmentLayout::vfd(image_rect(width_px, height_px, scale), spec.orientation, spec.split)
+}
+
+/// Skin painter layout, ground inset applied when set.
+pub fn skin_meter_layout(spec: &MeterSpec, width_px: u32, height_px: u32, scale: f32) -> SegmentLayout {
+    let mut r = image_rect(width_px, height_px, scale);
+    if spec.ground {
+        r = r.outset(-GROUND_INSET);
+    }
+    SegmentLayout::new(r, spec.orientation, spec.split)
+}
+
+fn fill_round(pm: &mut Pixmap, r: Rect, radius: f32, c: Rgba, blend: BlendMode, ts: Transform) {
+    if let Some(p) = round_rect(r, radius) {
+        pm.fill_path(&p, &paint(c, blend), FillRule::Winding, ts, None);
+    }
+}
+
+/// VFD meter painter (in-app meters) to straight RGBA.
+pub fn render_meter(spec: &MeterSpec, palette: &Palette, width_px: u32, height_px: u32, scale: f32) -> RgbaImage {
+    let mut img = RgbaImage::default();
+    render_meter_into(&mut img, spec, palette, width_px, height_px, scale);
+    img
+}
+
+/// [`render_meter`] into a caller-owned image, reusing its buffer. A zero size leaves it empty.
+pub fn render_meter_into(
+    out: &mut RgbaImage,
+    spec: &MeterSpec,
+    palette: &Palette,
+    width_px: u32,
+    height_px: u32,
+    scale: f32,
+) {
+    let Some(mut pm) = take_pixmap(out, width_px, height_px) else {
+        out.clear();
+        return;
+    };
+    let scale = sane_scale(scale);
+    let ts = Transform::from_scale(scale, scale);
+    pm.fill(color(palette.meter_bg.with_alpha(1.0)));
+    let layout = meter_layout(spec, width_px, height_px, scale);
+    let n = layout.count;
+    let lit = lit_count(spec.value_pct, n);
+    let intensity = |i: usize| match spec.intensities {
+        Some(a) => {
+            let v = a.get(i).copied().unwrap_or(0.0);
+            if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }
+        }
+        None => {
+            if i < lit {
+                1.0
+            } else {
+                0.0
+            }
+        }
+    };
+    // derived colours once per segment.
+    let derived: Vec<_> = (0..n)
+        .map(|i| {
+            let tint = if spec.positional {
+                vfd_positional(i, n)
+            } else {
+                palette.meter_lit(i, n)
+            };
+            palette.vfd_colors(tint)
+        })
+        .collect();
+    let glow_on = spec.bloom > 0.0 && !spec.flat && !palette.high_contrast;
+
+    // step 1: ghosts
+    for (i, d) in derived.iter().enumerate() {
+        if intensity(i) >= 1.0 {
+            continue;
+        }
+        for j in 0..layout.split {
+            fill_round(
+                &mut pm,
+                layout.cell(i, j),
+                VFD_RADIUS,
+                d.ghost,
+                BlendMode::SourceOver,
+                ts,
+            );
+        }
+    }
+    // step 2: halos; all halos before any core so cores stay crisp
+    if glow_on {
+        for (i, d) in derived.iter().enumerate() {
+            let a = intensity(i);
+            if a <= 0.0 {
+                continue;
+            }
+            for (outset, s) in VFD_HALO_PASSES {
+                let c = d.lit.with_alpha(vfd_halo_alpha(a, spec.bloom, s, d.lit.a));
+                for j in 0..layout.split {
+                    fill_round(
+                        &mut pm,
+                        layout.cell(i, j).outset(outset),
+                        outset + 1.0,
+                        c,
+                        BlendMode::Plus,
+                        ts,
+                    );
+                }
+            }
+        }
+    }
+    // steps 3–5: core, gloss, edge
+    for (i, d) in derived.iter().enumerate() {
+        let a = intensity(i);
+        if a <= 0.0 {
+            continue;
+        }
+        for j in 0..layout.split {
+            let cell = layout.cell(i, j);
+            let Some(core) = round_rect(cell, VFD_RADIUS) else {
+                continue;
+            };
+            let c = d.lit.with_alpha(a * d.lit.a);
+            pm.fill_path(&core, &paint(c, BlendMode::SourceOver), FillRule::Winding, ts, None);
+            if spec.flat {
+                continue;
+            }
+            draw_gloss(&mut pm, &core, cell, d.glow, a * spec.gloss, ts);
+            if let Some(edge) = round_rect(cell.outset(-VFD_EDGE_INSET), VFD_RADIUS) {
+                let stroke = Stroke {
+                    width: VFD_EDGE_WIDTH,
+                    ..Stroke::default()
+                };
+                let pt = paint(d.edge.with_alpha(a), BlendMode::SourceOver);
+                pm.stroke_path(&edge, &pt, &stroke, ts, None);
+            }
+        }
+    }
+    out.store(pm);
+}
+
+/// Skin meter painter (popout quadrant tiles) to straight RGBA: optional ground, cells with the
+/// skin geometry, one halo per lit cell, lit state switches at once. `unlit_alpha` is the alpha of
+/// the skin's `unlit` colour.
+pub fn render_skin_meter(
+    spec: &MeterSpec,
+    palette: &Palette,
+    unlit_alpha: f32,
+    width_px: u32,
+    height_px: u32,
+    scale: f32,
+) -> RgbaImage {
+    let mut img = RgbaImage::default();
+    let Some(mut pm) = take_pixmap(&mut img, width_px, height_px) else {
+        return img;
+    };
+    let scale = sane_scale(scale);
+    let ts = Transform::from_scale(scale, scale);
+    pm.fill(color(palette.meter_bg.with_alpha(1.0)));
+    if spec.ground {
+        let r = image_rect(width_px, height_px, scale);
+        fill_round(&mut pm, r, GROUND_RADIUS, palette.shadow, BlendMode::SourceOver, ts);
+    }
+    let layout = skin_meter_layout(spec, width_px, height_px, scale);
+    let n = layout.count;
+    let lit = lit_count(spec.value_pct, n);
+    let halo_on = !spec.flat && spec.bloom > 0.0 && !palette.high_contrast;
+    for i in 0..n {
+        let c = if spec.positional {
+            skin_positional(i, n)
+        } else {
+            palette.meter_lit(i, n)
+        };
+        for j in 0..layout.split {
+            let cell = layout.cell(i, j);
+            if i < lit {
+                if halo_on {
+                    let h = c.with_alpha(skin_halo_alpha(spec.bloom));
+                    fill_round(
+                        &mut pm,
+                        cell.outset(SKIN_HALO_OUTSET),
+                        SKIN_HALO_RADIUS,
+                        h,
+                        BlendMode::SourceOver,
+                        ts,
+                    );
+                }
+                fill_round(&mut pm, cell, CELL_RADIUS, c, BlendMode::SourceOver, ts);
+            } else {
+                // unlit keeps the hue with the unlit alpha.
+                fill_round(
+                    &mut pm,
+                    cell,
+                    CELL_RADIUS,
+                    c.with_alpha(unlit_alpha),
+                    BlendMode::SourceOver,
+                    ts,
+                );
+            }
+        }
+    }
+    img.store(pm);
+    img
+}
+
+fn draw_gloss(pm: &mut Pixmap, core: &tiny_skia::Path, cell: Rect, c: Rgba, weight: f32, ts: Transform) {
+    if weight.is_nan() || weight <= 0.0 {
+        return;
+    }
+    let stops = VFD_GLOSS_STOPS
+        .iter()
+        .map(|&(pos, k)| GradientStop::new(pos, color(c.with_alpha(k * weight))))
+        .collect();
+    let Some(shader) = LinearGradient::new(
+        Point::from_xy(cell.x, cell.y),
+        Point::from_xy(cell.x, cell.y + cell.h),
+        stops,
+        SpreadMode::Pad,
+        Transform::identity(),
+    ) else {
+        return;
+    };
+    let pt = Paint {
+        shader,
+        blend_mode: BlendMode::Plus,
+        anti_alias: true,
+        ..Paint::default()
+    };
+    pm.fill_path(core, &pt, FillRule::Winding, ts, None);
+}
+
+/// CRT scanlines, multiplies RGB of every other pixel row (starting at `phase`) by `factor`.
+pub fn apply_scanlines(img: &mut RgbaImage, factor: f32, phase: u32) {
+    let factor = if factor.is_finite() {
+        factor.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let stride = img.width as usize * 4;
+    if stride == 0 {
+        return;
+    }
+    let start = (phase % 2) as usize;
+    for row in img.data.chunks_exact_mut(stride).skip(start).step_by(2) {
+        for px in row.as_chunks_mut::<4>().0 {
+            for v in &mut px[..3] {
+                *v = (f32::from(*v) * factor).round() as u8;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NPP: u64 = 1_000_000;
+
+    fn px(img: &RgbaImage, x: u32, y: u32) -> [u8; 4] {
+        img.pixel(x, y).expect("pixel in bounds")
+    }
+
+    fn brightness(p: [u8; 4]) -> u32 {
+        u32::from(p[0]) + u32::from(p[1]) + u32::from(p[2])
+    }
+
+    fn flat_series(v: f64, n: u64, shown: u64) -> Vec<GraphPoint> {
+        (0..n)
+            .map(|i| GraphPoint::new(shown - (n - 1 - i) * 10 * NPP, v))
+            .collect()
+    }
+
+    fn bare_spec(shown: u64) -> GraphSpec<'static> {
+        let mut spec = GraphSpec::new(shown, NPP);
+        spec.show_grid = false;
+        spec.show_frame = false;
+        spec
+    }
+
+    #[test]
+    fn buffer_size_and_background() {
+        let pal = Palette::phosphor();
+        let spec = bare_spec(1000 * NPP);
+        let img = render_graph(&spec, &pal, 64, 32, 1.0);
+        assert_eq!(img.data.len(), 64 * 32 * 4);
+        assert_eq!(px(&img, 10, 10), pal.graph_bg.to_rgba8());
+        assert!(img.is_opaque());
+        let img = render_graph(&spec, &pal, 64, 32, 2.0);
+        assert_eq!(img.data.len(), 64 * 32 * 4);
+    }
+
+    #[test]
+    fn zero_size_is_empty() {
+        let img = render_graph(&GraphSpec::new(1, 1), &Palette::phosphor(), 0, 10, 1.0);
+        assert!(img.data.is_empty());
+        let img = render_meter(&MeterSpec::default(), &Palette::phosphor(), 10, 0, 1.0);
+        assert!(img.data.is_empty());
+    }
+
+    #[test]
+    fn pixel_is_bounds_checked() {
+        let img = RgbaImage {
+            width: 2,
+            height: 2,
+            data: vec![1; 16],
+        };
+        assert_eq!(img.pixel(1, 1), Some([1, 1, 1, 1]));
+        assert_eq!(img.pixel(2, 0), None);
+        assert_eq!(img.pixel(0, 2), None);
+        assert_eq!(img.pixel(u32::MAX, u32::MAX), None);
+        let short = RgbaImage {
+            width: 4,
+            height: 4,
+            data: vec![0; 8],
+        };
+        assert_eq!(short.pixel(3, 3), None);
+    }
+
+    #[test]
+    fn opacity_check() {
+        let mut img = RgbaImage {
+            width: 2,
+            height: 1,
+            data: vec![9, 9, 9, 255, 9, 9, 9, 255],
+        };
+        assert!(img.is_opaque());
+        img.data[7] = 254;
+        assert!(!img.is_opaque());
+    }
+
+    #[test]
+    fn full_range_series_lights_top_rows() {
+        let pal = Palette::phosphor();
+        let shown = 1000 * NPP;
+        let pts = flat_series(100.0, 20, shown);
+        let mut spec = bare_spec(shown);
+        spec.bloom = 0.0;
+        let mut s = SeriesSpec::new(&pts, AxisRange::PERCENT);
+        s.marker = false;
+        spec.series.push(s);
+        let img = render_graph(&spec, &pal, 100, 40, 1.0);
+        let bg = brightness(pal.graph_bg.to_rgba8());
+        let top = (0..100).map(|x| brightness(px(&img, x, 0))).max().unwrap();
+        assert!(top > bg + 50, "top {top} bg {bg}");
+        assert_eq!(px(&img, 50, 30), pal.graph_bg.to_rgba8());
+    }
+
+    #[test]
+    fn graph_is_clipped_to_plot() {
+        // shown lags the newest points: they have negative age and map right of the plot
+        let pal = Palette::phosphor();
+        let shown = 1000 * NPP;
+        let pts: Vec<_> = (0..40u64)
+            .map(|i| GraphPoint::new(shown - 200 * NPP + i * 10 * NPP, 50.0))
+            .collect();
+        let mut spec = bare_spec(shown);
+        spec.padding = 10.0;
+        spec.bloom = 1.0;
+        let mut s = SeriesSpec::new(&pts, AxisRange::PERCENT);
+        s.glow_strength = 2.0;
+        spec.series.push(s);
+        let (w, h) = (120u32, 60u32);
+        let img = render_graph(&spec, &pal, w, h, 1.0);
+        let bg = pal.graph_bg.to_rgba8();
+        let plot = spec.plot_rect(w, h, 1.0);
+        for y in 0..h {
+            for x in 0..w {
+                let inside = f64::from(x) >= plot.x
+                    && f64::from(x) < plot.x + plot.w
+                    && f64::from(y) >= plot.y
+                    && f64::from(y) < plot.y + plot.h;
+                if !inside {
+                    assert_eq!(px(&img, x, y), bg, "lit pixel outside plot at ({x}, {y})");
+                }
+            }
+        }
+        // the line itself is drawn inside the plot
+        assert!(brightness(px(&img, 60, 30)) > brightness(bg) + 50);
+    }
+
+    #[test]
+    fn glow_brightens_around_line() {
+        let pal = Palette::phosphor();
+        let shown = 1000 * NPP;
+        let pts = flat_series(50.0, 20, shown);
+        let mut spec = bare_spec(shown);
+        let mut s = SeriesSpec::new(&pts, AxisRange::PERCENT);
+        s.marker = false;
+        spec.series.push(s);
+        spec.bloom = 0.0;
+        let plain = render_graph(&spec, &pal, 100, 40, 1.0);
+        spec.bloom = 1.0;
+        let glow = render_graph(&spec, &pal, 100, 40, 1.0);
+        assert!(brightness(px(&glow, 50, 22)) > brightness(px(&plain, 50, 22)));
+        // high contrast turns glow off
+        let mut hc = pal.clone();
+        hc.high_contrast = true;
+        let a = render_graph(&spec, &hc, 100, 40, 1.0);
+        assert_eq!(px(&a, 50, 26), hc.graph_bg.to_rgba8());
+    }
+
+    #[test]
+    fn downward_bloom_glows_below_more_than_above() {
+        let pal = Palette::phosphor();
+        let shown = 1000 * NPP;
+        let pts = flat_series(50.0, 20, shown);
+        let mut spec = bare_spec(shown);
+        spec.bloom = 1.0;
+        let mut s = SeriesSpec::new(&pts, AxisRange::PERCENT);
+        s.marker = false;
+        s.downward_bloom = Some(DownwardBloom {
+            dy: 4.0,
+            strength: 1.0,
+            blur: 2.0,
+        });
+        spec.series.push(s);
+        let img = render_graph(&spec, &pal, 100, 40, 1.0);
+        // line at y = 20; glow centred at y = 24
+        assert!(brightness(px(&img, 50, 24)) > brightness(px(&img, 50, 16)));
+    }
+
+    #[test]
+    fn box_sizes_follow_gaussian_formula() {
+        // σ = 2: ideal sqrt(17) ≈ 4.12 -> wl = 3, wu = 5, m = round((48−27−36−9)/(−16)) = 2
+        assert_eq!(gaussian_box_sizes(2.0), [3, 3, 5]);
+        // σ = 1: ideal sqrt(5) ≈ 2.24 -> wl = 1, m = round((12−3−12−9)/(−8)) = 2
+        assert_eq!(gaussian_box_sizes(1.0), [1, 1, 3]);
+        assert_eq!(gaussian_box_sizes(0.0), [1, 1, 1]);
+        assert_eq!(gaussian_box_sizes(f32::NAN), [1, 1, 1]);
+        // the three passes reproduce σ² = Σ (w² − 1) / 12 closely
+        for sigma in [1.5f32, 3.0, 6.4, 12.0] {
+            let var: f32 = gaussian_box_sizes(sigma)
+                .iter()
+                .map(|&w| ((w * w - 1) as f32) / 12.0)
+                .sum();
+            assert!((var.sqrt() - sigma).abs() < 0.6, "σ {sigma} -> {}", var.sqrt());
+        }
+    }
+
+    #[test]
+    fn marker_is_drawn_at_line_end() {
+        let pal = Palette::phosphor();
+        let shown = 1000 * NPP;
+        let pts = flat_series(50.0, 20, shown);
+        let mut spec = bare_spec(shown);
+        spec.bloom = 0.0;
+        spec.series.push(SeriesSpec::new(&pts, AxisRange::PERCENT));
+        let img = render_graph(&spec, &pal, 100, 40, 1.0);
+        // inside the arrowhead, left of the right edge, below the line
+        let p = px(&img, 98, 22);
+        assert!(brightness(p) > brightness(pal.series[0].to_rgba8()));
+    }
+
+    #[test]
+    fn grid_draws_horizontal_lines_every_18_px() {
+        let pal = Palette::phosphor();
+        let mut spec = GraphSpec::new(1000 * NPP, NPP);
+        spec.show_frame = false;
+        let img = render_graph(&spec, &pal, 100, 40, 1.0);
+        let bg = brightness(pal.graph_bg.to_rgba8());
+        assert!(brightness(px(&img, 5, 18)) > bg);
+        assert!(brightness(px(&img, 5, 36)) > bg);
+        assert_eq!(brightness(px(&img, 5, 9)), bg);
+    }
+
+    #[test]
+    fn graph_multiplier_is_clamped() {
+        let spec = GraphSpec {
+            multiplier: 1000,
+            ..GraphSpec::new(1, 1)
+        };
+        assert_eq!(spec.geometry(10, 10, 1.0).multiplier, 63);
+        let spec = GraphSpec {
+            multiplier: 0,
+            ..GraphSpec::new(1, 1)
+        };
+        assert_eq!(spec.geometry(10, 10, 1.0).multiplier, 4);
+    }
+
+    #[test]
+    fn render_into_reuses_buffer() {
+        let pal = Palette::phosphor();
+        let spec = bare_spec(1000 * NPP);
+        let mut img = RgbaImage::default();
+        render_graph_into(&mut img, &spec, &pal, 32, 16, 1.0);
+        assert_eq!(img.data.len(), 32 * 16 * 4);
+        let ptr = img.data.as_ptr();
+        render_graph_into(&mut img, &spec, &pal, 32, 16, 1.0);
+        assert_eq!(img.data.as_ptr(), ptr);
+        assert_eq!(img, render_graph(&spec, &pal, 32, 16, 1.0));
+        let mspec = MeterSpec {
+            value_pct: Some(40.0),
+            ..MeterSpec::default()
+        };
+        render_meter_into(&mut img, &mspec, &pal, 32, 16, 1.0);
+        assert_eq!(img, render_meter(&mspec, &pal, 32, 16, 1.0));
+        render_meter_into(&mut img, &mspec, &pal, 0, 16, 1.0);
+        assert!(img.data.is_empty() && img.width == 0);
+    }
+
+    #[test]
+    fn lit_segments_brighter_than_ghosts() {
+        let pal = Palette::phosphor();
+        let spec = MeterSpec {
+            value_pct: Some(50.0),
+            bloom: 0.0,
+            ..MeterSpec::default()
+        };
+        let img = render_meter(&spec, &pal, 64, 12, 1.0);
+        assert_eq!(img.data.len(), 64 * 12 * 4);
+        // 16 segments, pitch 4: segment 1 lit, segment 14 ghost
+        let lit = px(&img, 6, 6);
+        let ghost = px(&img, 58, 6);
+        assert!(brightness(lit) > brightness(ghost) + 100, "{lit:?} {ghost:?}");
+        assert_ne!(ghost, pal.meter_bg.to_rgba8());
+    }
+
+    #[test]
+    fn vfd_core_uses_brightness_capped_lit() {
+        // a pure yellow tint caps at 0.85 value; the core must not be full yellow
+        let mut pal = Palette::phosphor();
+        pal.meter_lit_start = Rgba::rgb(1.0, 1.0, 0.0);
+        pal.meter_lit_end = Rgba::rgb(1.0, 1.0, 0.0);
+        let spec = MeterSpec {
+            value_pct: Some(100.0),
+            bloom: 0.0,
+            flat: true,
+            ..MeterSpec::default()
+        };
+        let img = render_meter(&spec, &pal, 64, 12, 1.0);
+        let p = px(&img, 6, 6);
+        assert!(p[0].abs_diff((0.85f32 * 255.0).round() as u8) <= 1, "{p:?}");
+        assert!(p[2] <= 1, "{p:?}");
+    }
+
+    fn near(a: &[u8], b: &[u8]) -> bool {
+        a.iter().zip(b).all(|(x, y)| x.abs_diff(*y) <= 1)
+    }
+
+    #[test]
+    fn ghost_follows_appearance_and_override() {
+        let spec = MeterSpec {
+            value_pct: Some(0.0),
+            bloom: 0.0,
+            flat: true,
+            ..MeterSpec::default()
+        };
+        // dark: 19 % of the lit colour
+        let pal = Palette::phosphor();
+        let dark = px(&render_meter(&spec, &pal, 64, 12, 1.0), 6, 6);
+        let expect = pal.vfd_colors(pal.meter_lit(1, 16)).ghost.to_rgba8();
+        assert!(near(&dark, &expect), "{dark:?} {expect:?}");
+        // light appearance: grey 150
+        let mut light = Palette::phosphor();
+        light.base = Rgba::rgb(0.9, 0.9, 0.9);
+        let p = px(&render_meter(&spec, &light, 64, 12, 1.0), 6, 6);
+        assert!(near(&p[..3], &[150, 150, 150]), "{p:?}");
+        // explicit override
+        let mut o = Palette::phosphor();
+        o.meter_ghost = Rgba::rgb8(10, 200, 30);
+        o.meter_ghost_override = true;
+        let p = px(&render_meter(&spec, &o, 64, 12, 1.0), 6, 6);
+        assert!(near(&p[..3], &[10, 200, 30]), "{p:?}");
+    }
+
+    #[test]
+    fn meter_halo_adds_light() {
+        let pal = Palette::phosphor();
+        let mut spec = MeterSpec {
+            value_pct: Some(50.0),
+            bloom: 0.0,
+            ..MeterSpec::default()
+        };
+        let plain = render_meter(&spec, &pal, 64, 12, 1.0);
+        spec.bloom = 1.0;
+        let halo = render_meter(&spec, &pal, 64, 12, 1.0);
+        assert!(brightness(px(&halo, 36, 6)) > brightness(px(&plain, 36, 6)));
+    }
+
+    #[test]
+    fn positional_meter_ends_red() {
+        let pal = Palette::phosphor();
+        let spec = MeterSpec {
+            value_pct: Some(100.0),
+            positional: true,
+            flat: true,
+            ..MeterSpec::default()
+        };
+        let img = render_meter(&spec, &pal, 64, 12, 1.0);
+        let p = px(&img, 62, 6);
+        assert!(p[0] > 150 && p[1] < 100, "{p:?}");
+        let p = px(&img, 2, 6);
+        assert!(p[1] > p[0], "{p:?}");
+    }
+
+    #[test]
+    fn skin_meter_painter() {
+        let pal = Palette::phosphor();
+        let spec = MeterSpec {
+            value_pct: Some(50.0),
+            positional: true,
+            ground: true,
+            ..MeterSpec::default()
+        };
+        let img = render_skin_meter(&spec, &pal, 0.3, 68, 12, 1.0);
+        assert_eq!(img.data.len(), 68 * 12 * 4);
+        // ground inset 2 -> 64 px long, 16 segments of 4 px from x = 2
+        let lit = px(&img, 4, 6);
+        let unlit = px(&img, 60, 6);
+        assert!(brightness(lit) > brightness(unlit) + 100, "{lit:?} {unlit:?}");
+        // first skin positional segment is green-dominant
+        assert!(lit[1] > lit[0], "{lit:?}");
+        // ground plate in the corner margin
+        assert_ne!(px(&img, 1, 6), pal.meter_bg.to_rgba8());
+    }
+
+    #[test]
+    fn scanlines_dim_alternate_rows() {
+        let mut img = RgbaImage {
+            width: 2,
+            height: 2,
+            data: vec![200; 16],
+        };
+        apply_scanlines(&mut img, 0.5, 0);
+        assert_eq!(px(&img, 0, 0), [100, 100, 100, 200]);
+        assert_eq!(px(&img, 0, 1), [200, 200, 200, 200]);
+        let mut img = RgbaImage {
+            width: 1,
+            height: 2,
+            data: vec![200; 8],
+        };
+        apply_scanlines(&mut img, 0.5, u32::MAX);
+        assert_eq!(px(&img, 0, 0), [200, 200, 200, 200]);
+        assert_eq!(px(&img, 0, 1), [100, 100, 100, 200]);
+    }
+}

@@ -1,14 +1,20 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
-}
+//! Platform-neutral core of insider: value states, shared arithmetic, raw provider records, the
+//! provider trait, snapshots, history, derived values, the process model and the sampling engine.
+//! No OS calls.
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+pub mod arith;
+pub mod derive;
+pub mod engine;
+pub mod history;
+pub mod processes;
+pub mod provider;
+pub mod raw;
+pub mod snapshot;
+pub mod value;
 
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
-    }
-}
+pub use derive::{DeriveOptions, Derived, Deriver};
+pub use engine::{Command, Engine, EngineConfig, Frame, UpdateSpeed};
+pub use history::{History, Point, Series};
+pub use provider::{FakeProvider, NullProvider, Provider, RawSample};
+pub use snapshot::Snapshot;
+pub use value::{State, Value};
