@@ -1,0 +1,16 @@
+[package]
+name = "insider-providers"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+insider-core = { version = "0.1.0", path = "../insider-core" }
+
+[lints]
+workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10.1"
+io-kit-sys = "0.5.0"
+libc = "0.2.191"
+mach2 = "0.7.0"

@@ -1,0 +1,19 @@
+[package]
+name = "insider"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+crossbeam-channel = "0.5.17"
+crossterm = "0.29.0"
+dirs = "7.0.0"
+insider-core = { version = "0.1.0", path = "../insider-core" }
+insider-kitty = { version = "0.1.0", path = "../insider-kitty" }
+insider-providers = { version = "0.1.0", path = "../insider-providers" }
+insider-render = { version = "0.1.0", path = "../insider-render" }
+ratatui = "0.30.2"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+
+[lints]
+workspace = true

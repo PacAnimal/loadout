@@ -1,0 +1,10 @@
+[package]
+name = "insider-render"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+tiny-skia = "0.12.0"
+
+[lints]
+workspace = true
