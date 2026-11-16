@@ -32,6 +32,8 @@ pub struct Ctx<'a> {
     pub focused: bool,
     /// monotonic time of this draw (the engine clock's timebase), for animations
     pub now_ns: u64,
+    /// live odometers of counting readouts (meters, rates), stepped once per draw
+    pub gauges: &'a mut crate::odometer::Gauges,
 }
 
 /// Input routed to a page.

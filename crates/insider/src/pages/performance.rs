@@ -22,11 +22,12 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 
 use crate::gfx::{GraphView, GraphWidget, RangeKind, series_points};
 use crate::keymap::{Action, Binding, Chord, Context};
+use crate::odometer::Gauges;
 use crate::page::{Ctx, EventCtx, ListNav, Page, PageEvent, Target};
 use crate::pages::{cpu_pct, value_text};
 use crate::settings::Settings;
 use crate::theme::Theme;
-use detail::{or_missing, show};
+use detail::{gauge_key, or_missing, show};
 use devices::{Device, Kind};
 
 const SLUG: &str = "performance";
@@ -333,11 +334,9 @@ impl Page for Performance {
 
 // ---- values
 
-fn rate_text(v: &insider_core::Value<f64>, bits: Option<bool>) -> String {
-    or_missing(show(v, |x| match bits {
-        Some(b) => format::network_rate(*x, b),
-        None => format::byte_rate(*x),
-    }))
+/// A live rate counting through `gauges` under `key`; byte rate unless `bits` picks a network unit.
+fn rate_text(g: &mut Gauges, key: &str, v: &insider_core::Value<f64>, bits: Option<bool>) -> String {
+    or_missing(detail::live_rate(g, key, v, |x| format::rate(x, bits)))
 }
 
 fn pct_text(v: &insider_core::Value<f64>) -> String {
@@ -345,7 +344,7 @@ fn pct_text(v: &insider_core::Value<f64>) -> String {
 }
 
 /// Value rows of a list item (row 2 and row 3).
-fn item_lines(d: &Device, fr: Option<&EngineFrame>, s: &Settings) -> (String, String) {
+fn item_lines(d: &Device, fr: Option<&EngineFrame>, s: &Settings, g: &mut Gauges) -> (String, String) {
     let Some(fr) = fr else {
         return (format::MISSING.to_string(), d.subtitle.clone());
     };
@@ -367,8 +366,14 @@ fn item_lines(d: &Device, fr: Option<&EngineFrame>, s: &Settings) -> (String, St
             (format!("{used} ({pct})"), total.unwrap_or_default())
         }
         Kind::Disk if d.combined() => (
-            format!("R {}", rate_text(&dv.disk_total.read_rate, None)),
-            format!("W {}", rate_text(&dv.disk_total.write_rate, None)),
+            format!(
+                "R {}",
+                rate_text(g, &gauge_key(d, "item", "read"), &dv.disk_total.read_rate, None)
+            ),
+            format!(
+                "W {}",
+                rate_text(g, &gauge_key(d, "item", "write"), &dv.disk_total.write_rate, None)
+            ),
         ),
         Kind::Disk => {
             let active = dv.disks.iter().find(|x| x.id == d.id).map(|x| pct_text(&x.active));
@@ -389,15 +394,15 @@ fn item_lines(d: &Device, fr: Option<&EngineFrame>, s: &Settings) -> (String, St
                 }
             };
             (
-                format!("S {}", rate_text(tx, bits)),
-                format!("R {}", rate_text(rx, bits)),
+                format!("S {}", rate_text(g, &gauge_key(d, "item", "send"), tx, bits)),
+                format!("R {}", rate_text(g, &gauge_key(d, "item", "receive"), rx, bits)),
             )
         }
     }
 }
 
 /// One short value for the tab strip.
-fn compact(d: &Device, fr: Option<&EngineFrame>, s: &Settings) -> String {
+fn compact(d: &Device, fr: Option<&EngineFrame>, s: &Settings, g: &mut Gauges) -> String {
     let Some(fr) = fr else {
         return format::MISSING.to_string();
     };
@@ -422,10 +427,13 @@ fn compact(d: &Device, fr: Option<&EngineFrame>, s: &Settings) -> String {
                 let n = dv.nets.iter().find(|n| n.name == d.id);
                 (n.and_then(|n| n.tx_rate.shown()), n.and_then(|n| n.rx_rate.shown()))
             };
-            match (tx, rx) {
-                (None, None) => format::MISSING.to_string(),
-                (a, b) => format::network_rate(a.unwrap_or(0.0) + b.unwrap_or(0.0), detail::bits(s)),
-            }
+            let sum = match (tx, rx) {
+                (None, None) => None,
+                (a, b) => Some(a.unwrap_or(0.0) + b.unwrap_or(0.0)),
+            };
+            g.rate(&gauge_key(d, "tab", "sum"), sum, |v| {
+                format::rate(v, Some(detail::bits(s)))
+            })
         }
     }
 }
@@ -612,7 +620,7 @@ impl Performance {
         if !d.tag.is_empty() && d.tag != d.title {
             title.push(Span::styled(format!(" {}", d.tag), t.label()));
         }
-        let (a, b) = item_lines(d, ctx.frame, ctx.settings);
+        let (a, b) = item_lines(d, ctx.frame, ctx.settings, ctx.gauges);
         let lines = vec![
             Line::from(title),
             Line::from(Span::styled(a, t.value())),
@@ -621,12 +629,15 @@ impl Performance {
         f.render_widget(Paragraph::new(lines), text);
     }
 
-    fn draw_strip(&mut self, f: &mut Frame, area: Rect, devs: &[Device], sel: usize, ctx: &Ctx) {
+    fn draw_strip(&mut self, f: &mut Frame, area: Rect, devs: &[Device], sel: usize, ctx: &mut Ctx) {
         let t = ctx.theme;
         self.strip_area = area;
         let tabs: Vec<String> = devs
             .iter()
-            .map(|d| format!(" {} {} ", d.title.to_uppercase(), compact(d, ctx.frame, ctx.settings)))
+            .map(|d| {
+                let v = compact(d, ctx.frame, ctx.settings, ctx.gauges);
+                format!(" {} {v} ", d.title.to_uppercase())
+            })
             .collect();
         let widths: Vec<u16> = tabs.iter().map(|s| s.chars().count() as u16).collect();
         // first tab such that the selected one fits
@@ -715,7 +726,7 @@ impl Performance {
 
         let fields = ctx
             .frame
-            .map(|fr| detail::fields(d, fr, ctx.settings))
+            .map(|fr| detail::fields(d, fr, ctx.settings, ctx.gauges))
             .unwrap_or_default();
         let colw = fields
             .iter()
@@ -1037,7 +1048,12 @@ fn draw_disk(f: &mut Frame, area: Rect, d: &Device, ctx: &mut Ctx) {
             (ids::disk_write_rate(&d.id), "Write".into()),
         ]
     };
-    let rw = format!("R {} · W {}", rate_text(read, None), rate_text(write, None));
+    let g = &mut *ctx.gauges;
+    let rw = format!(
+        "R {} · W {}",
+        rate_text(g, &gauge_key(d, "panel", "read"), read, None),
+        rate_text(g, &gauge_key(d, "panel", "write"), write, None)
+    );
     let halves = if area.height < 8 && area.width >= 60 {
         Layout::horizontal([Constraint::Fill(1), Constraint::Fill(1)]).split(area)
     } else {
@@ -1078,7 +1094,12 @@ fn draw_net(f: &mut Frame, area: Rect, d: &Device, ctx: &mut Ctx) {
             let n = dv.nets.iter().find(|n| n.name == d.id)?;
             (&n.tx_rate, &n.rx_rate)
         };
-        Some(format!("S {} · R {}", rate_text(tx, bits), rate_text(rx, bits)))
+        let g = &mut *ctx.gauges;
+        Some(format!(
+            "S {} · R {}",
+            rate_text(g, &gauge_key(d, "panel", "send"), tx, bits),
+            rate_text(g, &gauge_key(d, "panel", "receive"), rx, bits)
+        ))
     });
     let block = panel(t, "Throughput", &or_missing(value));
     let inner = block.inner(area);

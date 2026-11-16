@@ -6,6 +6,7 @@ use insider_render::format::{self, MISSING};
 
 use super::devices::{self, Device, Kind};
 use crate::chrome::format_uptime;
+use crate::odometer::Gauges;
 use crate::settings::{Settings, ThroughputUnit};
 
 pub type Field = (&'static str, String);
@@ -25,6 +26,14 @@ pub fn show<T>(v: &Value<T>, f: impl FnOnce(&T) -> String) -> Option<String> {
 
 pub fn or_missing(v: Option<String>) -> String {
     v.unwrap_or_else(|| MISSING.to_string())
+}
+
+/// A stated live rate, counting through `gauges` under `key` ([`Gauges::rate`]); other states show as
+/// [`show`] does and reset the key.
+pub fn live_rate(g: &mut Gauges, key: &str, v: &Value<f64>, fmt: impl FnOnce(f64) -> String) -> Option<String> {
+    let live = matches!(v.state, State::Ok | State::Stale).then_some(v.value);
+    let text = g.rate(key, live, fmt);
+    show(v, |_| text)
 }
 
 /// A field of a record that is itself stated: the outer state wins unless it holds a value.
@@ -51,10 +60,6 @@ pub fn bits(s: &Settings) -> bool {
 
 fn bytes(v: &u64) -> String {
     format::bytes(*v as f64)
-}
-
-fn rate(v: &f64) -> String {
-    format::byte_rate(*v)
 }
 
 fn pct(v: &f64) -> String {
@@ -89,14 +94,35 @@ fn push(out: &mut Vec<Field>, label: &'static str, v: Option<String>) {
     }
 }
 
-pub fn fields(dev: &Device, fr: &EngineFrame, s: &Settings) -> Vec<Field> {
+/// Detail fields; live rates count through `gauges`, keyed by device.
+pub fn fields(dev: &Device, fr: &EngineFrame, s: &Settings, gauges: &mut Gauges) -> Vec<Field> {
+    let mut r = Rates { gauges, dev };
     match dev.kind {
         Kind::Cpu => cpu(fr),
         Kind::Memory => memory(fr),
-        Kind::Disk if dev.combined() => disks_combined(fr),
-        Kind::Disk => disk(&dev.id, fr),
-        Kind::Network if dev.combined() => nets_combined(fr, bits(s)),
-        Kind::Network => net(&dev.id, fr, bits(s)),
+        Kind::Disk if dev.combined() => disks_combined(fr, &mut r),
+        Kind::Disk => disk(&dev.id, fr, &mut r),
+        Kind::Network if dev.combined() => nets_combined(fr, bits(s), &mut r),
+        Kind::Network => net(&dev.id, fr, bits(s), &mut r),
+    }
+}
+
+/// Key of a device's live readout in the gauge store.
+pub fn gauge_key(d: &Device, part: &str, side: &str) -> String {
+    format!("performance.{}.{part}.{side}", d.key())
+}
+
+/// The rate fields of one device, counting through the gauge store.
+struct Rates<'a> {
+    gauges: &'a mut Gauges,
+    dev: &'a Device,
+}
+
+impl Rates<'_> {
+    fn show(&mut self, name: &str, v: &Value<f64>, network_bits: Option<bool>) -> Option<String> {
+        live_rate(self.gauges, &gauge_key(self.dev, "field", name), v, |x| {
+            format::rate(x, network_bits)
+        })
     }
 }
 
@@ -236,14 +262,14 @@ fn formatted(fr: &EngineFrame, id: &str) -> Value<u64> {
     sum_shown(on_disk.map(|v| &v.capacity))
 }
 
-fn disk(id: &str, fr: &EngineFrame) -> Vec<Field> {
+fn disk(id: &str, fr: &EngineFrame, r: &mut Rates) -> Vec<Field> {
     let mut out = Vec::new();
     if let Some(d) = fr.derived.disks.iter().find(|d| d.id == id) {
         push(&mut out, "Active time", show(&d.active, pct));
         let ms = |v: &f64| format::millis(Some(*v));
         push(&mut out, "Average response time", show(&d.avg_response_ms, ms));
-        push(&mut out, "Read speed", show(&d.read_rate, rate));
-        push(&mut out, "Write speed", show(&d.write_rate, rate));
+        push(&mut out, "Read speed", r.show("read", &d.read_rate, None));
+        push(&mut out, "Write speed", r.show("write", &d.write_rate, None));
     }
     if let Some(r) = fr.snapshot.disk_records().iter().find(|r| r.id == id) {
         push(&mut out, "Capacity", show(&r.capacity, bytes));
@@ -272,26 +298,25 @@ pub fn max_active(fr: &EngineFrame) -> Option<f64> {
         .reduce(f64::max)
 }
 
-fn disks_combined(fr: &EngineFrame) -> Vec<Field> {
+fn disks_combined(fr: &EngineFrame, r: &mut Rates) -> Vec<Field> {
     let t = &fr.derived.disk_total;
     let mut out = Vec::new();
     if let Some(a) = max_active(fr) {
         out.push(("Active time (highest)", format::percent(a)));
     }
-    push(&mut out, "Read speed", show(&t.read_rate, rate));
-    push(&mut out, "Write speed", show(&t.write_rate, rate));
+    push(&mut out, "Read speed", r.show("read", &t.read_rate, None));
+    push(&mut out, "Write speed", r.show("write", &t.write_rate, None));
     let caps = sum_shown(fr.snapshot.disk_records().iter().map(|r| &r.capacity));
     push(&mut out, "Capacity", show(&caps, bytes));
     out.push(("Disks", fr.derived.disks.len().to_string()));
     out
 }
 
-fn net(name: &str, fr: &EngineFrame, bits: bool) -> Vec<Field> {
-    let nr = |v: &f64| format::network_rate(*v, bits);
+fn net(name: &str, fr: &EngineFrame, bits: bool, rt: &mut Rates) -> Vec<Field> {
     let mut out = Vec::new();
     if let Some(n) = fr.derived.nets.iter().find(|n| n.name == name) {
-        push(&mut out, "Send", show(&n.tx_rate, nr));
-        push(&mut out, "Receive", show(&n.rx_rate, nr));
+        push(&mut out, "Send", rt.show("send", &n.tx_rate, Some(bits)));
+        push(&mut out, "Receive", rt.show("receive", &n.rx_rate, Some(bits)));
     }
     let Some(r) = fr.snapshot.net_if_records().iter().find(|r| r.name == name) else {
         return out;
@@ -318,12 +343,11 @@ fn net(name: &str, fr: &EngineFrame, bits: bool) -> Vec<Field> {
     out
 }
 
-fn nets_combined(fr: &EngineFrame, bits: bool) -> Vec<Field> {
+fn nets_combined(fr: &EngineFrame, bits: bool, r: &mut Rates) -> Vec<Field> {
     let t = &fr.derived.net_total;
-    let nr = |v: &f64| format::network_rate(*v, bits);
     let mut out = Vec::new();
-    push(&mut out, "Send", show(&t.tx_rate, nr));
-    push(&mut out, "Receive", show(&t.rx_rate, nr));
+    push(&mut out, "Send", r.show("send", &t.tx_rate, Some(bits)));
+    push(&mut out, "Receive", r.show("receive", &t.rx_rate, Some(bits)));
     let counted: Vec<_> = fr
         .snapshot
         .net_if_records()

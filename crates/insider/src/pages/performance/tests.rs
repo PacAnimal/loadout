@@ -147,6 +147,7 @@ fn render(p: &mut Performance, w: &World, s: &Settings, cols: u16, rows: u16) ->
     let theme = Theme::default();
     let caps = Caps::default();
     let mut slots = Slots::new(false, None);
+    let mut gauges = crate::odometer::Gauges::new();
     let mut t = Terminal::new(TestBackend::new(cols, rows)).unwrap();
     t.draw(|f| {
         let mut ctx = Ctx {
@@ -164,6 +165,7 @@ fn render(p: &mut Performance, w: &World, s: &Settings, cols: u16, rows: u16) ->
             filter: "",
             focused: true,
             now_ns: 0,
+            gauges: &mut gauges,
         };
         p.draw(f, f.area(), &mut ctx);
     })
@@ -464,7 +466,7 @@ fn hidden_not_supported_fields() {
     let w = default_world();
     let s = split();
     let devs = devices::list(Some(&w.frame), &s);
-    let cpu = detail::fields(&devs[0], &w.frame, &s);
+    let cpu = detail::fields(&devs[0], &w.frame, &s, &mut crate::odometer::Gauges::new());
     let labels: Vec<&str> = cpu.iter().map(|f| f.0).collect();
     // base clock, threads, L3 and load are not supplied by the fake → not_supported → hidden
     for gone in ["Base speed", "L3 cache", "Load average", "Threads"] {
@@ -473,7 +475,7 @@ fn hidden_not_supported_fields() {
     for kept in ["Utilization", "Speed", "L1 cache", "L2 cache", "Up time", "Cores"] {
         assert!(labels.contains(&kept), "{kept}: {labels:?}");
     }
-    let mem = detail::fields(&devs[1], &w.frame, &s);
+    let mem = detail::fields(&devs[1], &w.frame, &s, &mut crate::odometer::Gauges::new());
     assert!(!mem.iter().any(|f| f.0 == "Committed"));
     let out = render(&mut Performance::default(), &w, &s, 160, 48);
     assert!(!out.contains("Base speed") && !out.contains("L3 cache"), "{out}");

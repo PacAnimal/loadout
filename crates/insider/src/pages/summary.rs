@@ -16,7 +16,7 @@ use ratatui::widgets::{Block, Paragraph};
 
 use crate::gfx::{GraphView, GraphWidget, MeterWidget, RangeKind};
 use crate::keymap::{Action, Binding, Chord, Context};
-use crate::odometer::Odometer;
+use crate::odometer::Profile;
 use crate::page::{Ctx, EventCtx, ListNav, Page, PageEvent, Target};
 use crate::pages::{cpu_pct, mem_pct, value_text};
 use crate::settings::ThroughputUnit;
@@ -24,6 +24,7 @@ use crate::theme::{Theme, color};
 
 const SLUG: &str = "summary";
 const NEXT_PANEL: &str = "summary.next_panel";
+const READOUT_KEY: &str = "summary.cpu.readout";
 /// inner width from which disk and network tiles move into the top band
 const WIDE: u16 = 150;
 
@@ -87,11 +88,7 @@ pub struct Summary {
     cpu_glow: RankGlow,
     mem_glow: RankGlow,
     glow_generation: Option<u64>,
-    /// big CPU readout, counting like a speedometer; `None` until the first value
-    odometer: Option<Odometer>,
-    /// draw time the odometer was last stepped
-    odometer_ns: u64,
-    /// an animation is still running after the last draw
+    /// a rank glow is still fading after the last draw
     animating: bool,
     readout: Option<SizedReadout>,
     /// widest readout so far, so a shrinking value overwrites the old digits
@@ -195,20 +192,6 @@ impl Summary {
         self.mem_glow.update(&mem, now);
     }
 
-    /// Steps the readout odometer to `now_ns`; the integer to show.
-    fn readout_value(&mut self, pct: Option<f64>, now_ns: u64) -> Option<u32> {
-        let Some(target) = pct else {
-            self.odometer = None;
-            return None;
-        };
-        let dt = now_ns.saturating_sub(self.odometer_ns) as f64 / 1e9;
-        self.odometer_ns = now_ns;
-        let o = self.odometer.get_or_insert_with(|| Odometer::new(target));
-        let v = o.update(target, dt);
-        self.animating |= o.is_moving();
-        Some(v)
-    }
-
     fn card<'a>(&self, t: &Theme, title: &str, f: Focus) -> Block<'a> {
         let b = t.block(title);
         if self.focus == f {
@@ -238,8 +221,8 @@ impl Summary {
             0
         };
         // big readout, integer percent, counting.
-        let shown = self.readout_value(pct, ctx.now_ns);
-        let text = shown.map_or_else(|| format::MISSING.to_string(), |v| format::percent_int(f64::from(v)));
+        let shown = ctx.gauges.follow(READOUT_KEY, pct, &Profile::READOUT);
+        let text = shown.map_or_else(|| format::MISSING.to_string(), format::percent_int);
         self.readout_chars = self.readout_chars.max(text.chars().count()).max(4);
         let text = format!("{text:>w$}", w = self.readout_chars);
         let n = text.chars().count() as u16;
@@ -328,7 +311,7 @@ impl Summary {
             if y >= area.bottom() {
                 return;
             }
-            MeterWidget::new(key, v, label).render(f, Rect { y, height: 1, ..area }, ctx.bloom, ctx.slots, t);
+            MeterWidget::new(key, v, label).render(f, Rect { y, height: 1, ..area }, ctx);
             y += 1;
         }
         if y < area.bottom() {
@@ -396,13 +379,7 @@ impl Summary {
         } else {
             (inner, Rect::default())
         };
-        MeterWidget::new("summary.mem.meter", mem_pct(ctx.frame), "MEM").render(
-            f,
-            Rect { height: 1, ..info },
-            ctx.bloom,
-            ctx.slots,
-            t,
-        );
+        MeterWidget::new("summary.mem.meter", mem_pct(ctx.frame), "MEM").render(f, Rect { height: 1, ..info }, ctx);
         let lines: Vec<Line> = facts.into_iter().map(|(k, v)| kv_line(k, v, info.width, t)).collect();
         if info.height > 1 {
             f.render_widget(
@@ -460,26 +437,19 @@ impl Summary {
         }
         let pct = peak_pct(a, b, scale);
         let label = if which == Focus::Disk { "I/O" } else { "NET" };
-        MeterWidget::new(format!("{key}.meter"), pct, label).render(
-            f,
-            Rect { height: 1, ..inner },
-            ctx.bloom,
-            ctx.slots,
-            t,
-        );
+        MeterWidget::new(format!("{key}.meter"), pct, label).render(f, Rect { height: 1, ..inner }, ctx);
         if inner.height < 2 {
             return;
         }
-        let rate = |v: Option<f64>| match (v, which) {
-            (None, _) => format::MISSING.to_string(),
-            (Some(v), Focus::Disk) => format::byte_rate(v),
-            (Some(v), _) => format::network_rate(v, bits),
-        };
+        let bits = (which != Focus::Disk).then_some(bits);
+        let mut rate =
+            |side: &str, v: Option<f64>| ctx.gauges.rate(&format!("{key}.{side}"), v, |v| format::rate(v, bits));
+        let (ra, rb) = (rate("a", a), rate("b", b));
         let line = Line::from(vec![
             Span::styled(labels[0], t.label()),
-            Span::styled(rate(a), t.value()),
+            Span::styled(ra, t.value()),
             Span::styled(labels[1], t.label()),
-            Span::styled(rate(b), t.value()),
+            Span::styled(rb, t.value()),
         ]);
         f.render_widget(
             Paragraph::new(line),
@@ -1113,6 +1083,7 @@ mod tests {
         let theme = Theme::default();
         let settings = Settings::default();
         let mut slots = Slots::new(false, None);
+        let mut gauges = crate::odometer::Gauges::new();
         let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
         t.draw(|f| {
             let mut ctx = Ctx {
@@ -1127,6 +1098,7 @@ mod tests {
                 filter: "",
                 focused: true,
                 now_ns: 0,
+                gauges: &mut gauges,
             };
             page.draw(f, f.area(), &mut ctx);
         })
@@ -1268,26 +1240,76 @@ mod tests {
 
     #[test]
     fn readout_counts_and_keeps_the_loop_awake() {
-        let mut p = Summary::default();
+        use crate::odometer::Gauges;
+        let mut g = Gauges::new();
         let ms = 1_000_000u64;
+        let at = |g: &mut Gauges, t: u64, v: Option<f64>| {
+            g.begin_frame(t);
+            let shown = g.follow(READOUT_KEY, v, &Profile::READOUT);
+            g.end_frame();
+            shown
+        };
         // the first value shows at once
-        assert_eq!(p.readout_value(Some(42.0), 0), Some(42));
-        assert!(!p.animating);
+        assert_eq!(at(&mut g, 0, Some(42.0)), Some(42.0));
+        assert!(!g.is_moving());
         // a jump counts through the integers between, one redraw every 33 ms
         let mut seen = vec![42];
         let mut t = 0;
         loop {
-            p.animating = false;
             t += 33 * ms;
-            seen.push(p.readout_value(Some(50.0), t).unwrap());
-            if !p.animating {
+            seen.push(at(&mut g, t, Some(50.0)).unwrap() as u32);
+            if !g.is_moving() {
                 break;
             }
             assert!(t < 5_000 * ms);
         }
         seen.dedup();
         assert_eq!(seen, (42..=50).collect::<Vec<u32>>());
-        assert_eq!(p.readout_value(None, t), None);
+        assert_eq!(at(&mut g, t, None), None);
+    }
+
+    #[test]
+    fn meters_and_rates_count_on_redraw() {
+        use crate::odometer::Gauges;
+        let (fr, hist) = frame();
+        let theme = Theme::default();
+        let settings = Settings::default();
+        let caps = Caps::default();
+        let mut page = Summary::default();
+        let mut gauges = Gauges::new();
+        let mut t = Terminal::new(TestBackend::new(180, 50)).unwrap();
+        let mut draw = |page: &mut Summary, gauges: &mut Gauges, fr: &EngineFrame, now_ns: u64| {
+            let mut slots = Slots::new(false, None);
+            gauges.begin_frame(now_ns);
+            t.draw(|f| {
+                let mut ctx = Ctx {
+                    frame: Some(fr),
+                    history: &hist,
+                    theme: &theme,
+                    slots: &mut slots,
+                    settings: &settings,
+                    caps: &caps,
+                    view: GraphView::default(),
+                    bloom: 0.6,
+                    filter: "",
+                    focused: true,
+                    now_ns,
+                    gauges,
+                };
+                page.draw(f, f.area(), &mut ctx);
+            })
+            .unwrap();
+            gauges.end_frame();
+            screen(&t)
+        };
+        let first = draw(&mut page, &mut gauges, &fr, 0);
+        // first sight: everything at its reading, nothing to animate
+        assert!(!gauges.is_empty());
+        assert!(!gauges.is_moving());
+        assert!(first.contains("42"));
+        // redrawing the same frame later keeps everything settled
+        assert_eq!(draw(&mut page, &mut gauges, &fr, 33_000_000), first);
+        assert!(!gauges.is_moving());
     }
 
     #[test]

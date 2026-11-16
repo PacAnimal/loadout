@@ -84,6 +84,8 @@ pub struct App {
     pub now_ns: u64,
     /// the last draw left a page animation running
     pub animating: bool,
+    /// live counting readouts of every page
+    pub gauges: crate::odometer::Gauges,
 }
 
 fn interval_ns(speed: UpdateSpeed) -> u64 {
@@ -147,6 +149,7 @@ impl App {
             out: String::new(),
             now_ns: 0,
             animating: false,
+            gauges: crate::odometer::Gauges::new(),
         }
     }
 
@@ -613,6 +616,7 @@ impl App {
         let now_ns = self
             .now_ns
             .max(self.frame.as_ref().map_or(0, |fr| fr.snapshot.timestamp_ns));
+        self.gauges.begin_frame(now_ns);
         {
             let mut ctx = Ctx {
                 frame: self.frame.as_ref(),
@@ -626,10 +630,12 @@ impl App {
                 filter: &filter,
                 focused,
                 now_ns,
+                gauges: &mut self.gauges,
             };
             self.pages[self.current].draw(f, body, &mut ctx);
         }
-        self.animating = self.pages[self.current].animating();
+        self.gauges.end_frame();
+        self.animating = self.pages[self.current].animating() || self.gauges.is_moving();
         if show_filter && a.body.height > 1 {
             let row = Rect {
                 y: a.body.bottom() - 1,
@@ -1403,6 +1409,89 @@ mod tests {
             }),
             IDLE_MAX
         );
+    }
+
+    #[test]
+    fn wait_goes_idle_once_gauges_settle() {
+        use crate::odometer::{Gauges, Profile};
+        let t0 = Instant::now();
+        let idle = Waits {
+            now: t0,
+            tick: None,
+            last_frame: Some(t0),
+            interval: None,
+            awaiting_frame: false,
+            pending_replies: false,
+            animating: false,
+        };
+        let mut g = Gauges::new();
+        let frame = |g: &mut Gauges, t: u64, cpu: f64, rate: f64| {
+            g.begin_frame(t);
+            g.follow("meter", Some(cpu), &Profile::METER);
+            g.rate("rate", Some(rate), insider_render::format::byte_rate);
+            g.end_frame();
+        };
+        let step = ANIMATION_FRAME.as_nanos() as u64;
+        frame(&mut g, 0, 10.0, 1e3);
+        // first sight: settled, the loop idles
+        assert_eq!(
+            next_wait(&Waits {
+                animating: g.is_moving(),
+                ..idle
+            }),
+            IDLE_MAX
+        );
+        // a new sample: awake at the animation frame period until both have counted there
+        let mut t = 0;
+        let mut frames = 0;
+        loop {
+            t += step;
+            frame(&mut g, t, 70.0, 5e8);
+            if !g.is_moving() {
+                break;
+            }
+            assert_eq!(
+                next_wait(&Waits {
+                    animating: true,
+                    ..idle
+                }),
+                ANIMATION_FRAME
+            );
+            frames += 1;
+            assert!(frames < 300, "settles");
+        }
+        assert!(frames > 3, "it animated");
+        assert_eq!(
+            next_wait(&Waits {
+                animating: g.is_moving(),
+                ..idle
+            }),
+            IDLE_MAX
+        );
+        // the page's readouts gone: nothing to keep awake
+        g.begin_frame(t + step);
+        g.end_frame();
+        assert!(g.is_empty() && !g.is_moving());
+    }
+
+    #[test]
+    fn app_draw_reports_gauges_moving() {
+        let mut a = app();
+        let ms = 1_000_000;
+        a.now_ns = 0;
+        render(&mut a, 120, 40);
+        a.gauges.begin_frame(0);
+        a.gauges.follow("x", Some(10.0), &crate::odometer::Profile::METER);
+        a.gauges.end_frame();
+        a.gauges.begin_frame(33 * ms);
+        a.gauges.follow("x", Some(90.0), &crate::odometer::Profile::METER);
+        a.gauges.end_frame();
+        assert!(a.gauges.is_moving());
+        // the next draw drops keys no page followed, and with nothing moving the loop idles
+        a.now_ns = 66 * ms;
+        render(&mut a, 120, 40);
+        assert!(!a.gauges.is_moving());
+        assert!(!a.animating);
     }
 
     #[test]

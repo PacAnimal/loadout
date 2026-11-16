@@ -195,6 +195,7 @@ fn pages_at_every_size(frame: Option<&EngineFrame>, history: &History, images: b
         for page in pages.iter_mut() {
             // tiny cells keep the raster cheap; layout is in cells and unaffected
             let mut slots = Slots::new(images, Some((2, 4)));
+            let mut gauges = crate::odometer::Gauges::new();
             let mut f = term.get_frame();
             let mut ctx = Ctx {
                 frame,
@@ -208,6 +209,7 @@ fn pages_at_every_size(frame: Option<&EngineFrame>, history: &History, images: b
                 filter: "",
                 focused: true,
                 now_ns: 0,
+                gauges: &mut gauges,
             };
             // a filtered draw on every third size covers the match path
             if (w + h) % 3 == 0 {

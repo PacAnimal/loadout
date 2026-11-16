@@ -22,6 +22,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::canvas::{Canvas, Line as CanvasLine};
 use ratatui::widgets::{Paragraph, Widget};
 
+use crate::odometer::Profile;
 use crate::theme::Theme;
 
 /// below cells with a non-default background, so overlays drawn over a graph hide it
@@ -110,7 +111,7 @@ impl ImageSlot {
     /// Hash of every input that changes the pixels apart from the graph clock: pixel size, theme,
     /// view settings, ranges and the newest point of each series. Scrolling between samples is done with
     /// the placement source rectangle, so `shown_ns` and points sliding out on the left are left out.
-    pub fn fingerprint(&self, px: (u32, u32)) -> u64 {
+    pub fn fingerprint(&self, px: (u32, u32), scale: f32) -> u64 {
         let mut h = DefaultHasher::new();
         px.hash(&mut h);
         match &self.render {
@@ -141,7 +142,8 @@ impl ImageSlot {
             }
             Render::Meter(m) => {
                 1u8.hash(&mut h);
-                m.value_pct.map(f64::to_bits).hash(&mut h);
+                // only what the image shows: a sub-segment move of a counting meter uploads nothing
+                meter_lit(m, px, scale).hash(&mut h);
                 m.bloom.to_bits().hash(&mut h);
             }
         }
@@ -418,7 +420,7 @@ impl Gfx {
             .collect();
         let next: Vec<(String, u64, Rect)> = items
             .iter()
-            .map(|s| (s.key.clone(), s.fingerprint(px(s.area)) ^ theme_hash, s.area))
+            .map(|s| (s.key.clone(), s.fingerprint(px(s.area), scale) ^ theme_hash, s.area))
             .collect();
         let plan = diff(&self.placed, &next, self.replace_all || theme_changed);
         self.replace_all = false;
@@ -587,14 +589,24 @@ fn rasterize_graph(g: &GraphData, theme: &Theme, w: u32, h: u32, scale: f32, ove
     render_graph(&graph_spec(g, theme, overscan), &theme.palette, w, h, scale)
 }
 
-fn rasterize_meter(m: &MeterData, theme: &Theme, w: u32, h: u32, scale: f32) -> RgbaImage {
-    let spec = MeterSpec {
+fn meter_spec(m: &MeterData) -> MeterSpec<'static> {
+    MeterSpec {
         value_pct: m.value_pct,
         orientation: Orientation::Horizontal,
         bloom: m.bloom,
         ..MeterSpec::default()
-    };
-    render_meter(&spec, &theme.palette, w, h, scale)
+    }
+}
+
+/// Lit segments of a meter image of `px` device px.
+fn meter_lit(m: &MeterData, px: (u32, u32), scale: f32) -> usize {
+    let spec = meter_spec(m);
+    let n = insider_render::raster::meter_layout(&spec, px.0, px.1, scale).count;
+    insider_render::lit_count(m.value_pct, n)
+}
+
+fn rasterize_meter(m: &MeterData, theme: &Theme, w: u32, h: u32, scale: f32) -> RgbaImage {
+    render_meter(&meter_spec(m), &theme.palette, w, h, scale)
 }
 
 /// Points of `id` inside the visible window.
@@ -824,13 +836,16 @@ impl MeterWidget {
         }
     }
 
-    /// `label` on the left, meter in the middle, value on the right of a one-row area.
-    pub fn render(&self, f: &mut Frame, area: Rect, bloom: f32, slots: &mut Slots, theme: &Theme) {
+    /// `label` on the left, meter in the middle, value on the right of a one-row area. Bar and value
+    /// count towards the reading through `gauges` under the widget's key.
+    pub fn render(&self, f: &mut Frame, area: Rect, ctx: &mut crate::page::Ctx) {
         if area.width == 0 || area.height == 0 {
             return;
         }
+        let (theme, bloom) = (ctx.theme, ctx.bloom);
+        let value_pct = ctx.gauges.follow(&self.key, self.value_pct, &Profile::METER);
         let label_w = (self.label.chars().count() as u16 + 1).min(area.width / 3);
-        let value = self.value_pct.map_or_else(
+        let value = value_pct.map_or_else(
             || insider_render::format::MISSING.to_string(),
             insider_render::format::percent,
         );
@@ -855,7 +870,7 @@ impl MeterWidget {
         if bar.width == 0 {
             return;
         }
-        if slots.images {
+        if ctx.slots.images {
             let buf = f.buffer_mut();
             for x in bar.left()..bar.right() {
                 for y in bar.top()..bar.bottom() {
@@ -866,15 +881,12 @@ impl MeterWidget {
                 }
             }
         } else {
-            f.render_widget(Paragraph::new(fallback_meter(self.value_pct, bar.width, theme)), bar);
+            f.render_widget(Paragraph::new(fallback_meter(value_pct, bar.width, theme)), bar);
         }
-        slots.push(ImageSlot {
+        ctx.slots.push(ImageSlot {
             key: self.key.clone(),
             area: bar,
-            render: Render::Meter(MeterData {
-                value_pct: self.value_pct,
-                bloom,
-            }),
+            render: Render::Meter(MeterData { value_pct, bloom }),
         });
     }
 }
@@ -945,9 +957,79 @@ mod tests {
                 bloom: 0.6,
             }),
         };
-        assert_eq!(slot(1.0).fingerprint((80, 32)), slot(1.0).fingerprint((80, 32)));
-        assert_ne!(slot(1.0).fingerprint((80, 32)), slot(2.0).fingerprint((80, 32)));
-        assert_ne!(slot(1.0).fingerprint((80, 32)), slot(1.0).fingerprint((90, 32)));
+        assert_eq!(
+            slot(1.0).fingerprint((80, 32), 1.0),
+            slot(1.0).fingerprint((80, 32), 1.0)
+        );
+        assert_ne!(
+            slot(1.0).fingerprint((80, 32), 1.0),
+            slot(20.0).fingerprint((80, 32), 1.0)
+        );
+        assert_ne!(
+            slot(1.0).fingerprint((80, 32), 1.0),
+            slot(1.0).fingerprint((90, 32), 1.0)
+        );
+    }
+
+    #[test]
+    fn meter_fingerprint_ignores_sub_segment_moves() {
+        let slot = |v: Option<f64>| ImageSlot {
+            key: "m".into(),
+            area: r(0),
+            render: Render::Meter(MeterData {
+                value_pct: v,
+                bloom: 0.6,
+            }),
+        };
+        // 80 px wide → 20 segments of 5 %
+        let px = (80, 16);
+        let spec = meter_spec(&MeterData {
+            value_pct: None,
+            bloom: 0.6,
+        });
+        assert_eq!(insider_render::raster::meter_layout(&spec, px.0, px.1, 1.0).count, 20);
+        let fp = |v: Option<f64>| slot(v).fingerprint(px, 1.0);
+        // a counting meter moving inside one segment uploads nothing
+        for v in [40.0, 41.3, 42.5, 44.9] {
+            assert_eq!(fp(Some(v)), fp(Some(40.0)), "{v}");
+        }
+        // the next segment lights up: a new image
+        assert_ne!(fp(Some(45.0)), fp(Some(44.9)));
+        // missing lights nothing, like zero
+        assert_eq!(fp(None), fp(Some(0.0)));
+        // and the bloom still matters
+        let b = ImageSlot {
+            render: Render::Meter(MeterData {
+                value_pct: Some(40.0),
+                bloom: 1.0,
+            }),
+            ..slot(None)
+        };
+        assert_ne!(b.fingerprint(px, 1.0), fp(Some(40.0)));
+    }
+
+    #[test]
+    fn counting_meter_uploads_only_on_segment_changes() {
+        let theme = Theme::default();
+        let mut gfx = Gfx::new(ImageManager::new(insider_kitty::graphics::Medium::Direct));
+        let mut uploads = 0;
+        let mut lit = std::collections::HashSet::new();
+        // a meter counting from 10 % to 90 % in 0.1 % steps over a 20-segment bar
+        for tenth in 100..=900u32 {
+            let v = f64::from(tenth) / 10.0;
+            let mut slots = Slots::new(true, Some((8, 16)));
+            slots.push(ImageSlot {
+                key: "m".into(),
+                area: Rect::new(0, 0, 10, 1),
+                render: Render::Meter(MeterData {
+                    value_pct: Some(v),
+                    bloom: 0.6,
+                }),
+            });
+            uploads += gfx.sync(&slots, &theme).matches("a=t,").count();
+            lit.insert(insider_render::lit_count(Some(v), 20));
+        }
+        assert_eq!(uploads, lit.len(), "one upload per lit-count change");
     }
 
     #[test]

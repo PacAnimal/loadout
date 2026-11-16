@@ -68,6 +68,14 @@ pub fn network_rate(bytes_per_sec: f64, bits: bool) -> String {
     }
 }
 
+/// A byte rate (`None`, disks) or a network rate in the selected mode (`Some(bits)`).
+pub fn rate(bytes_per_sec: f64, network_bits: Option<bool>) -> String {
+    match network_bits {
+        Some(bits) => network_rate(bytes_per_sec, bits),
+        None => byte_rate(bytes_per_sec),
+    }
+}
+
 /// "Scale <rate>" label.
 pub fn network_scale_label(scale_bytes_per_sec: f64) -> String {
     format!("Scale {}", byte_rate(scale_bytes_per_sec))
@@ -239,6 +247,13 @@ mod tests {
         assert_eq!(bit_rate(12_500_000.0), "100 Mbps");
         assert_eq!(bit_rate(5_312_500.0), "42.5 Mbps");
         assert_eq!(network_rate(125.0, false), "125 B/sec");
+    }
+
+    #[test]
+    fn rate_picks_the_unit() {
+        assert_eq!(rate(2048.0, None), byte_rate(2048.0));
+        assert_eq!(rate(125.0, Some(true)), "1.00 Kbps");
+        assert_eq!(rate(125.0, Some(false)), "125 B/sec");
     }
 
     #[test]
