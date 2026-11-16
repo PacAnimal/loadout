@@ -68,7 +68,7 @@ pub struct Profile {
 }
 
 impl Profile {
-    /// Big integer percent readout (Summary CPU).
+    /// Big integer readout (Summary CPU percent, status-bar process count).
     pub const READOUT: Profile = Profile {
         tau_s: TAU_S,
         min_rate: MIN_RATE,

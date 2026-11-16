@@ -18,7 +18,6 @@ use insider_kitty::tty::{Tty, WinSize};
 use insider_kitty::{keyboard, mouse, signals};
 
 use crate::gfx::Gfx;
-use crate::theme::Theme;
 
 static RESTORE: Mutex<String> = Mutex::new(String::new());
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -70,7 +69,8 @@ fn setup_sequence(caps: &Caps, bg: [u8; 3]) -> String {
 }
 
 /// Enters raw mode and the alternate screen, detects capabilities and enables input modes.
-pub fn setup() -> io::Result<Session> {
+/// `bg` becomes the terminal default background for the session.
+pub fn setup(bg: [u8; 3]) -> io::Result<Session> {
     terminal::enable_raw_mode()?;
     ACTIVE.store(true, Ordering::SeqCst);
     install_panic_hook();
@@ -79,11 +79,12 @@ pub fn setup() -> io::Result<Session> {
     crossterm::execute!(out, terminal::EnterAlternateScreen, crossterm::cursor::Hide)?;
     let detected = caps::detect(caps::DETECT_TIMEOUT).unwrap_or_default();
     let caps = detected.caps;
-    out.write_all(setup_sequence(&caps, Theme::default().bg_rgb()).as_bytes())?;
-    out.flush()?;
+    // armed before writing so a failed write or flush still gets undone
     if let Ok(mut r) = RESTORE.lock() {
         *r = restore_sequence(&caps);
     }
+    out.write_all(setup_sequence(&caps, bg).as_bytes())?;
+    out.flush()?;
     Ok(Session {
         caps,
         early_events: detected.events,

@@ -172,6 +172,9 @@ fn hidden(s: &Settings, c: Col) -> bool {
     c != Col::Name && s.process_table_hidden_columns.iter().any(|h| h == c.id())
 }
 
+/// exited-row wash alpha below which the row shows the default background
+const WASH_GONE: f64 = 0.02;
+
 fn mix(a: Rgba, b: Rgba, t: f64) -> Color {
     color(a.lerp(b, t as f32))
 }
@@ -674,7 +677,13 @@ impl Processes {
                 style = style.fg(color(p.caption));
             } else if row.is_exited() {
                 let a = row.exited_alpha(now);
-                style = style.fg(color(p.caption)).bg(mix(p.shadow, p.ramp[2], a));
+                // a spent wash falls back to the default bg rather than an opaque shadow band
+                let bg = if a > WASH_GONE {
+                    mix(p.shadow, p.ramp[2], a)
+                } else {
+                    t.bg()
+                };
+                style = style.fg(color(p.caption)).bg(bg);
             } else if glow_on && !(selected && ctx.focused) {
                 // the glow tints the name text, never the row background
                 let a = self.glow_alpha(&e.key, draw_ns);

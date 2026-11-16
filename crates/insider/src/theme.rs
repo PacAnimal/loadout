@@ -41,11 +41,7 @@ impl Theme {
         [r, g, b]
     }
 
-    /// whole-screen background
-    pub fn base(&self) -> Style {
-        Style::new().bg(self.bg()).fg(color(self.palette.title_light))
-    }
-
+    /// whole-screen and panel background
     pub fn panel(&self) -> Style {
         Style::new().bg(self.bg()).fg(color(self.palette.title_light))
     }
@@ -143,7 +139,6 @@ mod tests {
     fn base_background_is_terminal_default() {
         let t = Theme::default();
         assert_eq!(t.bg(), Color::Reset);
-        assert_eq!(t.base().bg, Some(Color::Reset));
         assert_eq!(t.panel().bg, Some(Color::Reset));
         // deliberately different backgrounds stay explicit
         assert!(matches!(t.selection().bg, Some(Color::Rgb(..))));

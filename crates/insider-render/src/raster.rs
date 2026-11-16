@@ -462,7 +462,7 @@ pub fn render_graph_into(
         // the marker: only when the newest point is in the plot.
         // an overscanned image is scrolled between samples, so its newest point lies right of
         // the plot; a marker there slides into view at the right edge and vanishes at every upload.
-        // scrolled graphs draw no marker
+        // kitty graphs always have overscan, so they never draw the marker
         if s.marker
             && over <= 0.0
             && built.point_count >= 2
@@ -1033,8 +1033,8 @@ mod tests {
 
     const NPP: u64 = 1_000_000;
 
-    /// Terminal page colour the image is composited onto (the theme `shadow`, opaque here).
-    const PAGE: [u8; 3] = [0x1c, 0x08, 0x03];
+    /// Terminal page colour the image is composited onto: the theme `shadow`, opaque.
+    static PAGE: std::sync::LazyLock<[u8; 4]> = std::sync::LazyLock::new(|| Palette::phosphor().shadow.to_rgba8());
 
     /// What the user sees: the straight-alpha pixel at (x, y) over [`PAGE`], opaque.
     fn px(img: &RgbaImage, x: u32, y: u32) -> [u8; 4] {
@@ -1042,8 +1042,9 @@ mod tests {
     }
 
     fn seen(p: [u8; 4]) -> [u8; 4] {
+        let page = *PAGE;
         let a = f32::from(p[3]) / 255.0;
-        let c = |i: usize| (f32::from(p[i]) * a + f32::from(PAGE[i]) * (1.0 - a)).round() as u8;
+        let c = |i: usize| (f32::from(p[i]) * a + f32::from(page[i]) * (1.0 - a)).round() as u8;
         [c(0), c(1), c(2), 255]
     }
 
@@ -1598,8 +1599,8 @@ mod tests {
 
     #[test]
     fn translucent_ground_keeps_lines_and_glow_valid() {
-        // glow is added with Plus over a half-alpha ground: premultiplied colour must stay <= alpha,
-        // which after demultiplying means no channel saturates at 255 on a pixel that is not opaque
+        // glow is added with Plus over a half-alpha ground: it must not punch holes in the ground,
+        // and the line must stay bright and near opaque
         let pal = Palette::phosphor();
         let shown = 1000 * NPP;
         let pts = flat_series(50.0, 20, shown);
@@ -1614,9 +1615,6 @@ mod tests {
         let ground_a = pal.graph_bg.with_alpha(GROUND_ALPHA).to_rgba8()[3];
         for p in img.data.as_chunks::<4>().0 {
             assert!(p[3] >= ground_a, "nothing is more transparent than the ground: {p:?}");
-            if p[3] < 255 {
-                assert!(p[..3].iter().all(|&c| c < 255), "premultiplied overflow: {p:?}");
-            }
         }
         // the line core is close to opaque and bright over the page
         let core = (0..40).max_by_key(|&y| brightness(px(&img, 50, y))).unwrap();

@@ -589,7 +589,7 @@ impl App {
     pub fn draw(&mut self, f: &mut Frame, history: &History) {
         let screen = f.area();
         let theme = self.theme.clone();
-        f.render_widget(Block::new().style(theme.base()), screen);
+        f.render_widget(Block::new().style(theme.panel()), screen);
         let sidebar = self.settings.sidebar_visible.then(|| self.sidebar_width());
         self.areas = chrome::split(screen, sidebar, self.settings.status_bar_visible);
         let a = self.areas;
@@ -881,7 +881,7 @@ fn write_wordmark(out: &mut String, area: Rect, theme: &Theme) {
 pub fn run(args: crate::Args) -> std::io::Result<()> {
     let path = crate::settings::default_path();
     let loaded = path.as_deref().map(Settings::load).unwrap_or_default();
-    let session = match crate::term::setup() {
+    let session = match crate::term::setup(Theme::new(loaded.settings.tint()).bg_rgb()) {
         Ok(s) => s,
         Err(e) => {
             crate::term::restore();
