@@ -613,7 +613,6 @@ dependencies = [
  "insider-providers",
  "insider-render",
  "ratatui",
- "serde",
  "serde_json",
 ]
 
