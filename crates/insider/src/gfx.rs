@@ -5,11 +5,13 @@
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 use insider_core::History;
 use insider_core::history::Point;
 use insider_kitty::graphics::{self, Delete, Format, ImageManager, Place};
 use insider_render::path::throughput_range;
+use insider_render::timex::{Strip, StripPlan};
 use insider_render::{AxisRange, GraphSpec, MeterSpec, Orientation, RgbaImage, SeriesSpec, TimeMap};
 use insider_render::{render_graph, render_meter, timex};
 use ratatui::Frame;
@@ -241,28 +243,40 @@ pub fn diff(prev: &HashMap<String, Placed>, next: &[(String, u64, Rect)], replac
 
 /// Scroll margin right of the newest sample, device-independent px.
 pub const SCROLL_MARGIN_DIP: f64 = 4.0;
+/// Overscan of compressed graphs is rounded up to this (device px) so strip plans can be shared.
+const OVERSCAN_QUANTUM_PX: u32 = 8;
 
 /// How an uploaded graph image maps to the graph clock: it was drawn with `shown0` at the plot's
-/// right edge and `overscan_px` extra pixels for newer times.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// right edge and `overscan_px` extra pixels for newer times, and is shown through one placement
+/// per strip of `plan`.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Scroll {
     pub shown0: u64,
     pub ns_per_pixel: u64,
     pub overscan_px: u32,
     /// plot width in device px (the visible source width)
     pub plot_px: u32,
-    pub src_x: u32,
+    /// clock steps (device px) the image follows before it must be re-rasterised
+    pub reach: u32,
+    pub plan: Arc<StripPlan>,
+    /// source x last placed per strip; `u32::MAX` until placed
+    pub placed: Vec<u32>,
 }
 
 impl Scroll {
-    /// Source x (device px) for `shown`; `None` when the image does not cover it.
+    /// Clock steps (device px) since `shown0`; `None` when the image does not cover `shown`.
     pub fn offset(&self, shown: u64, scale: f32) -> Option<u32> {
         if shown < self.shown0 || self.ns_per_pixel == 0 {
             return None;
         }
         let dip = (shown - self.shown0) as f64 / self.ns_per_pixel as f64;
         let px = (dip * f64::from(scale)).round();
-        (px <= f64::from(self.overscan_px)).then_some(px as u32)
+        (px <= f64::from(self.reach)).then_some(px as u32)
+    }
+
+    /// Source x of strip `i` after `steps` clock steps.
+    pub fn src_x(&self, i: usize, steps: u32) -> u32 {
+        self.plan.strips.get(i).map_or(0, |s| s.x0 + s.offset(steps))
     }
 }
 
@@ -281,12 +295,47 @@ pub fn overscan_px(g: &GraphData, plot_px: u32, scale: f32) -> u32 {
     px.clamp(0.0, cap) as u32
 }
 
+/// [`overscan_px`], rounded up for compressed graphs so their strip plans can be shared.
+fn graph_overscan(g: &GraphData, plot_px: u32, scale: f32) -> u32 {
+    let over = overscan_px(g, plot_px, scale);
+    if TimeMap::new(g.view.multiplier).is_linear() {
+        over
+    } else {
+        over.div_ceil(OVERSCAN_QUANTUM_PX) * OVERSCAN_QUANTUM_PX
+    }
+}
+
+/// Placement of strip `i` of a graph in `area`: pixel-exact at the strip's x inside the plot, its
+/// source rectangle `steps` clock steps on. Columns are only given when they end exactly on the strip,
+/// else the terminal sizes it from the source rectangle, so nothing is scaled.
+fn strip_place(strip: &Strip, i: usize, steps: u32, area: Rect, cell: (u16, u16)) -> (u16, Place) {
+    let cw = u32::from(cell.0.max(1));
+    let x_off = strip.x0 % cw;
+    let span = x_off + strip.width();
+    let cols = if span.is_multiple_of(cw) { span / cw } else { 0 };
+    let col = u32::from(area.x) + strip.x0 / cw;
+    let place = Place {
+        placement: i as u32 + 1,
+        cols: u16::try_from(cols).unwrap_or(0),
+        rows: area.height,
+        x_offset: x_off as u16,
+        z: IMAGE_Z,
+        no_cursor_move: true,
+        src_x: strip.x0 + strip.offset(steps),
+        src_w: strip.width(),
+        ..Place::default()
+    };
+    (u16::try_from(col).unwrap_or(u16::MAX), place)
+}
+
 /// Owns the kitty image ids and produces the escape output after each draw.
 #[derive(Debug)]
 pub struct Gfx {
     manager: ImageManager,
     placed: HashMap<String, Placed>,
     scroll: HashMap<String, Scroll>,
+    /// strip plans by (multiplier, plot px, overscan px)
+    plans: HashMap<(u32, u32, u32), Arc<StripPlan>>,
     replace_all: bool,
     theme_hash: u64,
 }
@@ -297,6 +346,7 @@ impl Gfx {
             manager,
             placed: HashMap::new(),
             scroll: HashMap::new(),
+            plans: HashMap::new(),
             replace_all: false,
             theme_hash: 0,
         }
@@ -308,19 +358,36 @@ impl Gfx {
     }
 
     /// Graph-clock state of an uploaded graph, for tests and diagnostics.
-    pub fn scroll(&self, key: &str) -> Option<Scroll> {
-        self.scroll.get(key).copied()
+    pub fn scroll(&self, key: &str) -> Option<&Scroll> {
+        self.scroll.get(key)
+    }
+
+    fn plan(&mut self, multiplier: u32, plot_px: u32, overscan_px: u32) -> Arc<StripPlan> {
+        let key = (multiplier.clamp(4, 63), plot_px, overscan_px);
+        if self.plans.len() > 64 {
+            self.plans.clear();
+        }
+        self.plans
+            .entry(key)
+            .or_insert_with(|| Arc::new(StripPlan::new(&TimeMap::new(key.0), plot_px, overscan_px)))
+            .clone()
     }
 
     /// Escape output that brings the screen in line with `slots` and `theme`.
     ///
     /// A graph is rasterised once per content change (a new sample, size, theme or view settings),
-    /// with an overscan right of the plot reaching the newest point. Between samples the graph clock
-    /// only moves the placement's source rectangle, a few dozen bytes per step; the source rectangle
-    /// also clips the image to the plot.
-    // with compressed history the whole image scrolls
-    // linearly between samples, so the compressed region moves slightly too fast until the next
-    // sample re-rasterises it at the right place.
+    /// with an overscan right of the plot reaching the newest point, and uploaded once. It is shown
+    /// through one placement per strip of a [`StripPlan`]: between samples the graph clock only moves
+    /// each strip's source rectangle, by the true time→x shift of its columns, so compressed history
+    ///  drifts slower than the 1:1 quarter and the next raster lands
+    /// where the strips already are. Only strips whose rounded offset changed are re-placed, a few
+    /// dozen bytes each; the source rectangles also clip the image to the plot.
+    // every strip reads straight from the one raster. Its source window moves right by at
+    // most the reach, which the overscan covers, and what slides into it from the right is the
+    // neighbouring columns of the same true raster, so no per-strip padding is needed. Strip edges
+    // are chosen so each strip's columns stay within 0.5 device px of their true shift for every step
+    // up to the reach (plus 0.5 px rounding to whole source pixels); when the strip cap shortens the
+    // reach the graph is re-rasterised early.
     pub fn sync(&mut self, slots: &Slots, theme: &Theme) -> String {
         let mut out = String::new();
         let cell = match (slots.images, slots.cell_px) {
@@ -381,14 +448,17 @@ impl Gfx {
             let (w, h) = px(*area);
             let (img, scroll) = match &slot.render {
                 Render::Graph(g) => {
-                    let over = overscan_px(g, w, scale);
+                    let over = graph_overscan(g, w, scale);
+                    let plan = self.plan(g.view.multiplier, w, over);
                     let img = rasterize_graph(g, theme, w + over, h, scale, f64::from(over) / f64::from(scale));
                     let sc = Scroll {
                         shown0: g.view.shown_ns,
                         ns_per_pixel: g.view.ns_per_pixel,
                         overscan_px: over,
                         plot_px: w,
-                        src_x: u32::MAX,
+                        reach: plan.reach.min(over),
+                        placed: vec![u32::MAX; plan.strips.len()],
+                        plan,
                     };
                     (img, Some(sc))
                 }
@@ -404,6 +474,16 @@ impl Gfx {
                     .manager
                     .upload_as(id, img.width, img.height, &img.data, format, None),
             );
+            // strips the new image no longer has
+            let had = self.scroll.get(key.as_str()).map_or(1, |sc| sc.placed.len());
+            let has = scroll.as_ref().map_or(1, |sc| sc.placed.len());
+            for placement in has + 1..=had {
+                out.push_str(&graphics::delete(Delete::Placement {
+                    id,
+                    placement: placement as u32,
+                    free: false,
+                }));
+            }
             self.placed.insert(
                 key.clone(),
                 Placed {
@@ -422,31 +502,39 @@ impl Gfx {
             let Some(p) = self.placed.get_mut(key) else {
                 continue;
             };
-            let mut src = (0, 0);
-            if let (Render::Graph(g), Some(sc)) = (&slot.render, self.scroll.get_mut(key)) {
-                let x = sc.offset(g.view.shown_ns, scale).unwrap_or(sc.overscan_px);
-                if x != sc.src_x {
-                    sc.src_x = x;
-                    place.insert(key);
+            let all = place.contains(key.as_str());
+            if all {
+                p.area = *area;
+            }
+            let id = p.id;
+            match (&slot.render, self.scroll.get_mut(key)) {
+                (Render::Graph(g), Some(sc)) => {
+                    let steps = sc.offset(g.view.shown_ns, scale).unwrap_or(sc.reach);
+                    for (i, strip) in sc.plan.strips.iter().enumerate() {
+                        let x = strip.x0 + strip.offset(steps);
+                        if !all && sc.placed[i] == x {
+                            continue;
+                        }
+                        sc.placed[i] = x;
+                        let (col, pl) = strip_place(strip, i, steps, *area, cell);
+                        out.push_str(&format!("\x1b[{};{}H", area.y + 1, col + 1));
+                        out.push_str(&graphics::place(id, &pl));
+                    }
                 }
-                src = (x, sc.plot_px);
+                _ if all => {
+                    let pl = Place {
+                        placement: 1,
+                        cols: area.width,
+                        rows: area.height,
+                        z: IMAGE_Z,
+                        no_cursor_move: true,
+                        ..Place::default()
+                    };
+                    out.push_str(&format!("\x1b[{};{}H", area.y + 1, area.x + 1));
+                    out.push_str(&graphics::place(id, &pl));
+                }
+                _ => {}
             }
-            if !place.contains(key.as_str()) {
-                continue;
-            }
-            p.area = *area;
-            let place = Place {
-                placement: 1,
-                cols: area.width,
-                rows: area.height,
-                z: IMAGE_Z,
-                no_cursor_move: true,
-                src_x: src.0,
-                src_w: src.1,
-                ..Place::default()
-            };
-            out.push_str(&format!("\x1b[{};{}H", area.y + 1, area.x + 1));
-            out.push_str(&graphics::place(p.id, &place));
         }
         out
     }
@@ -473,7 +561,7 @@ impl Gfx {
     }
 }
 
-fn rasterize_graph(g: &GraphData, theme: &Theme, w: u32, h: u32, scale: f32, overscan: f64) -> RgbaImage {
+fn graph_spec<'a>(g: &'a GraphData, theme: &Theme, overscan: f64) -> GraphSpec<'a> {
     let mut spec = GraphSpec::new(g.view.shown_ns, g.view.ns_per_pixel);
     spec.multiplier = g.view.multiplier;
     spec.smooth = g.view.smooth;
@@ -492,7 +580,11 @@ fn rasterize_graph(g: &GraphData, theme: &Theme, w: u32, h: u32, scale: f32, ove
             ss
         })
         .collect();
-    render_graph(&spec, &theme.palette, w, h, scale)
+    spec
+}
+
+fn rasterize_graph(g: &GraphData, theme: &Theme, w: u32, h: u32, scale: f32, overscan: f64) -> RgbaImage {
+    render_graph(&graph_spec(g, theme, overscan), &theme.palette, w, h, scale)
 }
 
 fn rasterize_meter(m: &MeterData, theme: &Theme, w: u32, h: u32, scale: f32) -> RgbaImage {
@@ -969,7 +1061,7 @@ mod tests {
         assert!(first.contains("f=24"), "opaque graphs go as rgb");
         assert!(first.contains("o=z"), "direct uploads are compressed");
         let sc = gfx.scroll("a").unwrap();
-        assert_eq!(sc.src_x, 0);
+        assert_eq!(sc.placed, vec![0], "uncompressed graphs are one strip");
         assert!(sc.overscan_px >= 16);
         // 16 one-pixel clock steps up to the newest sample: placements only
         let mut last_x = 0;
@@ -978,9 +1070,9 @@ mod tests {
             assert_eq!(uploads(&out), 0, "step {step}");
             assert!(out.len() < 200 * 2, "step {step}: {} bytes", out.len());
             assert_eq!(out.matches("a=p,").count(), 2);
-            let x = gfx.scroll("a").unwrap().src_x;
+            let x = gfx.scroll("a").unwrap().placed[0];
             assert_eq!(x, step as u32);
-            assert!(out.contains(&format!(",x={x},w=320,")), "{out:?}");
+            assert!(out.contains(&format!(",x={x},w=320,c=40,r=4,")), "{out:?}");
             assert!(x > last_x);
             last_x = x;
         }
@@ -989,7 +1081,7 @@ mod tests {
         // a new sample: exactly one upload per graph, source rect back at 0
         let out = gfx.sync(&frame(graph(1601 * NPP, 1616 * NPP)), &theme);
         assert_eq!(uploads(&out), 2);
-        assert_eq!(gfx.scroll("b").unwrap().src_x, 0);
+        assert_eq!(gfx.scroll("b").unwrap().placed, vec![0]);
         assert!(!out.contains(",x="));
     }
 
@@ -1015,11 +1107,363 @@ mod tests {
             s
         };
         gfx.sync(&slots(1000 * NPP), &theme);
-        let over = gfx.scroll("g").unwrap().overscan_px;
-        let within = gfx.sync(&slots(1000 * NPP + u64::from(over) * NPP), &theme);
+        let reach = gfx.scroll("g").unwrap().reach;
+        let within = gfx.sync(&slots(1000 * NPP + u64::from(reach) * NPP), &theme);
         assert_eq!(within.matches("a=t,").count(), 0);
-        let past = gfx.sync(&slots(1000 * NPP + u64::from(over + 1) * NPP), &theme);
+        let past = gfx.sync(&slots(1000 * NPP + u64::from(reach + 1) * NPP), &theme);
         assert_eq!(past.matches("a=t,").count(), 1);
+    }
+
+    // clock: 1 ms per device-independent px, a sample every P px (graphPixelsPerUpdate)
+    const NPP: u64 = 1_000_000;
+    const P: u64 = 16;
+
+    fn wave(shown: u64, newest: u64, m: u32) -> GraphData {
+        let points = (0..=newest / (P * NPP))
+            .map(|k| {
+                Point::value(
+                    k * P * NPP,
+                    50.0 + 30.0 * (k as f64 * std::f64::consts::TAU / 1200.0).sin(),
+                )
+            })
+            .collect();
+        GraphData {
+            series: vec![SeriesData {
+                label: "cpu".into(),
+                points,
+                range: AxisRange::PERCENT,
+                dashed: false,
+            }],
+            view: GraphView {
+                shown_ns: shown,
+                ns_per_pixel: NPP,
+                multiplier: m,
+                // glow excluded from the comparison
+                bloom: 0.0,
+                ..GraphView::default()
+            },
+        }
+    }
+
+    // same clock and overscan, nothing drawn but the grid
+    fn grid_only(shown: u64, newest: u64, m: u32) -> GraphData {
+        let mut g = wave(shown, newest, m);
+        for s in &mut g.series {
+            s.points = s.points.iter().map(|p| Point::gap(p.timestamp_ns)).collect();
+        }
+        g
+    }
+
+    /// Applies the placement escapes in `out` to `screen` (placement → dest x, src x, src w, all in
+    /// device px of a slot at column 0); returns how many placements were sent.
+    fn apply(screen: &mut HashMap<u32, (u32, u32, u32)>, out: &str, cell_w: u32) -> usize {
+        for del in out.split("\x1b_Ga=d,d=i,").skip(1) {
+            let keys = del.split(';').next().unwrap();
+            let p = keys.split(',').find_map(|kv| kv.strip_prefix("p=")).unwrap();
+            screen.remove(&p.parse().unwrap());
+        }
+        let mut n = 0;
+        for seg in out.split("\x1b[").skip(1) {
+            let Some((pos, rest)) = seg.split_once('H') else {
+                continue;
+            };
+            let Some(keys) = rest.strip_prefix("\x1b_Ga=p,") else {
+                continue;
+            };
+            let col: u32 = pos.split(';').nth(1).unwrap().parse().unwrap();
+            let keys = keys.split(';').next().unwrap();
+            let get = |k: &str| {
+                keys.split(',')
+                    .find_map(|kv| kv.strip_prefix(k).and_then(|v| v.strip_prefix('=')))
+                    .map_or(0, |v| v.parse::<i64>().unwrap())
+            };
+            assert_eq!(get("y"), 0);
+            assert_eq!(get("h"), 0, "full image height: rows × cell, never scaled");
+            let dest = (col - 1) * cell_w + get("X") as u32;
+            screen.insert(get("p") as u32, (dest, get("x") as u32, get("w") as u32));
+            n += 1;
+        }
+        n
+    }
+
+    /// The visible plot rebuilt from the uploaded image and the placed source rectangles.
+    fn composite(img: &RgbaImage, screen: &HashMap<u32, (u32, u32, u32)>, w: u32) -> RgbaImage {
+        let h = img.height;
+        let mut out = RgbaImage {
+            width: w,
+            height: h,
+            data: vec![0; (w * h * 4) as usize],
+        };
+        let mut covered = vec![0u32; w as usize];
+        for &(dest, src, sw) in screen.values() {
+            for c in 0..sw {
+                let (d, s) = (dest + c, src + c);
+                assert!(d < w && s < img.width, "strip leaves the plot or the image");
+                covered[d as usize] += 1;
+                for y in 0..h {
+                    let (di, si) = (((y * w + d) * 4) as usize, ((y * img.width + s) * 4) as usize);
+                    out.data[di..di + 4].copy_from_slice(&img.data[si..si + 4]);
+                }
+            }
+        }
+        assert!(covered.iter().all(|&c| c == 1), "strips tile the plot exactly once");
+        out
+    }
+
+    /// Seams where the strip on the right shows its source one or more columns further on: the
+    /// skipped source columns there are the rounding of the true sub-pixel compression.
+    fn skips(screen: &HashMap<u32, (u32, u32, u32)>) -> Vec<u32> {
+        let mut strips: Vec<_> = screen.values().copied().collect();
+        strips.sort_unstable();
+        strips
+            .windows(2)
+            .filter(|p| p[1].1 > p[0].1 + p[0].2)
+            .map(|p| p[1].0)
+            .collect()
+    }
+
+    fn crop(img: &RgbaImage, w: u32) -> RgbaImage {
+        let mut out = RgbaImage {
+            width: w,
+            height: img.height,
+            data: Vec::with_capacity((w * img.height * 4) as usize),
+        };
+        for y in 0..img.height {
+            let i = (y * img.width * 4) as usize;
+            out.data.extend_from_slice(&img.data[i..i + (w * 4) as usize]);
+        }
+        out
+    }
+
+    fn fresh(g: &GraphData, theme: &Theme, w: u32, h: u32, scale: f32) -> RgbaImage {
+        let over = graph_overscan(g, w, scale);
+        crop(
+            &rasterize_graph(g, theme, w + over, h, scale, f64::from(over) / f64::from(scale)),
+            w,
+        )
+    }
+
+    fn sum(p: [u8; 4]) -> i32 {
+        i32::from(p[0]) + i32::from(p[1]) + i32::from(p[2])
+    }
+
+    // brightness-weighted centroid of the line in column x, frame rows excluded
+    fn line_y(img: &RgbaImage, x: u32, bg: i32) -> Option<f64> {
+        let (mut m, mut my) = (0.0, 0.0);
+        for y in 3..img.height - 3 {
+            let wgt = f64::from((sum(img.pixel(x, y).unwrap()) - bg - 100).max(0));
+            m += wgt;
+            my += wgt * f64::from(y);
+        }
+        (m > 0.0).then(|| my / m)
+    }
+
+    // vertical grid lines: lit columns between the first two horizontal grid lines
+    fn grid_cols(img: &RgbaImage, bg: i32) -> Vec<u32> {
+        (0..img.width)
+            .filter(|&x| sum(img.pixel(x, 9).unwrap()) > bg + 3)
+            .collect()
+    }
+
+    const CHANNEL_TOL: i32 = 48;
+
+    /// Compares what the strips show with a fresh raster. The line is checked in columns `lines`:
+    /// left of the oldest drawn point the plain line drops the segment entering the window
+    /// , which a moving raster only does at the next sample. A 1 px
+    /// grid line may drop out for a step at a seam in `skips`.
+    fn assert_matches(
+        got: &RgbaImage,
+        want: &RgbaImage,
+        lines: std::ops::Range<u32>,
+        skips: &[u32],
+        bg: i32,
+        what: &str,
+    ) {
+        assert_eq!((got.width, got.height), (want.width, want.height));
+        for x in lines {
+            match (line_y(got, x, bg), line_y(want, x, bg)) {
+                (Some(a), Some(b)) => {
+                    assert!((a - b).abs() <= 1.0, "{what}: line y {a:.2} vs {b:.2} at x={x}");
+                }
+                (None, None) => {}
+                (a, b) => panic!("{what}: line {a:?} vs {b:?} at x={x}"),
+            }
+        }
+        let off = got
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(want.data.as_chunks::<4>().0)
+            .filter(|(a, b)| (0..3).any(|c| (i32::from(a[c]) - i32::from(b[c])).abs() > CHANNEL_TOL))
+            .count();
+        let total = (got.width * got.height) as usize;
+        assert!(off * 100 <= total, "{what}: {off} of {total} pixels differ");
+        let (gc, wc) = (grid_cols(got, bg), grid_cols(want, bg));
+        let near = |cols: &[u32], x: u32| cols.iter().any(|&c| c.abs_diff(x) <= 1);
+        for &x in &wc {
+            if x >= 2 && x + 2 < got.width && !near(skips, x) {
+                assert!(near(&gc, x), "{what}: grid line at x={x} missing: {gc:?} vs {wc:?}");
+            }
+        }
+        for &x in &gc {
+            if x >= 2 && x + 2 < got.width {
+                assert!(near(&wc, x), "{what}: stray grid line at x={x}: {gc:?} vs {wc:?}");
+            }
+        }
+    }
+
+    // first device column right of the oldest point a raster at `shown` draws
+    fn first_drawn_col(shown: u64, m: u32, w: u32, scale: f64) -> u32 {
+        let dip = f64::from(w) / scale;
+        let span = timex::visible_span_ns(dip, NPP, m);
+        let oldest = timex::oldest_visible_ns(shown, span).div_ceil(P * NPP) * P * NPP;
+        let x = TimeMap::new(m).x_for(oldest, shown, timex::live_span_ns(dip, NPP), 0.0, dip);
+        (x * scale).ceil() as u32 + 2
+    }
+
+    /// Scrolls a graph from one sample to the next with placements only, rebuilds what the terminal
+    /// shows from the escapes and compares it with a fresh raster at the same `shown`.
+    fn check_smooth(m: u32, cell: (u16, u16), make: fn(u64, u64, u32) -> GraphData) {
+        let theme = Theme::default();
+        let bg = sum(theme.palette.graph_bg.to_rgba8());
+        let rows = 128 / cell.1;
+        let area = Rect::new(0, 0, 40, rows);
+        let slots = |g: GraphData| {
+            let mut s = Slots::new(true, Some(cell));
+            s.push(ImageSlot {
+                key: "g".into(),
+                area,
+                render: Render::Graph(g),
+            });
+            s
+        };
+        let scale = slots(make(1, 1, m)).scale();
+        let s = f64::from(scale);
+        let (w, h) = (40 * u32::from(cell.0), u32::from(rows) * u32::from(cell.1));
+        let pp = (P as f64 * s) as u32;
+        let shown0 = 1000 * P * NPP;
+        let newest = shown0 + P * NPP;
+        let at = |steps: u32| shown0 + (f64::from(steps) * NPP as f64 / s) as u64;
+        let uploads = |o: &str| o.matches("a=t,").count();
+        let what = |steps: u32| format!("m={m} scale={scale} steps={steps}");
+
+        let mut gfx = Gfx::new(ImageManager::new(insider_kitty::graphics::Medium::Direct));
+        let mut screen = HashMap::new();
+        let out = gfx.sync(&slots(make(shown0, newest, m)), &theme);
+        assert_eq!(uploads(&out), 1);
+        let sc = gfx.scroll("g").unwrap().clone();
+        let n = sc.plan.strips.len();
+        assert_eq!(apply(&mut screen, &out, u32::from(cell.0)), n);
+        if m == 4 {
+            assert_eq!(n, 1, "uncompressed graphs stay one strip");
+        } else {
+            assert!(n > 8 && n <= insider_render::timex::MAX_STRIPS, "{n} strips");
+        }
+        assert!(
+            sc.reach >= pp,
+            "one sample interval without re-rasterising: reach {}",
+            sc.reach
+        );
+        let g0 = make(shown0, newest, m);
+        let over = sc.overscan_px;
+        let img0 = rasterize_graph(&g0, &theme, w + over, h, scale, f64::from(over) / s);
+        // x = 0 shows `shown` exactly at the plot's right edge
+        let plot = graph_spec(&g0, &theme, f64::from(over) / s).plot_rect(w + over, h, scale);
+        assert_eq!(plot.x, 0.0);
+        assert!(((plot.x + plot.w) * s - f64::from(w)).abs() < 1e-9);
+        let first = |shown: u64| first_drawn_col(shown, m, w, s)..w;
+        assert_eq!(composite(&img0, &screen, w), crop(&img0, w));
+        assert_matches(
+            &composite(&img0, &screen, w),
+            &fresh(&g0, &theme, w, h, scale),
+            0..w,
+            &[],
+            bg,
+            &what(0),
+        );
+
+        let mut moved_total = 0;
+        for steps in 1..pp {
+            let out = gfx.sync(&slots(make(at(steps), newest, m)), &theme);
+            assert_eq!(uploads(&out), 0, "{}: no re-upload between samples", what(steps));
+            let moved = apply(&mut screen, &out, u32::from(cell.0));
+            let expect = sc
+                .plan
+                .strips
+                .iter()
+                .filter(|st| st.offset(steps) != st.offset(steps - 1))
+                .count();
+            assert_eq!(moved, expect, "{}: only strips whose offset changed", what(steps));
+            assert!(
+                out.len() <= 80 * moved,
+                "{}: {} bytes for {moved} strips",
+                what(steps),
+                out.len()
+            );
+            moved_total += moved;
+            if [1, 5, pp - 1].contains(&steps) {
+                let shown = composite(&img0, &screen, w);
+                assert_matches(
+                    &shown,
+                    &fresh(&make(at(steps), newest, m), &theme, w, h, scale),
+                    first(at(steps)),
+                    &skips(&screen),
+                    bg,
+                    &what(steps),
+                );
+            }
+        }
+        assert!(moved_total < n * (pp as usize - 1) || n == 1);
+        let before = composite(&img0, &screen, w);
+        let before_skips = skips(&screen);
+
+        // the next sample arrives at the same `shown`: one upload, and the screen does not jump
+        let g1 = make(at(pp - 1), newest + P * NPP, m);
+        let out = gfx.sync(&slots(g1.clone()), &theme);
+        assert_eq!(uploads(&out), 1);
+        apply(&mut screen, &out, u32::from(cell.0));
+        let sc1 = gfx.scroll("g").unwrap();
+        let over1 = sc1.overscan_px;
+        let img1 = rasterize_graph(&g1, &theme, w + over1, h, scale, f64::from(over1) / s);
+        let after = composite(&img1, &screen, w);
+        assert_eq!(after, crop(&img1, w), "a new image starts at its own raster");
+        // the end marker moves on to the new newest point
+        let marker = (8.0 * s) as u32;
+        assert_matches(
+            &before,
+            &after,
+            first_drawn_col(at(pp - 1), m, w, s)..w - marker,
+            &before_skips,
+            bg,
+            &format!("{} across the sample", what(pp - 1)),
+        );
+    }
+
+    #[test]
+    fn compressed_graph_scrolls_smoothly_m15() {
+        check_smooth(15, (8, 16), wave);
+        check_smooth(15, (16, 32), wave);
+    }
+
+    #[test]
+    fn compressed_graph_scrolls_smoothly_m40() {
+        check_smooth(40, (8, 16), wave);
+        check_smooth(40, (16, 32), wave);
+    }
+
+    #[test]
+    fn uncompressed_graph_scrolls_smoothly() {
+        check_smooth(4, (8, 16), wave);
+        check_smooth(4, (16, 32), wave);
+    }
+
+    #[test]
+    fn grid_does_not_jump() {
+        for m in [4, 15, 40] {
+            check_smooth(m, (8, 16), grid_only);
+            check_smooth(m, (16, 32), grid_only);
+        }
     }
 
     #[test]

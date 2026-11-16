@@ -156,7 +156,9 @@ impl<'a> GraphSpec<'a> {
         }
     }
 
-    /// Plot rect for an image of this size, device-independent px.
+    /// Plot rect for an image of this size, device-independent px. With an overscan the image is
+    /// scrolled by a source rectangle, which has no fixed left or right edge: horizontal padding is
+    /// dropped so the plot's right edge (`shown`) sits exactly `overscan` from the image's right edge.
     pub fn plot_rect(&self, width_px: u32, height_px: u32, scale: f32) -> PlotRect {
         let scale = f64::from(sane_scale(scale));
         let pad = if self.padding.is_finite() {
@@ -164,10 +166,12 @@ impl<'a> GraphSpec<'a> {
         } else {
             0.0
         };
+        let over = self.overscan_dip();
+        let pad_x = if over > 0.0 { 0.0 } else { pad };
         PlotRect::new(
+            pad_x,
             pad,
-            pad,
-            f64::from(width_px) / scale - 2.0 * pad - self.overscan_dip(),
+            f64::from(width_px) / scale - 2.0 * pad_x - over,
             f64::from(height_px) / scale - 2.0 * pad,
         )
     }
@@ -1140,6 +1144,27 @@ mod tests {
         let lit = |x: u32| (0..40).any(|y| brightness(px(&img, x, y)) > bg + 50);
         assert!(lit(50) && lit(110) && lit(128), "line continues into the overscan");
         assert!(!lit(138), "nothing past the newest point");
+    }
+
+    #[test]
+    fn overscan_keeps_shown_at_the_window_edge() {
+        // padding would push `shown` left of a source window as wide as the plot; only vertical
+        // padding applies to a scrolled image
+        let mut spec = bare_spec(1000 * NPP);
+        spec.padding = 6.0;
+        spec.overscan = 20.0;
+        for scale in [1.0f32, 2.0] {
+            let w = (100.0 * scale) as u32;
+            let over = (20.0 * scale) as u32;
+            let plot = spec.plot_rect(w + over, 80, scale);
+            assert_eq!(plot.x, 0.0);
+            assert!(((plot.x + plot.w) * f64::from(scale) - f64::from(w)).abs() < 1e-9);
+            assert_eq!(plot.y, 6.0);
+            assert!((plot.h - (80.0 / f64::from(scale) - 12.0)).abs() < 1e-9);
+        }
+        spec.overscan = 0.0;
+        let plot = spec.plot_rect(100, 80, 1.0);
+        assert_eq!((plot.x, plot.w), (6.0, 88.0));
     }
 
     #[test]
