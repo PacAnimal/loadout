@@ -14,6 +14,7 @@ mod system;
 
 use std::time::Duration;
 
+use insider_core::processes::ProcKey;
 use insider_core::provider::Provider;
 use insider_core::raw::{
     CpuStatic, CpuTimes, DiskRecord, HealthRecord, Load, Memory, NetIfRecord, ProcessAction, ProcessRecord, SystemInfo,
@@ -122,8 +123,8 @@ impl Provider for MacProvider {
         out
     }
 
-    fn process_action(&mut self, pid: u32, action: ProcessAction) -> Result<(), State> {
-        actions::perform(pid, action)
+    fn process_action(&mut self, key: ProcKey, action: ProcessAction) -> Result<(), State> {
+        actions::perform(key, action)
     }
 }
 

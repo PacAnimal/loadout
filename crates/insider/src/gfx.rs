@@ -8,9 +8,9 @@ use std::hash::{Hash, Hasher};
 
 use insider_core::History;
 use insider_core::history::Point;
-use insider_kitty::graphics::{self, Delete, ImageManager, Place};
+use insider_kitty::graphics::{self, Delete, Format, ImageManager, Place};
 use insider_render::path::throughput_range;
-use insider_render::{AxisRange, GraphSpec, MeterSpec, Orientation, SeriesSpec, TimeMap};
+use insider_render::{AxisRange, GraphSpec, MeterSpec, Orientation, RgbaImage, SeriesSpec, TimeMap};
 use insider_render::{render_graph, render_meter, timex};
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -105,7 +105,9 @@ fn hash_f64(h: &mut DefaultHasher, v: f64) {
 }
 
 impl ImageSlot {
-    /// Hash of every input that changes the pixels, including the pixel size.
+    /// Hash of every input that changes the pixels apart from the graph clock: pixel size, theme,
+    /// view settings, ranges and the newest point of each series. Scrolling between samples is done with
+    /// the placement source rectangle, so `shown_ns` and points sliding out on the left are left out.
     pub fn fingerprint(&self, px: (u32, u32)) -> u64 {
         let mut h = DefaultHasher::new();
         px.hash(&mut h);
@@ -114,7 +116,6 @@ impl ImageSlot {
                 0u8.hash(&mut h);
                 let v = &g.view;
                 (
-                    v.shown_ns,
                     v.ns_per_pixel,
                     v.multiplier,
                     v.smooth,
@@ -127,10 +128,12 @@ impl ImageSlot {
                     s.dashed.hash(&mut h);
                     hash_f64(&mut h, s.range.min);
                     hash_f64(&mut h, s.range.max);
-                    s.points.len().hash(&mut h);
-                    for p in &s.points {
-                        (p.timestamp_ns, p.has_value, p.brk).hash(&mut h);
-                        hash_f64(&mut h, p.value);
+                    match s.points.back() {
+                        Some(p) => {
+                            (p.timestamp_ns, p.has_value, p.brk).hash(&mut h);
+                            hash_f64(&mut h, p.value);
+                        }
+                        None => u64::MAX.hash(&mut h),
                     }
                 }
             }
@@ -236,12 +239,56 @@ pub fn diff(prev: &HashMap<String, Placed>, next: &[(String, u64, Rect)], replac
     plan
 }
 
+/// Scroll margin right of the newest sample, device-independent px.
+pub const SCROLL_MARGIN_DIP: f64 = 4.0;
+
+/// How an uploaded graph image maps to the graph clock: it was drawn with `shown0` at the plot's
+/// right edge and `overscan_px` extra pixels for newer times.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Scroll {
+    pub shown0: u64,
+    pub ns_per_pixel: u64,
+    pub overscan_px: u32,
+    /// plot width in device px (the visible source width)
+    pub plot_px: u32,
+    pub src_x: u32,
+}
+
+impl Scroll {
+    /// Source x (device px) for `shown`; `None` when the image does not cover it.
+    pub fn offset(&self, shown: u64, scale: f32) -> Option<u32> {
+        if shown < self.shown0 || self.ns_per_pixel == 0 {
+            return None;
+        }
+        let dip = (shown - self.shown0) as f64 / self.ns_per_pixel as f64;
+        let px = (dip * f64::from(scale)).round();
+        (px <= f64::from(self.overscan_px)).then_some(px as u32)
+    }
+}
+
+/// Overscan (device px) a graph needs: from `shown` to its newest point plus a margin, capped at the
+/// plot width (a longer gap re-rasterises once the image runs out).
+pub fn overscan_px(g: &GraphData, plot_px: u32, scale: f32) -> u32 {
+    let newest = g
+        .series
+        .iter()
+        .filter_map(|s| s.points.back().map(|p| p.timestamp_ns))
+        .max()
+        .unwrap_or(0);
+    let ahead_dip = newest.saturating_sub(g.view.shown_ns) as f64 / g.view.ns_per_pixel.max(1) as f64;
+    let px = ((ahead_dip + SCROLL_MARGIN_DIP) * f64::from(scale)).ceil();
+    let cap = f64::from(plot_px.max(64));
+    px.clamp(0.0, cap) as u32
+}
+
 /// Owns the kitty image ids and produces the escape output after each draw.
 #[derive(Debug)]
 pub struct Gfx {
     manager: ImageManager,
     placed: HashMap<String, Placed>,
+    scroll: HashMap<String, Scroll>,
     replace_all: bool,
+    theme_hash: u64,
 }
 
 impl Gfx {
@@ -249,7 +296,9 @@ impl Gfx {
         Self {
             manager,
             placed: HashMap::new(),
+            scroll: HashMap::new(),
             replace_all: false,
+            theme_hash: 0,
         }
     }
 
@@ -258,7 +307,20 @@ impl Gfx {
         self.replace_all = true;
     }
 
-    /// Escape output that brings the screen in line with `slots` and `palette`.
+    /// Graph-clock state of an uploaded graph, for tests and diagnostics.
+    pub fn scroll(&self, key: &str) -> Option<Scroll> {
+        self.scroll.get(key).copied()
+    }
+
+    /// Escape output that brings the screen in line with `slots` and `theme`.
+    ///
+    /// A graph is rasterised once per content change (a new sample, size, theme or view settings),
+    /// with an overscan right of the plot reaching the newest point. Between samples the graph clock
+    /// only moves the placement's source rectangle, a few dozen bytes per step; the source rectangle
+    /// also clips the image to the plot.
+    // with compressed history the whole image scrolls
+    // linearly between samples, so the compressed region moves slightly too fast until the next
+    // sample re-rasterises it at the right place.
     pub fn sync(&mut self, slots: &Slots, theme: &Theme) -> String {
         let mut out = String::new();
         let cell = match (slots.images, slots.cell_px) {
@@ -268,62 +330,122 @@ impl Gfx {
                 return out;
             }
         };
+        let theme_hash = {
+            let mut h = DefaultHasher::new();
+            format!("{:?}", theme.palette).hash(&mut h);
+            h.finish()
+        };
+        let theme_changed = theme_hash != self.theme_hash;
+        self.theme_hash = theme_hash;
+        let scale = slots.scale();
         let px = |a: Rect| {
             (
                 u32::from(a.width) * u32::from(cell.0),
                 u32::from(a.height) * u32::from(cell.1),
             )
         };
-        let next: Vec<(String, u64, Rect)> = slots
+        let items: Vec<&ImageSlot> = slots
             .items
             .iter()
             .filter(|s| s.area.width > 0 && s.area.height > 0)
-            .map(|s| (s.key.clone(), s.fingerprint(px(s.area)), s.area))
             .collect();
-        let plan = diff(&self.placed, &next, self.replace_all);
+        let next: Vec<(String, u64, Rect)> = items
+            .iter()
+            .map(|s| (s.key.clone(), s.fingerprint(px(s.area)) ^ theme_hash, s.area))
+            .collect();
+        let plan = diff(&self.placed, &next, self.replace_all || theme_changed);
         self.replace_all = false;
         for key in &plan.delete {
             if let Some(p) = self.placed.remove(key) {
                 out.push_str(&self.manager.remove(p.id));
             }
+            self.scroll.remove(key);
         }
-        for key in &plan.upload {
-            let Some(slot) = slots.items.iter().find(|s| &s.key == key) else {
+        let mut upload: HashSet<&str> = plan.upload.iter().map(String::as_str).collect();
+        let mut place: HashSet<&str> = plan.place.iter().map(String::as_str).collect();
+        for slot in &items {
+            let Render::Graph(g) = &slot.render else {
                 continue;
             };
-            let (w, h) = px(slot.area);
-            let img = rasterize(&slot.render, theme, w, h, slots.scale());
+            let covered = self.scroll.get(&slot.key).is_some_and(|sc| {
+                sc.ns_per_pixel == g.view.ns_per_pixel && sc.offset(g.view.shown_ns, scale).is_some()
+            });
+            if !covered {
+                upload.insert(&slot.key);
+            }
+        }
+        for (slot, (key, hash, area)) in items.iter().zip(&next) {
+            if !upload.contains(key.as_str()) {
+                continue;
+            }
+            let (w, h) = px(*area);
+            let (img, scroll) = match &slot.render {
+                Render::Graph(g) => {
+                    let over = overscan_px(g, w, scale);
+                    let img = rasterize_graph(g, theme, w + over, h, scale, f64::from(over) / f64::from(scale));
+                    let sc = Scroll {
+                        shown0: g.view.shown_ns,
+                        ns_per_pixel: g.view.ns_per_pixel,
+                        overscan_px: over,
+                        plot_px: w,
+                        src_x: u32::MAX,
+                    };
+                    (img, Some(sc))
+                }
+                Render::Meter(m) => (rasterize_meter(m, theme, w, h, scale), None),
+            };
             let id = match self.placed.get(key) {
                 Some(p) => p.id,
                 None => self.manager.alloc(),
             };
-            out.push_str(&self.manager.upload(id, img.width, img.height, &img.data, None));
-            let hash = next.iter().find(|n| &n.0 == key).map_or(0, |n| n.1);
+            let format = if img.is_opaque() { Format::Rgb } else { Format::Rgba };
+            out.push_str(
+                &self
+                    .manager
+                    .upload_as(id, img.width, img.height, &img.data, format, None),
+            );
             self.placed.insert(
                 key.clone(),
                 Placed {
                     id,
-                    hash,
-                    area: slot.area,
+                    hash: *hash,
+                    area: *area,
                 },
             );
+            match scroll {
+                Some(sc) => self.scroll.insert(key.clone(), sc),
+                None => self.scroll.remove(key),
+            };
+            place.insert(key);
         }
-        for key in &plan.place {
+        for (slot, (key, _, area)) in items.iter().zip(&next) {
             let Some(p) = self.placed.get_mut(key) else {
                 continue;
             };
-            if let Some(slot) = slots.items.iter().find(|s| &s.key == key) {
-                p.area = slot.area;
+            let mut src = (0, 0);
+            if let (Render::Graph(g), Some(sc)) = (&slot.render, self.scroll.get_mut(key)) {
+                let x = sc.offset(g.view.shown_ns, scale).unwrap_or(sc.overscan_px);
+                if x != sc.src_x {
+                    sc.src_x = x;
+                    place.insert(key);
+                }
+                src = (x, sc.plot_px);
             }
+            if !place.contains(key.as_str()) {
+                continue;
+            }
+            p.area = *area;
             let place = Place {
                 placement: 1,
-                cols: p.area.width,
-                rows: p.area.height,
+                cols: area.width,
+                rows: area.height,
                 z: IMAGE_Z,
                 no_cursor_move: true,
+                src_x: src.0,
+                src_w: src.1,
                 ..Place::default()
             };
-            out.push_str(&format!("\x1b[{};{}H", p.area.y + 1, p.area.x + 1));
+            out.push_str(&format!("\x1b[{};{}H", area.y + 1, area.x + 1));
             out.push_str(&graphics::place(p.id, &place));
         }
         out
@@ -332,7 +454,18 @@ impl Gfx {
     /// Deletes every image this layer owns.
     pub fn clear(&mut self) -> String {
         self.placed.clear();
+        self.scroll.clear();
         self.manager.clear()
+    }
+
+    /// Shared-memory name still pending for image `id`.
+    pub fn pending_shm(&self, id: u32) -> Option<&str> {
+        self.manager.pending_shm(id)
+    }
+
+    /// Forwards a graphics reply (refused shared-memory objects are unlinked).
+    pub fn on_reply(&mut self, reply: &insider_kitty::input::GraphicsReply) -> bool {
+        self.manager.on_reply(reply)
     }
 
     pub fn delete_all() -> String {
@@ -340,38 +473,36 @@ impl Gfx {
     }
 }
 
-fn rasterize(render: &Render, theme: &Theme, w: u32, h: u32, scale: f32) -> insider_render::RgbaImage {
-    match render {
-        Render::Graph(g) => {
-            let mut spec = GraphSpec::new(g.view.shown_ns, g.view.ns_per_pixel);
-            spec.multiplier = g.view.multiplier;
-            spec.smooth = g.view.smooth;
-            spec.bloom = g.view.bloom;
-            spec.series = g
-                .series
-                .iter()
-                .enumerate()
-                .map(|(i, s)| {
-                    let mut ss = SeriesSpec::new(&s.points, s.range);
-                    ss.dashed = s.dashed;
-                    if g.view.color_keyed {
-                        ss.color = Some(theme.palette.series[i % theme.palette.series.len()]);
-                    }
-                    ss
-                })
-                .collect();
-            render_graph(&spec, &theme.palette, w, h, scale)
-        }
-        Render::Meter(m) => {
-            let spec = MeterSpec {
-                value_pct: m.value_pct,
-                orientation: Orientation::Horizontal,
-                bloom: m.bloom,
-                ..MeterSpec::default()
-            };
-            render_meter(&spec, &theme.palette, w, h, scale)
-        }
-    }
+fn rasterize_graph(g: &GraphData, theme: &Theme, w: u32, h: u32, scale: f32, overscan: f64) -> RgbaImage {
+    let mut spec = GraphSpec::new(g.view.shown_ns, g.view.ns_per_pixel);
+    spec.multiplier = g.view.multiplier;
+    spec.smooth = g.view.smooth;
+    spec.bloom = g.view.bloom;
+    spec.overscan = overscan as f32;
+    spec.series = g
+        .series
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let mut ss = SeriesSpec::new(&s.points, s.range);
+            ss.dashed = s.dashed;
+            if g.view.color_keyed {
+                ss.color = Some(theme.palette.series[i % theme.palette.series.len()]);
+            }
+            ss
+        })
+        .collect();
+    render_graph(&spec, &theme.palette, w, h, scale)
+}
+
+fn rasterize_meter(m: &MeterData, theme: &Theme, w: u32, h: u32, scale: f32) -> RgbaImage {
+    let spec = MeterSpec {
+        value_pct: m.value_pct,
+        orientation: Orientation::Horizontal,
+        bloom: m.bloom,
+        ..MeterSpec::default()
+    };
+    render_meter(&spec, &theme.palette, w, h, scale)
 }
 
 /// Points of `id` inside the visible window.
@@ -526,7 +657,12 @@ fn draw_fallback_graph(f: &mut Frame, area: Rect, data: &GraphData, width_dip: f
     let map = TimeMap::new(data.view.multiplier);
     let live = timex::live_span_ns(width_dip, data.view.ns_per_pixel);
     let shown = data.view.shown_ns;
-    let range = data.series.first().map_or(AxisRange::PERCENT, |s| s.range);
+    let range = data
+        .series
+        .first()
+        .map(|s| s.range)
+        .filter(|r| r.min.is_finite() && r.max.is_finite() && r.min < r.max)
+        .unwrap_or(AxisRange::PERCENT);
     let lines: Vec<(Color, Vec<Segment>)> = data
         .series
         .iter()
@@ -540,7 +676,12 @@ fn draw_fallback_graph(f: &mut Frame, area: Rect, data: &GraphData, width_dip: f
                     continue;
                 }
                 let x = map.x_for(p.timestamp_ns, shown, live, 0.0, width_dip);
-                let y = p.value.clamp(s.range.min, s.range.max);
+                let (lo, hi) = (s.range.min.min(s.range.max), s.range.min.max(s.range.max));
+                let y = if lo.is_finite() && hi.is_finite() {
+                    p.value.max(lo).min(hi)
+                } else {
+                    p.value
+                };
                 if let Some((px, py)) = prev {
                     segs.push((px, py, x, y));
                 }
@@ -781,6 +922,133 @@ mod tests {
         let ts: Vec<u64> = p.iter().map(|p| p.timestamp_ns).collect();
         assert_eq!(ts, vec![6_000, 7_000, 8_000, 9_000, 10_000]);
         assert!(series_points(&h, "missing", &view, 30.0).is_empty());
+    }
+
+    #[test]
+    fn graph_scrolls_by_source_rect_between_samples() {
+        const NPP: u64 = 1_000_000;
+        let theme = Theme::default();
+        let mut gfx = Gfx::new(ImageManager::new(insider_kitty::graphics::Medium::Direct));
+        let graph = |shown: u64, newest: u64| {
+            let points: VecDeque<Point> = (0..=newest / (16 * NPP))
+                .map(|k| Point::value(k * 16 * NPP, (k % 7) as f64 * 10.0))
+                .collect();
+            GraphData {
+                series: vec![SeriesData {
+                    label: "cpu".into(),
+                    points,
+                    range: AxisRange::PERCENT,
+                    dashed: false,
+                }],
+                view: GraphView {
+                    shown_ns: shown,
+                    ns_per_pixel: NPP,
+                    ..GraphView::default()
+                },
+            }
+        };
+        let frame = |g: GraphData| {
+            let mut slots = Slots::new(true, Some((8, 16)));
+            for (i, key) in ["a", "b"].iter().enumerate() {
+                slots.push(ImageSlot {
+                    key: (*key).into(),
+                    area: Rect::new(0, 4 * i as u16, 40, 4),
+                    render: Render::Graph(g.clone()),
+                });
+            }
+            slots
+        };
+        let uploads = |s: &str| s.matches("a=t,").count();
+        // newest sample at 1600 ms, the clock 16 px behind it
+        let first = gfx.sync(&frame(graph(1584 * NPP, 1600 * NPP)), &theme);
+        assert_eq!(uploads(&first), 2);
+        assert!(first.contains("f=24"), "opaque graphs go as rgb");
+        assert!(first.contains("o=z"), "direct uploads are compressed");
+        let sc = gfx.scroll("a").unwrap();
+        assert_eq!(sc.src_x, 0);
+        assert!(sc.overscan_px >= 16);
+        // 16 one-pixel clock steps up to the newest sample: placements only
+        let mut last_x = 0;
+        for step in 1..=16u64 {
+            let out = gfx.sync(&frame(graph((1584 + step) * NPP, 1600 * NPP)), &theme);
+            assert_eq!(uploads(&out), 0, "step {step}");
+            assert!(out.len() < 200 * 2, "step {step}: {} bytes", out.len());
+            assert_eq!(out.matches("a=p,").count(), 2);
+            let x = gfx.scroll("a").unwrap().src_x;
+            assert_eq!(x, step as u32);
+            assert!(out.contains(&format!(",x={x},w=320,")), "{out:?}");
+            assert!(x > last_x);
+            last_x = x;
+        }
+        // the clock not moving costs nothing
+        assert_eq!(gfx.sync(&frame(graph(1600 * NPP, 1600 * NPP)), &theme), "");
+        // a new sample: exactly one upload per graph, source rect back at 0
+        let out = gfx.sync(&frame(graph(1601 * NPP, 1616 * NPP)), &theme);
+        assert_eq!(uploads(&out), 2);
+        assert_eq!(gfx.scroll("b").unwrap().src_x, 0);
+        assert!(!out.contains(",x="));
+    }
+
+    #[test]
+    fn graph_reuploads_when_clock_outruns_overscan() {
+        const NPP: u64 = 1_000_000;
+        let theme = Theme::default();
+        let mut gfx = Gfx::new(ImageManager::new(insider_kitty::graphics::Medium::Direct));
+        let slots = |shown: u64| {
+            let mut s = Slots::new(true, Some((8, 16)));
+            s.push(ImageSlot {
+                key: "g".into(),
+                area: Rect::new(0, 0, 10, 2),
+                render: Render::Graph(GraphData {
+                    series: vec![],
+                    view: GraphView {
+                        shown_ns: shown,
+                        ns_per_pixel: NPP,
+                        ..GraphView::default()
+                    },
+                }),
+            });
+            s
+        };
+        gfx.sync(&slots(1000 * NPP), &theme);
+        let over = gfx.scroll("g").unwrap().overscan_px;
+        let within = gfx.sync(&slots(1000 * NPP + u64::from(over) * NPP), &theme);
+        assert_eq!(within.matches("a=t,").count(), 0);
+        let past = gfx.sync(&slots(1000 * NPP + u64::from(over + 1) * NPP), &theme);
+        assert_eq!(past.matches("a=t,").count(), 1);
+    }
+
+    #[test]
+    fn fallback_graph_survives_bad_ranges() {
+        let theme = Theme::default();
+        let g = GraphData {
+            series: vec![SeriesData {
+                label: "x".into(),
+                points: VecDeque::from([Point::value(1, 5.0), Point::value(2, f64::NAN), Point::value(3, 7.0)]),
+                range: AxisRange {
+                    min: f64::NAN,
+                    max: 1.0,
+                },
+                dashed: false,
+            }],
+            view: GraphView {
+                shown_ns: 3,
+                ns_per_pixel: 1,
+                ..GraphView::default()
+            },
+        };
+        let inverted = GraphData {
+            series: vec![SeriesData {
+                range: AxisRange { min: 10.0, max: 0.0 },
+                ..g.series[0].clone()
+            }],
+            ..g.clone()
+        };
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(20, 5)).unwrap();
+        for data in [g, inverted] {
+            t.draw(|f| draw_fallback_graph(f, f.area(), &data, 20.0, &theme))
+                .unwrap();
+        }
     }
 
     #[test]

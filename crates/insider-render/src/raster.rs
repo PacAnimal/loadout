@@ -127,6 +127,9 @@ pub struct GraphSpec<'a> {
     pub show_frame: bool,
     /// Inset of the plot from the image edge, device-independent px.
     pub padding: f32,
+    /// Extra drawing width right of the plot (device-independent px) for newer points, so the image can
+    /// be scrolled with a source rectangle between samples. The time axis keeps the plot width.
+    pub overscan: f32,
 }
 
 impl<'a> GraphSpec<'a> {
@@ -141,6 +144,15 @@ impl<'a> GraphSpec<'a> {
             show_grid: true,
             show_frame: true,
             padding: 0.0,
+            overscan: 0.0,
+        }
+    }
+
+    fn overscan_dip(&self) -> f64 {
+        if self.overscan.is_finite() {
+            f64::from(self.overscan.max(0.0))
+        } else {
+            0.0
         }
     }
 
@@ -155,7 +167,7 @@ impl<'a> GraphSpec<'a> {
         PlotRect::new(
             pad,
             pad,
-            f64::from(width_px) / scale - 2.0 * pad,
+            f64::from(width_px) / scale - 2.0 * pad - self.overscan_dip(),
             f64::from(height_px) / scale - 2.0 * pad,
         )
     }
@@ -361,12 +373,15 @@ pub fn render_graph_into(
     let ts = Transform::from_scale(scale, scale);
     let geo = spec.geometry(width_px, height_px, scale);
     let plot = geo.plot;
+    let over = spec.overscan_dip();
+    // the drawn area: plot plus overscan; a source rectangle clips it to the plot when shown
+    let drawn = PlotRect::new(plot.x, plot.y, plot.w + over, plot.h);
     let has_plot = plot.is_finite() && plot.w > 0.0 && plot.h > 0.0;
     if spec.show_grid && has_plot {
-        draw_grid(&mut pm, &geo, palette, scale);
+        draw_grid(&mut pm, &geo, over, palette, scale);
     }
     let clip = if has_plot {
-        plot_mask(width_px, height_px, plot, scale)
+        plot_mask(width_px, height_px, drawn, scale)
     } else {
         None
     };
@@ -415,7 +430,7 @@ pub fn render_graph_into(
         if s.marker
             && built.point_count >= 2
             && let Some((x, y)) = built.last_point
-            && plot.contains(x, y)
+            && drawn.contains(x, y)
         {
             markers.push((x as f32, y as f32));
         }
@@ -423,7 +438,19 @@ pub fn render_graph_into(
     for (x, y) in markers {
         draw_marker(&mut pm, x, y, palette, ts, clip.as_ref());
     }
-    if spec.show_frame && has_plot {
+    if spec.show_frame && has_plot && over > 0.0 {
+        // a scrolled image has no fixed left / right edge; only top and bottom are framed
+        let stroke = Stroke {
+            width: 1.0,
+            ..Stroke::default()
+        };
+        let (x0, x1) = (drawn.x as f32, (drawn.x + drawn.w) as f32);
+        for y in [plot.y as f32 + 0.5, (plot.y + plot.h) as f32 - 0.5] {
+            if let Some(p) = line_path(x0, y, x1, y) {
+                pm.stroke_path(&p, &paint(palette.frame, BlendMode::SourceOver), &stroke, ts, None);
+            }
+        }
+    } else if spec.show_frame && has_plot {
         let r = Rect::new(
             plot.x as f32 + 0.5,
             plot.y as f32 + 0.5,
@@ -522,7 +549,7 @@ fn draw_marker(pm: &mut Pixmap, x: f32, y: f32, palette: &Palette, ts: Transform
     );
 }
 
-fn draw_grid(pm: &mut Pixmap, geo: &GraphGeometry, palette: &Palette, scale: f32) {
+fn draw_grid(pm: &mut Pixmap, geo: &GraphGeometry, overscan: f64, palette: &Palette, scale: f32) {
     let plot = geo.plot;
     let stroke = Stroke {
         width: 1.0,
@@ -532,21 +559,26 @@ fn draw_grid(pm: &mut Pixmap, geo: &GraphGeometry, palette: &Palette, scale: f32
     // crisp 1 device-px lines at pixel centres
     let snap = |v: f64| ((v * f64::from(scale)).floor() + 0.5) as f32;
     let (top, bottom) = (snap(plot.y), snap(plot.y + plot.h - 1.0 / f64::from(scale)));
-    let (left, right) = (snap(plot.x), snap(plot.x + plot.w - 1.0 / f64::from(scale)));
+    let (left, right) = (snap(plot.x), snap(plot.x + plot.w + overscan - 1.0 / f64::from(scale)));
     let live = geo.live_span_ns();
     let period = geo.ns_per_pixel.saturating_mul(36);
     if geo.shown_ns != 0 && period != 0 && live > 0.0 {
         let map = TimeMap::new(geo.multiplier);
         let phase = geo.shown_ns % period;
         let limit = geo.visible_span_ns() + period as f64;
-        for i in 0..4096u32 {
-            let age_ns = phase as f64 + f64::from(i) * period as f64;
+        // lines newer than `shown` fall in the overscan (negative age, linear)
+        let ahead = (overscan * geo.ns_per_pixel as f64 / period as f64).ceil() as i64;
+        for i in -ahead..4096 {
+            let age_ns = phase as f64 + i as f64 * period as f64;
             if age_ns > limit {
                 break;
             }
             let x = plot.x + plot.w - plot.w * map.distance(age_ns / live);
             if !x.is_finite() || x < plot.x {
                 break;
+            }
+            if x > plot.x + plot.w + overscan {
+                continue;
             }
             let t = ((x - plot.x) / plot.w).clamp(0.0, 1.0) as f32;
             let alpha = 0.06 + (a0 - 0.06) * t * t;
@@ -1086,6 +1118,28 @@ mod tests {
         assert!(brightness(px(&img, 5, 18)) > bg);
         assert!(brightness(px(&img, 5, 36)) > bg);
         assert_eq!(brightness(px(&img, 5, 9)), bg);
+    }
+
+    #[test]
+    fn overscan_draws_newer_points_right_of_the_plot() {
+        // points up to 30 px newer than shown; 40 px overscan on a 100 px plot
+        let pal = Palette::phosphor();
+        let shown = 1000 * NPP;
+        let pts: VecDeque<_> = (0..14u64)
+            .map(|i| HistPoint::value(shown - 100 * NPP + i * 10 * NPP, 50.0))
+            .collect();
+        let mut spec = bare_spec(shown);
+        spec.overscan = 40.0;
+        spec.bloom = 0.0;
+        spec.series.push(SeriesSpec::new(&pts, AxisRange::PERCENT));
+        let plot = spec.plot_rect(140, 40, 1.0);
+        assert_eq!((plot.x, plot.w), (0.0, 100.0));
+        let img = render_graph(&spec, &pal, 140, 40, 1.0);
+        assert_eq!(img.width, 140);
+        let bg = brightness(pal.graph_bg.to_rgba8());
+        let lit = |x: u32| (0..40).any(|y| brightness(px(&img, x, y)) > bg + 50);
+        assert!(lit(50) && lit(110) && lit(128), "line continues into the overscan");
+        assert!(!lit(138), "nothing past the newest point");
     }
 
     #[test]

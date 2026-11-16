@@ -1,6 +1,5 @@
 //! Graph clock: the displayed "now" that scrolls graphs between samples.
 
-const NS_PER_MS: u64 = 1_000_000;
 const SNAP_GAP_NS: u64 = 8_000_000_000;
 const RECENT_SAMPLES: usize = 4;
 
@@ -13,9 +12,9 @@ pub fn sample_interval_ns(speed: UpdateSpeed) -> Option<u64> {
         .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
 }
 
-/// `T` for graph geometry: a paused graph uses the `normal` interval.
+/// `T` for graph geometry in ns, from core's `UpdateSpeed::graph_interval` (paused → `normal`).
 pub fn graph_interval_ns(speed: UpdateSpeed) -> u64 {
-    sample_interval_ns(speed).unwrap_or(1000 * NS_PER_MS)
+    u64::try_from(speed.graph_interval().as_nanos()).unwrap_or(u64::MAX)
 }
 
 /// Normalises a stored `visualFrameRate`: 0, 15, 30, 60; anything else is 60.
@@ -226,7 +225,7 @@ impl GraphClock {
 mod tests {
     use super::*;
 
-    const MS: u64 = NS_PER_MS;
+    const MS: u64 = 1_000_000;
     const S: u64 = 1000 * MS;
 
     #[test]

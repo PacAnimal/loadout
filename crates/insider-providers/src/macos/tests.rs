@@ -2,6 +2,7 @@
 
 use std::process::Command;
 
+use insider_core::processes::ProcKey;
 use insider_core::provider::Provider;
 use insider_core::raw::{NetKind, ProcStatus, ProcessAction};
 use insider_core::value::State;
@@ -88,19 +89,48 @@ fn suspend_resume_kill_child() {
     let mut child = Command::new("sleep").arg("30").spawn().expect("spawn sleep");
     let pid = child.id();
     let mut p = MacProvider::new();
-    assert_eq!(p.process_action(pid, ProcessAction::Suspend), Ok(()));
+    let key = key_of(&mut p, pid);
+    assert_eq!(p.process_action(key, ProcessAction::Suspend), Ok(()));
     let st = wait_child(pid, libc::WUNTRACED);
     assert!(libc::WIFSTOPPED(st), "waitpid status {st:#x}");
     assert_eq!(status_of(&mut p, pid), Some(ProcStatus::Stopped));
-    assert_eq!(p.process_action(pid, ProcessAction::Resume), Ok(()));
+    assert_eq!(p.process_action(key, ProcessAction::Resume), Ok(()));
     let st = wait_child(pid, libc::WCONTINUED);
     assert!(libc::WIFCONTINUED(st), "waitpid status {st:#x}");
     let resumed = status_of(&mut p, pid);
     assert!(resumed.is_some_and(|s| s != ProcStatus::Stopped), "{resumed:?}");
-    assert_eq!(p.process_action(pid, ProcessAction::Kill), Ok(()));
+    assert_eq!(p.process_action(key, ProcessAction::Kill), Ok(()));
     let status = child.wait().expect("reap");
     assert!(!status.success());
-    assert_eq!(p.process_action(pid, ProcessAction::Terminate), Err(State::Unavailable));
+    assert_eq!(p.process_action(key, ProcessAction::Terminate), Err(State::Unavailable));
+}
+
+#[test]
+fn stale_start_time_is_refused() {
+    let mut child = Command::new("sleep").arg("30").spawn().expect("spawn sleep");
+    let pid = child.id();
+    let mut p = MacProvider::new();
+    let key = key_of(&mut p, pid);
+    assert!(key.start_time > 0);
+    let wrong = ProcKey {
+        pid,
+        start_time: key.start_time - 1,
+    };
+    assert_eq!(p.process_action(wrong, ProcessAction::Kill), Err(State::Unavailable));
+    let unknown = ProcKey { pid, start_time: 0 };
+    assert_eq!(p.process_action(unknown, ProcessAction::Kill), Err(State::Unavailable));
+    // the child is untouched: no exit status is pending
+    assert!(child.try_wait().expect("try_wait").is_none());
+    assert_eq!(status_of(&mut p, pid).map(|s| s != ProcStatus::Zombie), Some(true));
+    assert_eq!(p.process_action(key, ProcessAction::Kill), Ok(()));
+    assert!(!child.wait().expect("reap").success());
+}
+
+/// The identity key of `pid` from one process read.
+fn key_of(p: &mut MacProvider, pid: u32) -> ProcKey {
+    let procs = p.processes().get().expect("processes");
+    let r = procs.iter().find(|r| r.pid == pid).expect("child listed");
+    ProcKey::of(r)
 }
 
 /// Blocks until the kernel reports a state change of child `pid` matching `flags`; does not reap.

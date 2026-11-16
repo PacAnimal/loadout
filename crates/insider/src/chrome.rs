@@ -33,7 +33,7 @@ pub fn split(screen: Rect, sidebar: Option<u16>, status: bool) -> Areas {
     } else {
         0
     };
-    let mid_h = screen.height - header_h - status_h;
+    let mid_h = screen.height.saturating_sub(header_h + status_h);
     let header = Rect {
         height: header_h,
         ..screen
@@ -60,7 +60,7 @@ pub fn split(screen: Rect, sidebar: Option<u16>, status: bool) -> Areas {
     let body = Rect {
         x: screen.x + side_w,
         y: mid_y,
-        width: screen.width - side_w,
+        width: screen.width.saturating_sub(side_w),
         height: mid_h,
     };
     Areas {

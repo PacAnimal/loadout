@@ -191,7 +191,12 @@ fn fit(text: &str, w: u16, right: bool) -> String {
 fn centered(area: Rect, w: u16, h: u16) -> Rect {
     let w = w.min(area.width);
     let h = h.min(area.height);
-    Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h)
+    Rect::new(
+        area.x + area.width.saturating_sub(w) / 2,
+        area.y + area.height.saturating_sub(h) / 2,
+        w,
+        h,
+    )
 }
 
 fn inside(r: Rect, col: u16, row: u16) -> bool {
@@ -745,7 +750,7 @@ impl Processes {
             if x >= inner.right() {
                 break;
             }
-            let rect = Rect::new(x, inner.y + r as u16, cw.min(inner.right() - x), 1);
+            let rect = Rect::new(x, inner.y + r as u16, cw.min(inner.right().saturating_sub(x)), 1);
             let line = Line::from(vec![
                 Span::styled(fit(label, label_w, false), t.label()),
                 Span::styled(fit(value, cw.saturating_sub(label_w + 1), false), t.value()),
@@ -815,11 +820,12 @@ impl Processes {
 }
 
 fn send(action: ProcessAction, key: ProcKey, ctx: &mut EventCtx) {
+    // early refusal for rows already gone; the provider re-reads the start time before acting
     let live = ctx
         .frame
         .is_some_and(|f| f.snapshot.process_records().iter().any(|r| ProcKey::of(r) == key));
     if live {
-        ctx.process_action(key.pid, action);
+        ctx.process_action(key, action);
     } else {
         ctx.notice = Some(REUSED.into());
     }

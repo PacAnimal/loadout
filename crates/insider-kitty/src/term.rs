@@ -242,38 +242,10 @@ pub fn pointer_shape(shape: PointerShape) -> String {
     format!("\x1b]22;{}{ST}", shape.name())
 }
 
-/// Pushes a pointer shape onto the terminal's shape stack.
-pub fn pointer_push(shape: PointerShape) -> String {
-    format!("\x1b]22;>{}{ST}", shape.name())
-}
-
-/// Pops the pointer shape stack.
-pub const POINTER_POP: &str = "\x1b]22;<\x1b\\";
-
 /// Queries support for shapes; the reply is `OSC 22 ; 1,0,... ST` in the same order.
 pub fn pointer_query(shapes: &[PointerShape]) -> String {
     let names: Vec<&str> = shapes.iter().map(|s| s.name()).collect();
     format!("\x1b]22;?{}{ST}", names.join(","))
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Urgency {
-    Low,
-    #[default]
-    Normal,
-    Critical,
-}
-
-/// An OSC 99 desktop notification.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Notification<'a> {
-    /// identifier for later updates / close; restricted to `[a-zA-Z0-9_+.-]`
-    pub id: &'a str,
-    pub title: &'a str,
-    pub body: Option<&'a str>,
-    pub urgency: Urgency,
-    /// only show when the window is not focused
-    pub only_when_unfocused: bool,
 }
 
 fn safe_id(id: &str) -> String {
@@ -282,37 +254,15 @@ fn safe_id(id: &str) -> String {
         .collect()
 }
 
-/// Encodes a notification: title chunk (`d=0`), then body (`d=1`). Payloads are base64 (`e=1`).
-pub fn notify(n: &Notification<'_>) -> String {
-    let id = safe_id(n.id);
-    let mut common = format!("i={id}");
-    match n.urgency {
-        Urgency::Normal => {}
-        Urgency::Low => common.push_str(":u=0"),
-        Urgency::Critical => common.push_str(":u=2"),
-    }
-    if n.only_when_unfocused {
-        common.push_str(":o=unfocused");
-    }
-    let title = STANDARD.encode(clean(n.title));
-    match n.body {
-        None => format!("\x1b]99;{common}:d=1:e=1:p=title;{title}{ST}"),
-        Some(body) => {
-            let body = STANDARD.encode(clean(body));
-            format!("\x1b]99;{common}:d=0:e=1:p=title;{title}{ST}\x1b]99;{common}:d=1:e=1:p=body;{body}{ST}")
-        }
-    }
-}
-
-/// Closes a notification by id.
-pub fn notify_close(id: &str) -> String {
-    format!("\x1b]99;i={}:p=close;{ST}", safe_id(id))
-}
-
 /// Asks the terminal which notification features it supports (reply is OSC 99 with `p=?`).
 pub fn notify_query(id: &str) -> String {
     format!("\x1b]99;i={}:p=?;{ST}", safe_id(id))
 }
+
+/// Saves the window title on the terminal's title stack (XTWINOPS 22;0).
+pub const TITLE_PUSH: &str = "\x1b[22;0t";
+/// Restores the title saved by [`TITLE_PUSH`] (XTWINOPS 23;0).
+pub const TITLE_POP: &str = "\x1b[23;0t";
 
 /// OSC 2 window title.
 pub fn window_title(title: &str) -> String {
@@ -405,8 +355,6 @@ mod tests {
     fn pointer_shapes() {
         assert_eq!(pointer_shape(PointerShape::Pointer), "\x1b]22;pointer\x1b\\");
         assert_eq!(pointer_shape(PointerShape::EwResize), "\x1b]22;ew-resize\x1b\\");
-        assert_eq!(pointer_push(PointerShape::Text), "\x1b]22;>text\x1b\\");
-        assert_eq!(POINTER_POP, "\x1b]22;<\x1b\\");
         assert_eq!(
             pointer_query(&[PointerShape::Default, PointerShape::Grab]),
             "\x1b]22;?default,grab\x1b\\"
@@ -414,32 +362,15 @@ mod tests {
     }
 
     #[test]
-    fn notifications() {
-        let n = Notification {
-            id: "cpu alert",
-            title: "Hi",
-            body: Some("there"),
-            urgency: Urgency::Critical,
-            only_when_unfocused: false,
-        };
-        assert_eq!(
-            notify(&n),
-            "\x1b]99;i=cpualert:u=2:d=0:e=1:p=title;SGk=\x1b\\\x1b]99;i=cpualert:u=2:d=1:e=1:p=body;dGhlcmU=\x1b\\"
-        );
-        let n = Notification {
-            id: "a",
-            title: "Hi",
-            body: None,
-            urgency: Urgency::Normal,
-            only_when_unfocused: true,
-        };
-        assert_eq!(notify(&n), "\x1b]99;i=a:o=unfocused:d=1:e=1:p=title;SGk=\x1b\\");
-        assert_eq!(notify_close("a"), "\x1b]99;i=a:p=close;\x1b\\");
+    fn notification_query() {
         assert_eq!(notify_query("q"), "\x1b]99;i=q:p=?;\x1b\\");
+        assert_eq!(notify_query("a b"), "\x1b]99;i=ab:p=?;\x1b\\");
     }
 
     #[test]
     fn title() {
         assert_eq!(window_title("insider\x07"), "\x1b]2;insider\x1b\\");
+        assert_eq!(TITLE_PUSH, "\x1b[22;0t");
+        assert_eq!(TITLE_POP, "\x1b[23;0t");
     }
 }

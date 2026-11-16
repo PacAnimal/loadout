@@ -22,6 +22,14 @@ use crate::settings::Settings;
 const WAIT: Duration = Duration::from_secs(10);
 const SEC: u64 = 1_000_000_000;
 
+/// Identity key of a record built by [`rec`].
+fn pk(pid: u32) -> ProcKey {
+    ProcKey {
+        pid,
+        start_time: u64::from(pid) * 10,
+    }
+}
+
 fn rec(pid: u32, ppid: u32, name: &str, mem: u64, cpu_ns: u64) -> ProcessRecord {
     ProcessRecord {
         pid,
@@ -530,7 +538,7 @@ fn confirmation_sends_process_action() {
     // y confirms
     a.on_event(key('e'));
     a.on_event(key('y'));
-    assert_eq!(a.process_actions, vec![(1, ProcessAction::Terminate)]);
+    assert_eq!(a.process_actions, vec![(pk(1), ProcessAction::Terminate)]);
     // force quit with a click on the button
     a.on_event(key('j'));
     a.on_event(key('K'));
@@ -538,7 +546,7 @@ fn confirmation_sends_process_action() {
     assert!(screen.contains("FORCE QUIT 1 PROCESS?"));
     let (x, y) = find(&screen, "[ Force quit (y) ]").unwrap();
     a.on_event(click(x + 2, y));
-    assert_eq!(a.process_actions[1], (20, ProcessAction::Kill));
+    assert_eq!(a.process_actions[1], (pk(20), ProcessAction::Kill));
     // shift+delete with Enter
     a.on_event(Event::Key(KeyEvent::new(
         KeyCode::Delete,
@@ -548,22 +556,28 @@ fn confirmation_sends_process_action() {
         },
     )));
     a.on_event(code(KeyCode::Enter));
-    assert_eq!(a.process_actions[2], (20, ProcessAction::Kill));
+    assert_eq!(a.process_actions[2], (pk(20), ProcessAction::Kill));
     // suspend / resume need no confirmation
     a.on_event(key('z'));
     a.on_event(key('Z'));
     assert_eq!(
         a.process_actions[3..],
-        [(20, ProcessAction::Suspend), (20, ProcessAction::Resume)]
+        [(pk(20), ProcessAction::Suspend), (pk(20), ProcessAction::Resume)]
     );
 
     // the engine forwards them to the provider; the reply becomes the notice
     rig.handle.push_action_result(Err(State::AccessDenied));
-    let (pid, action) = a.process_actions[0];
-    let reply = rig.engine.process_action(pid, action).recv_timeout(WAIT).unwrap();
-    assert_eq!(rig.handle.action_calls(), vec![(1, ProcessAction::Terminate)]);
-    assert_eq!(action_notice(pid, action, &reply), "End task 1: Access denied");
-    assert_eq!(action_notice(1, ProcessAction::Kill, &Ok(())), "Force quit 1: done");
+    let (key, action) = a.process_actions[0];
+    let reply = rig.engine.process_action(key, action).recv_timeout(WAIT).unwrap();
+    // the provider receives the full identity key (pid + start time)
+    assert_eq!(rig.handle.action_calls(), vec![(pk(1), ProcessAction::Terminate)]);
+    assert_eq!(action_notice(key, action, &reply), "End task 1: Access denied");
+    assert_eq!(action_notice(pk(1), ProcessAction::Kill, &Ok(())), "Force quit 1: done");
+    // gone or PID reused, as the provider found it right before acting
+    assert_eq!(
+        action_notice(pk(1), ProcessAction::Kill, &Err(State::Unavailable)),
+        REUSED
+    );
 }
 
 #[test]
@@ -627,7 +641,7 @@ fn navigation_selects_pid() {
     a.on_event(key('e'));
     a.on_event(key('y'));
     // matched by pid, so the action targets pid 30
-    assert_eq!(a.process_actions, vec![(30, ProcessAction::Terminate)]);
+    assert_eq!(a.process_actions, vec![(pk(30), ProcessAction::Terminate)]);
 }
 
 #[test]

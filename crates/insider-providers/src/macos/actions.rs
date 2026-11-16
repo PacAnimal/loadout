@@ -1,8 +1,10 @@
 //! Process actions.
 
+use insider_core::processes::ProcKey;
 use insider_core::raw::{PriorityLevel, ProcessAction};
 use insider_core::value::State;
 
+use super::processes::read_start_time;
 use super::sys::errno;
 
 /// Signal range accepted for `Signal(n)`.
@@ -41,11 +43,30 @@ pub fn action_error(err: i32) -> State {
     }
 }
 
-pub fn perform(pid: u32, action: ProcessAction) -> Result<(), State> {
-    if pid <= 1 {
+/// Identity re-check: the stored start time against the one read now. Gone or a different start
+/// time → `unavailable` ("exited or PID reused"). An unreadable start time passes only when the
+/// stored key never had one (start time 0); otherwise it is refused.
+pub fn identity(stored: u64, live: Result<u64, State>) -> Result<(), State> {
+    match live {
+        Ok(now) if stored != 0 && now == stored => Ok(()),
+        Ok(_) => Err(State::Unavailable),
+        Err(State::AccessDenied) if stored == 0 => Ok(()),
+        Err(State::AccessDenied) => Err(State::AccessDenied),
+        Err(_) => Err(State::Unavailable),
+    }
+}
+
+pub fn perform(key: ProcKey, action: ProcessAction) -> Result<(), State> {
+    if key.pid <= 1 {
         return Err(State::AccessDenied);
     }
-    let pid = libc::pid_t::try_from(pid).map_err(|_| State::Unavailable)?;
+    let pid = libc::pid_t::try_from(key.pid).map_err(|_| State::Unavailable)?;
+    if let ProcessAction::Signal(_) = action
+        && signal_for(action).is_none()
+    {
+        return Err(State::NotSupported);
+    }
+    identity(key.start_time, read_start_time(pid))?;
     let rc = match action {
         ProcessAction::SetPriority(level) => {
             // SAFETY: setpriority has no memory preconditions.
@@ -92,9 +113,21 @@ mod tests {
     }
 
     #[test]
+    fn identity_rules() {
+        assert_eq!(identity(5, Ok(5)), Ok(()));
+        assert_eq!(identity(5, Ok(6)), Err(State::Unavailable));
+        assert_eq!(identity(0, Ok(6)), Err(State::Unavailable));
+        assert_eq!(identity(5, Err(State::Unavailable)), Err(State::Unavailable));
+        assert_eq!(identity(0, Err(State::Unavailable)), Err(State::Unavailable));
+        assert_eq!(identity(5, Err(State::AccessDenied)), Err(State::AccessDenied));
+        assert_eq!(identity(0, Err(State::AccessDenied)), Ok(()));
+    }
+
+    #[test]
     fn refuses_system_pids() {
-        assert_eq!(perform(0, ProcessAction::Kill), Err(State::AccessDenied));
-        assert_eq!(perform(1, ProcessAction::Terminate), Err(State::AccessDenied));
-        assert_eq!(perform(2, ProcessAction::Signal(99)), Err(State::NotSupported));
+        let k = |pid| ProcKey { pid, start_time: 1 };
+        assert_eq!(perform(k(0), ProcessAction::Kill), Err(State::AccessDenied));
+        assert_eq!(perform(k(1), ProcessAction::Terminate), Err(State::AccessDenied));
+        assert_eq!(perform(k(2), ProcessAction::Signal(99)), Err(State::NotSupported));
     }
 }

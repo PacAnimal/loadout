@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use crate::derive::{DeriveOptions, Derived, Deriver};
 use crate::history::{DEFAULT_RETENTION_NS, History};
+use crate::processes::ProcKey;
 use crate::provider::{Provider, RawSample};
 use crate::raw::{HealthRecord, ProcessAction};
 use crate::snapshot::Snapshot;
@@ -178,7 +179,7 @@ pub enum Command {
     /// Runs [`Provider::process_action`] between ticks, sends the result on `reply`, then samples at
     /// once so the table shows the effect. A panic in the provider is replied as `error`.
     ProcessAction {
-        pid: u32,
+        key: ProcKey,
         action: ProcessAction,
         reply: Sender<Result<(), State>>,
     },
@@ -193,10 +194,10 @@ impl PartialEq for Command {
             (Command::SetRetention(a), Command::SetRetention(b)) => a == b,
             (
                 Command::ProcessAction {
-                    pid: p1, action: a1, ..
+                    key: p1, action: a1, ..
                 },
                 Command::ProcessAction {
-                    pid: p2, action: a2, ..
+                    key: p2, action: a2, ..
                 },
             ) => p1 == p2 && a1 == a2,
             _ => false,
@@ -288,10 +289,10 @@ impl Engine {
 
     /// Queues a process action for the sampler thread; poll the returned receiver for the result.
     /// If the sampler has stopped, the receiver yields `Err(State::Unavailable)` at once.
-    pub fn process_action(&self, pid: u32, action: ProcessAction) -> Receiver<Result<(), State>> {
+    pub fn process_action(&self, key: ProcKey, action: ProcessAction) -> Receiver<Result<(), State>> {
         let (reply, rx) = mpsc::channel();
         let fallback = reply.clone();
-        if !self.send(Command::ProcessAction { pid, action, reply }) {
+        if !self.send(Command::ProcessAction { key, action, reply }) {
             let _ = fallback.send(Err(State::Unavailable));
         }
         rx
@@ -305,11 +306,6 @@ impl Engine {
         newest(queued, slot.take())
     }
 
-    /// Same as [`Engine::try_recv`]: only the newest frame is kept.
-    pub fn try_latest(&self) -> Option<Frame> {
-        self.try_recv()
-    }
-
     /// Blocks up to `timeout` for a frame, then returns the newest one available.
     pub fn recv_timeout(&self, timeout: Duration) -> Option<Frame> {
         if let Some(frame) = self.try_recv() {
@@ -319,18 +315,6 @@ impl Engine {
         let mut slot = lock_slot(&self.latest);
         let queued = newest(queued, self.frames.try_recv().ok());
         newest(queued, slot.take())
-    }
-
-    /// The frame receiver, for callers that wait on it themselves. A frame received here may be
-    /// superseded; call [`Engine::try_latest`] after waking to get the newest.
-    pub fn frames(&self) -> &Receiver<Frame> {
-        &self.frames
-    }
-
-    /// A sender for commands from other threads. `Shutdown` sent here does not cancel a running tick;
-    /// use [`Engine::shutdown`] for that.
-    pub fn command_sender(&self) -> Sender<Command> {
-        self.commands.clone()
     }
 
     pub fn history(&self) -> &HistoryHandle {
@@ -405,9 +389,9 @@ impl Sampler {
                     }
                     false
                 }
-                Wake::Command(Command::ProcessAction { pid, action, reply }) => {
+                Wake::Command(Command::ProcessAction { key, action, reply }) => {
                     let provider = &mut self.provider;
-                    let result = panic::catch_unwind(AssertUnwindSafe(|| provider.process_action(pid, action)))
+                    let result = panic::catch_unwind(AssertUnwindSafe(|| provider.process_action(key, action)))
                         .unwrap_or_else(|payload| {
                             Err(State::Error(format!(
                                 "provider panicked: process_action: {}",
@@ -781,7 +765,7 @@ mod tests {
         for want in 1..=4 {
             assert_eq!(began_rx.recv_timeout(WAIT).expect("tick"), want);
         }
-        let f = engine.try_latest().expect("newest frame");
+        let f = engine.try_recv().expect("newest frame");
         assert_eq!(f.snapshot.generation, 3);
         assert!(engine.try_recv().is_none(), "older frames were dropped");
         release_tx.send(()).unwrap();
@@ -834,19 +818,26 @@ mod tests {
         handle.push_action_result(Err(State::AccessDenied));
         let engine = Engine::start(Box::new(provider), paused(&clock)).unwrap();
 
-        let rx = engine.process_action(42, ProcessAction::Terminate);
+        let (k42, k7) = (
+            ProcKey {
+                pid: 42,
+                start_time: 420,
+            },
+            ProcKey { pid: 7, start_time: 70 },
+        );
+        let rx = engine.process_action(k42, ProcessAction::Terminate);
         assert_eq!(rx.recv_timeout(WAIT).expect("reply"), Ok(()));
         // the action triggers a sample at once, even while paused
         assert_eq!(engine.recv_timeout(WAIT).expect("refresh frame").snapshot.generation, 1);
 
         clock.advance(1);
-        let rx = engine.process_action(7, ProcessAction::Kill);
+        let rx = engine.process_action(k7, ProcessAction::Kill);
         assert_eq!(rx.recv_timeout(WAIT).expect("reply"), Err(State::AccessDenied));
         assert_eq!(engine.recv_timeout(WAIT).expect("refresh frame").snapshot.generation, 2);
 
         assert_eq!(
             handle.action_calls(),
-            vec![(42, ProcessAction::Terminate), (7, ProcessAction::Kill)]
+            vec![(k42, ProcessAction::Terminate), (k7, ProcessAction::Kill)]
         );
         engine.shutdown();
     }
@@ -854,7 +845,7 @@ mod tests {
     struct PanicAction;
 
     impl Provider for PanicAction {
-        fn process_action(&mut self, _pid: u32, _action: ProcessAction) -> Result<(), State> {
+        fn process_action(&mut self, _key: ProcKey, _action: ProcessAction) -> Result<(), State> {
             panic!("nope");
         }
     }
@@ -863,7 +854,7 @@ mod tests {
     fn process_action_panic_is_replied_as_error() {
         let clock = ManualClock::new(1);
         let engine = Engine::start(Box::new(PanicAction), paused(&clock)).unwrap();
-        let rx = engine.process_action(1, ProcessAction::Suspend);
+        let rx = engine.process_action(ProcKey { pid: 1, start_time: 1 }, ProcessAction::Suspend);
         match rx.recv_timeout(WAIT).expect("reply") {
             Err(State::Error(text)) => assert!(text.contains("process_action: nope"), "{text}"),
             other => panic!("unexpected {other:?}"),
@@ -880,7 +871,7 @@ mod tests {
         engine.send(Command::Shutdown);
         // wait for the sampler to exit: the frame channel disconnects
         while engine.frames.recv_timeout(WAIT).is_ok() {}
-        let rx = engine.process_action(1, ProcessAction::Resume);
+        let rx = engine.process_action(ProcKey { pid: 1, start_time: 1 }, ProcessAction::Resume);
         assert_eq!(rx.recv_timeout(WAIT).expect("reply"), Err(State::Unavailable));
     }
 

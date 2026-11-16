@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use insider_core::processes::ProcKey;
 use insider_core::raw::ProcessAction;
 use insider_core::{Command, DeriveOptions, Frame as EngineFrame, History, State, UpdateSpeed};
 use insider_kitty::term::PointerShape;
@@ -76,7 +77,7 @@ pub struct App {
     /// engine commands produced by input, drained by the loop
     pub commands: Vec<Command>,
     /// process actions queued by pages; the loop sends them via `Engine::process_action`
-    pub process_actions: Vec<(u32, ProcessAction)>,
+    pub process_actions: Vec<(ProcKey, ProcessAction)>,
     /// raw escape output (pointer shape) produced by input, written by the loop
     pub out: String,
 }
@@ -173,7 +174,11 @@ impl App {
     }
 
     pub fn bloom(&self) -> f32 {
-        bloom_multiplier(self.settings.visual_bloom_level as f32, false, None)
+        bloom_multiplier(
+            self.settings.visual_bloom_level as f32,
+            self.theme.palette.light_appearance(),
+            None,
+        )
     }
 
     /// History retention for the widest possible graph: the full screen width in graph px.
@@ -716,8 +721,10 @@ impl App {
 /// Pending reply of `Engine::process_action`.
 type ActionReply = std::sync::mpsc::Receiver<Result<(), State>>;
 
-/// Status-bar text for a finished process action.
-pub fn action_notice(pid: u32, action: ProcessAction, result: &Result<(), State>) -> String {
+/// Status-bar text for a finished process action; gone or PID reused (`unavailable`) uses the
+/// identity text.
+pub fn action_notice(key: ProcKey, action: ProcessAction, result: &Result<(), State>) -> String {
+    let pid = key.pid;
     let verb = match action {
         ProcessAction::Terminate => "End task",
         ProcessAction::Kill => "Force quit",
@@ -729,7 +736,7 @@ pub fn action_notice(pid: u32, action: ProcessAction, result: &Result<(), State>
     match result {
         Ok(()) => format!("{verb} {pid}: done"),
         Err(State::AccessDenied) => format!("{verb} {pid}: Access denied"),
-        Err(State::Unavailable) => format!("{verb} {pid}: process exited"),
+        Err(State::Unavailable) => crate::pages::processes::REUSED.to_string(),
         Err(State::NotSupported | State::NotApplicable) => format!("{verb} {pid}: not supported"),
         Err(State::Error(text)) => format!("{verb} {pid}: {text}"),
         Err(other) => format!("{verb} {pid}: {other}"),
@@ -776,8 +783,59 @@ fn draw_help(f: &mut Frame, screen: Rect, bindings: &[Binding], page: &Context, 
     f.render_widget(Paragraph::new(lines), inner);
 }
 
-/// Frame poll period while waiting for input; engine frames arrive on a std channel.
+/// Poll period while a frame or a process-action reply is due; both arrive on std channels.
 const FRAME_POLL: Duration = Duration::from_millis(20);
+/// Longest idle wait: SIGWINCH and SIGTERM only set flags, so they are noticed within this time.
+const IDLE_MAX: Duration = Duration::from_millis(250);
+
+/// What the loop is waiting for, to compute how long it may block on input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Waits {
+    pub now: Instant,
+    /// next graph-clock tick, when the clock runs
+    pub tick: Option<Instant>,
+    /// when the last frame arrived
+    pub last_frame: Option<Instant>,
+    /// sample interval; `None` when paused
+    pub interval: Option<Duration>,
+    /// a frame is due now (startup, refresh, speed change)
+    pub awaiting_frame: bool,
+    /// process-action replies are outstanding
+    pub pending_replies: bool,
+}
+
+/// How long to block on input: the earliest of the graph tick, the next expected sample and the idle
+/// cap. A late sample, an awaited frame or pending replies poll at [`FRAME_POLL`].
+pub fn next_wait(w: &Waits) -> Duration {
+    let until = |t: Instant| t.saturating_duration_since(w.now);
+    let mut wait = IDLE_MAX;
+    if w.awaiting_frame || w.pending_replies {
+        wait = wait.min(FRAME_POLL);
+    }
+    if let Some(t) = w.tick {
+        wait = wait.min(until(t));
+    }
+    if let Some(i) = w.interval {
+        let due = match w.last_frame {
+            Some(l) => until(l + i),
+            None => Duration::ZERO,
+        };
+        // a sample that is late (or the first one) is polled for, not spun on
+        wait = wait.min(if due.is_zero() { FRAME_POLL } else { due });
+    }
+    wait
+}
+
+/// Routes one input event: graphics replies go to the image layer, everything else to the app.
+pub fn dispatch(app: &mut App, gfx: &mut crate::gfx::Gfx, ev: Event) -> bool {
+    match ev {
+        Event::Reply(insider_kitty::Reply::Graphics(g)) => {
+            gfx.on_reply(&g);
+            false
+        }
+        ev => app.on_event(ev),
+    }
+}
 
 fn write_wordmark(out: &mut String, area: Rect, theme: &Theme) {
     use insider_kitty::term::{TextSize, sized_text};
@@ -850,7 +908,10 @@ fn run_session(
     app.resize(size.0);
     let mut dirty = true;
     let mut next_tick: Option<Instant> = None;
-    let mut replies: Vec<(u32, ProcessAction, ActionReply)> = Vec::new();
+    // the engine samples once at start unless paused
+    let mut awaiting_frame = app.settings.update_speed != UpdateSpeed::Paused;
+    let mut last_frame: Option<Instant> = None;
+    let mut replies: Vec<(ProcKey, ProcessAction, ActionReply)> = Vec::new();
 
     while !app.quit && !crate::term::terminate_requested() {
         if dirty {
@@ -876,14 +937,17 @@ fn run_session(
             dirty = false;
         }
         for cmd in std::mem::take(&mut app.commands) {
+            // both sample at once (a speed change unless it pauses)
+            awaiting_frame |=
+                matches!(cmd, Command::Refresh) || matches!(cmd, Command::SetSpeed(s) if s != UpdateSpeed::Paused);
             engine.send(cmd);
         }
-        for (pid, action) in std::mem::take(&mut app.process_actions) {
-            replies.push((pid, action, engine.process_action(pid, action)));
+        for (key, action) in std::mem::take(&mut app.process_actions) {
+            replies.push((key, action, engine.process_action(key, action)));
         }
-        replies.retain(|(pid, action, rx)| match rx.try_recv() {
+        replies.retain(|(key, action, rx)| match rx.try_recv() {
             Ok(result) => {
-                app.notice = Some(action_notice(*pid, *action, &result));
+                app.notice = Some(action_notice(*key, *action, &result));
                 dirty = true;
                 false
             }
@@ -902,20 +966,30 @@ fn run_session(
             (true, Some(ms)) => Some(next_tick.unwrap_or(now + Duration::from_secs_f64(ms / 1000.0))),
             _ => None,
         };
-        let wait = next_tick.map_or(FRAME_POLL, |t| t.saturating_duration_since(now).min(FRAME_POLL));
+        let wait = next_wait(&Waits {
+            now,
+            tick: next_tick,
+            last_frame,
+            interval: app.settings.update_speed.interval(),
+            awaiting_frame,
+            pending_replies: !replies.is_empty(),
+        });
         crossbeam_channel::select! {
             recv(rx) -> ev => match ev {
                 Ok(ev) => {
-                    dirty |= app.on_event(ev);
+                    dirty |= dispatch(&mut app, &mut gfx, ev);
                     while let Ok(ev) = rx.try_recv() {
-                        dirty |= app.on_event(ev);
+                        dirty |= dispatch(&mut app, &mut gfx, ev);
                     }
                 }
+                // the input thread ends on a read error or a termination signal
                 Err(_) => break,
             },
             default(wait) => {}
         }
-        if let Some(frame) = engine.try_latest() {
+        if let Some(frame) = engine.try_recv() {
+            awaiting_frame = false;
+            last_frame = Some(Instant::now());
             dirty |= app.on_frame(frame);
         }
         if let Some(t) = next_tick
@@ -1196,6 +1270,128 @@ mod tests {
         let s = render(&mut a, 100, 20);
         assert!(!s.contains("PAGES"));
         assert!(!s.contains("Generation"));
+    }
+
+    #[test]
+    fn idle_wait_deadlines() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let base = Waits {
+            now: t0 + ms(100),
+            tick: None,
+            last_frame: Some(t0),
+            interval: Some(ms(500)),
+            awaiting_frame: false,
+            pending_replies: false,
+        };
+        // next sample expected 400 ms from now
+        assert_eq!(next_wait(&base), IDLE_MAX.min(ms(400)));
+        // the graph tick is sooner
+        assert_eq!(
+            next_wait(&Waits {
+                tick: Some(t0 + ms(116)),
+                ..base
+            }),
+            ms(16)
+        );
+        // a tick already due: no wait
+        assert_eq!(next_wait(&Waits { tick: Some(t0), ..base }), Duration::ZERO);
+        // paused and nothing pending: the idle cap only
+        let idle = Waits { interval: None, ..base };
+        assert_eq!(next_wait(&idle), IDLE_MAX);
+        // a late sample, an awaited frame or replies poll
+        assert_eq!(
+            next_wait(&Waits {
+                now: t0 + ms(900),
+                ..base
+            }),
+            FRAME_POLL
+        );
+        assert_eq!(
+            next_wait(&Waits {
+                last_frame: None,
+                ..base
+            }),
+            FRAME_POLL
+        );
+        assert_eq!(
+            next_wait(&Waits {
+                awaiting_frame: true,
+                ..idle
+            }),
+            FRAME_POLL
+        );
+        assert_eq!(
+            next_wait(&Waits {
+                pending_replies: true,
+                ..idle
+            }),
+            FRAME_POLL
+        );
+        // slow speed: capped
+        assert_eq!(
+            next_wait(&Waits {
+                interval: Some(ms(2000)),
+                ..base
+            }),
+            IDLE_MAX
+        );
+    }
+
+    #[test]
+    fn graphics_replies_go_to_the_image_layer() {
+        use insider_kitty::Reply;
+        use insider_kitty::graphics::{ImageManager, Medium};
+        use insider_kitty::input::GraphicsReply;
+        let mut a = app();
+        let mut gfx = crate::gfx::Gfx::new(ImageManager::new(Medium::SharedMemory));
+        // upload one meter over shared memory so the manager tracks a pending object
+        let mut slots = Slots::new(true, Some((8, 16)));
+        slots.push(crate::gfx::ImageSlot {
+            key: "m".into(),
+            area: Rect::new(0, 0, 4, 1),
+            render: Render::Meter(crate::gfx::MeterData {
+                value_pct: Some(10.0),
+                bloom: 0.0,
+            }),
+        });
+        let out = gfx.sync(&slots, &a.theme);
+        let id: u32 = out
+            .split(",i=")
+            .nth(1)
+            .and_then(|r| r.split(',').next())
+            .and_then(|n| n.parse().ok())
+            .expect("image id in upload");
+        let reply = GraphicsReply {
+            id: Some(id),
+            number: None,
+            placement: None,
+            ok: false,
+            message: "EBADF:refused".into(),
+        };
+        // shm_open works in the test environment (the kitty crate's own tests rely on it)
+        assert!(out.contains(",t=s,"), "{out:?}");
+        assert!(gfx.pending_shm(id).is_some());
+        let redraw = dispatch(&mut a, &mut gfx, Event::Reply(Reply::Graphics(reply)));
+        assert!(!redraw);
+        assert_eq!(gfx.pending_shm(id), None, "refused object was released");
+        // other events still reach the app
+        assert!(dispatch(&mut a, &mut gfx, key('?')));
+        assert!(matches!(a.overlay, Overlay::Help { .. }));
+        gfx.clear();
+    }
+
+    #[test]
+    fn bloom_follows_light_appearance() {
+        let a = app();
+        let dark = bloom_multiplier(a.settings.visual_bloom_level as f32, false, None);
+        let light = bloom_multiplier(a.settings.visual_bloom_level as f32, true, None);
+        let want = if a.theme.palette.light_appearance() {
+            light
+        } else {
+            dark
+        };
+        assert_eq!(a.bloom(), want);
     }
 
     #[test]

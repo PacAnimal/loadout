@@ -254,6 +254,7 @@ impl Summary {
                 used = rw + 2;
             }
         }
+        let used = used.min(inner.width);
         let side = Rect {
             x: inner.x + used,
             width: inner.width - used,
@@ -355,7 +356,7 @@ impl Summary {
                 Rect { width: w, ..inner },
                 Rect {
                     x: inner.x + w + 1,
-                    width: inner.width - w - 1,
+                    width: inner.width.saturating_sub(w + 1),
                     ..inner
                 },
             )
@@ -367,7 +368,7 @@ impl Summary {
                 },
                 Rect {
                     y: inner.y + info_rows,
-                    height: inner.height - info_rows,
+                    height: inner.height.saturating_sub(info_rows),
                     ..inner
                 },
             )
@@ -387,7 +388,7 @@ impl Summary {
                 Paragraph::new(lines),
                 Rect {
                     y: info.y + 1,
-                    height: info.height - 1,
+                    height: info.height.saturating_sub(1),
                     ..info
                 },
             );
@@ -481,7 +482,7 @@ impl Summary {
                     f,
                     Rect {
                         y: inner.y + 2,
-                        height: inner.height - 2,
+                        height: inner.height.saturating_sub(2),
                         ..inner
                     },
                     ctx.history,
@@ -723,7 +724,7 @@ fn layout(inner: Rect) -> Areas {
         tiles_h = 0;
     }
     top_h = top_h.min(h.saturating_sub(tiles_h + lists_min));
-    let lists_h = h - top_h - tiles_h;
+    let lists_h = h.saturating_sub(top_h + tiles_h);
     if lists_h > lists_max {
         top_h += lists_h - lists_max;
     }

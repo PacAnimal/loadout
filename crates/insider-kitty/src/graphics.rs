@@ -59,6 +59,11 @@ pub struct Place {
     pub z: i32,
     /// keep the cursor in place (`C=1`)
     pub no_cursor_move: bool,
+    /// source rectangle in image pixels (`x=`, `y=`, `w=`, `h=`); zero width/height = to the edge
+    pub src_x: u32,
+    pub src_y: u32,
+    pub src_w: u32,
+    pub src_h: u32,
 }
 
 impl Place {
@@ -69,6 +74,10 @@ impl Place {
             }
         };
         kv("p", self.placement as i64);
+        kv("x", self.src_x as i64);
+        kv("y", self.src_y as i64);
+        kv("w", self.src_w as i64);
+        kv("h", self.src_h as i64);
         kv("c", self.cols as i64);
         kv("r", self.rows as i64);
         kv("X", self.x_offset as i64);
@@ -88,6 +97,8 @@ pub struct Image {
     pub width: u32,
     pub height: u32,
     pub format: Format,
+    /// payload is zlib compressed (`o=z`)
+    pub compressed: bool,
 }
 
 impl Image {
@@ -97,6 +108,7 @@ impl Image {
             width,
             height,
             format: Format::Rgba,
+            compressed: false,
         }
     }
 
@@ -108,6 +120,9 @@ impl Image {
         }
         if let Some(n) = size {
             let _ = write!(s, ",S={n}");
+        }
+        if self.compressed {
+            s.push_str(",o=z");
         }
         if let Some(p) = place {
             p.write_keys(&mut s);
@@ -340,10 +355,40 @@ impl ImageManager {
 
     /// Escape bytes uploading rgba `data` as image `id` (replacing any previous data) and optionally placing it.
     pub fn upload(&mut self, id: u32, width: u32, height: u32, data: &[u8], place: Option<&Place>) -> String {
-        let img = Image::rgba(id, width, height);
-        if let Some(old) = self.shm_names.remove(&id) {
-            unlink_name(&old);
-        }
+        self.upload_as(id, width, height, data, Format::Rgba, place)
+    }
+
+    /// Like [`ImageManager::upload`] for rgba `data` sent as `format`: `Rgb` drops the alpha bytes
+    /// (use it for opaque images). Direct transmissions are zlib compressed (`o=z`); shared memory
+    /// stays raw, the terminal maps it locally.
+    pub fn upload_as(
+        &mut self,
+        id: u32,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        format: Format,
+        place: Option<&Place>,
+    ) -> String {
+        let packed;
+        let data = match format {
+            Format::Rgb => {
+                packed = rgba
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .flat_map(|p| [p[0], p[1], p[2]])
+                    .collect::<Vec<u8>>();
+                &packed[..]
+            }
+            _ => rgba,
+        };
+        let mut img = Image {
+            format,
+            ..Image::rgba(id, width, height)
+        };
+        // the previous object of this id is left alone: the terminal may not have read it yet and
+        // unlinks it itself; refused objects are unlinked in `on_reply`
         let out = match self.medium {
             Medium::SharedMemory => SharedMemory::create(data).ok().map(|shm| {
                 let esc = transmit_shm(&img, place, shm.name(), shm.len());
@@ -353,7 +398,10 @@ impl ImageManager {
             Medium::Direct => None,
         };
         self.sizes.insert(id, (width, height));
-        out.unwrap_or_else(|| transmit_direct(&img, place, data))
+        out.unwrap_or_else(|| {
+            img.compressed = true;
+            transmit_direct(&img, place, &crate::zlib::compress(data))
+        })
     }
 
     /// Feeds a graphics reply. An error for a shared-memory upload unlinks the object the terminal refused.
@@ -421,6 +469,7 @@ mod tests {
             y_offset: 5,
             z: -1,
             no_cursor_move: true,
+            ..Place::default()
         };
         assert_eq!(
             transmit_direct(&img, Some(&p), &[0; 8]),
@@ -476,6 +525,7 @@ mod tests {
             width: 0,
             height: 0,
             format: Format::Png,
+            compressed: false,
         };
         assert_eq!(
             transmit_direct(&img, None, b"x"),
@@ -494,6 +544,30 @@ mod tests {
         };
         assert_eq!(place(4, &p), "\x1b_Ga=p,i=4,p=2,c=20,r=5,C=1,q=2;\x1b\\");
         assert_eq!(place(4, &Place::default()), "\x1b_Ga=p,i=4,q=2;\x1b\\");
+        let src = Place {
+            placement: 1,
+            src_x: 12,
+            src_w: 300,
+            cols: 30,
+            rows: 4,
+            ..Place::default()
+        };
+        assert_eq!(place(4, &src), "\x1b_Ga=p,i=4,p=1,x=12,w=300,c=30,r=4,q=2;\x1b\\");
+    }
+
+    #[test]
+    fn rgb_compressed_direct_upload() {
+        let mut m = ImageManager::new(Medium::Direct);
+        let id = m.alloc();
+        let rgba: Vec<u8> = (0..64 * 64).flat_map(|_| [0x28, 0x0d, 0x05, 0xff]).collect();
+        let esc = m.upload_as(id, 64, 64, &rgba, Format::Rgb, None);
+        assert!(esc.starts_with("\x1b_Ga=t,f=24,t=d,i=1,s=64,v=64,o=z,q=2"), "{esc}");
+        // 12 KiB of flat rgb fits one small escape
+        assert_eq!(esc.matches("\x1b_G").count(), 1);
+        assert!(esc.len() < 400, "{}", esc.len());
+        let payload = esc.split_once(';').unwrap().1.trim_end_matches("\x1b\\");
+        let z = STANDARD.decode(payload).unwrap();
+        assert_eq!(&z[..2], &[0x78, 0x9c]);
     }
 
     #[test]
@@ -554,11 +628,12 @@ mod tests {
         let first = m.pending_shm(id).unwrap().to_owned();
         assert!(shm_exists(&first));
 
-        // a new upload for the same id unlinks the leftover
+        // a new upload for the same id leaves the previous object to the terminal
         m.upload(id, 1, 1, &[1, 2, 3, 4], None);
         let second = m.pending_shm(id).unwrap().to_owned();
         assert_ne!(first, second);
-        assert!(!shm_exists(&first));
+        assert!(shm_exists(&first));
+        unlink_name(&first);
 
         // an error reply unlinks the refused object
         let err = GraphicsReply {
@@ -583,8 +658,8 @@ mod tests {
         assert_eq!((a, b), (1, 2));
         let first = m.upload(a, 1, 1, &[0; 4], None);
         let again = m.upload(a, 2, 1, &[0; 8], None);
-        assert!(first.contains(",i=1,s=1,v=1,"));
-        assert!(again.contains(",i=1,s=2,v=1,"));
+        assert!(first.contains(",i=1,s=1,v=1,o=z,"));
+        assert!(again.contains(",i=1,s=2,v=1,o=z,"));
         assert_eq!(m.size(a), Some((2, 1)));
         assert_eq!(m.size(b), None);
         m.upload(b, 1, 1, &[0; 4], None);

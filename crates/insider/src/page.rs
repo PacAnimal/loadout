@@ -71,7 +71,7 @@ pub struct EventCtx<'a> {
     /// status-bar notice shown after the event
     pub notice: Option<String>,
     /// queued by [`EventCtx::process_action`]; the app sends them to the engine and shows the result
-    pub process_actions: Vec<(u32, ProcessAction)>,
+    pub process_actions: Vec<(ProcKey, ProcessAction)>,
     /// raw escape output (e.g. OSC 52) the loop writes after the event
     pub out: String,
 }
@@ -89,9 +89,10 @@ impl<'a> EventCtx<'a> {
         }
     }
 
-    /// Queues a process action for the engine; its result becomes the status-bar notice.
-    pub fn process_action(&mut self, pid: u32, action: ProcessAction) {
-        self.process_actions.push((pid, action));
+    /// Queues a process action for the engine; its result becomes the status-bar notice. The
+    /// provider re-checks `key` against the live start time.
+    pub fn process_action(&mut self, key: ProcKey, action: ProcessAction) {
+        self.process_actions.push((key, action));
     }
 
     /// Asks the app to open page `slug` and hand it `target` via [`Page::reveal`].

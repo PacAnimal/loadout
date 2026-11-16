@@ -4,6 +4,7 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use crate::processes::ProcKey;
 use crate::raw::{
     CpuClock, CpuStatic, CpuTimes, DiskHealthRecord, DiskRecord, GpuRecord, HealthRecord, Load, MemHw, Memory,
     NetIfRecord, NpuRecord, PowerInfo, PressureInputs, ProcessAction, ProcessNetSample, ProcessRecord, SensorRecord,
@@ -116,11 +117,11 @@ pub trait Provider: Send {
         Value::not_supported()
     }
 
-    /// Performs an action on a process. The provider re-validates identity first and maps errors:
-    /// gone → `unavailable`, refused → `access_denied`, other → `error(text)`. Not called by the
-    /// sampling engine.
-    fn process_action(&mut self, pid: u32, action: ProcessAction) -> Result<(), State> {
-        let _ = (pid, action);
+    /// Performs an action on the process `key`. The provider re-reads the start time right before
+    /// acting and maps errors: gone or PID reused → `unavailable`, refused → `access_denied`, other
+    /// → `error(text)`. Not called by the sampling engine.
+    fn process_action(&mut self, key: ProcKey, action: ProcessAction) -> Result<(), State> {
+        let _ = (key, action);
         Err(State::NotSupported)
     }
 }
@@ -189,8 +190,8 @@ impl<P: Provider + ?Sized> Provider for Box<P> {
     fn process_network(&mut self) -> Value<ProcessNetSample> {
         (**self).process_network()
     }
-    fn process_action(&mut self, pid: u32, action: ProcessAction) -> Result<(), State> {
-        (**self).process_action(pid, action)
+    fn process_action(&mut self, key: ProcKey, action: ProcessAction) -> Result<(), State> {
+        (**self).process_action(key, action)
     }
 }
 
@@ -231,7 +232,7 @@ struct Script {
     current: RawSample,
     ticks: u64,
     action_results: VecDeque<Result<(), State>>,
-    action_calls: Vec<(u32, ProcessAction)>,
+    action_calls: Vec<(ProcKey, ProcessAction)>,
 }
 
 /// Replays scripted [`RawSample`]s, one per tick; when the queue runs dry the last sample repeats.
@@ -298,7 +299,7 @@ impl FakeHandle {
     }
 
     /// Every `process_action` call so far, in order.
-    pub fn action_calls(&self) -> Vec<(u32, ProcessAction)> {
+    pub fn action_calls(&self) -> Vec<(ProcKey, ProcessAction)> {
         lock(&self.script).action_calls.clone()
     }
 }
@@ -371,9 +372,9 @@ impl Provider for FakeProvider {
     fn process_network(&mut self) -> Value<ProcessNetSample> {
         self.current(|s| s.process_network.clone())
     }
-    fn process_action(&mut self, pid: u32, action: ProcessAction) -> Result<(), State> {
+    fn process_action(&mut self, key: ProcKey, action: ProcessAction) -> Result<(), State> {
         let mut script = lock(&self.script);
-        script.action_calls.push((pid, action));
+        script.action_calls.push((key, action));
         script.action_results.pop_front().unwrap_or(Err(State::NotSupported))
     }
 }
@@ -396,9 +397,13 @@ mod tests {
         assert_eq!(p.disk_health().state, State::NotSupported);
         assert_eq!(p.wifi().state, State::NotSupported);
         assert_eq!(p.process_network().state, State::NotSupported);
-        assert_eq!(p.process_action(1, ProcessAction::Terminate), Err(State::NotSupported));
+        let key = ProcKey { pid: 1, start_time: 9 };
+        assert_eq!(
+            p.process_action(key, ProcessAction::Terminate),
+            Err(State::NotSupported)
+        );
         let mut boxed: Box<dyn Provider> = Box::new(NullProvider);
-        assert_eq!(boxed.process_action(1, ProcessAction::Kill), Err(State::NotSupported));
+        assert_eq!(boxed.process_action(key, ProcessAction::Kill), Err(State::NotSupported));
     }
 
     #[test]
@@ -424,11 +429,13 @@ mod tests {
         let mut p = FakeProvider::default();
         let h = p.handle();
         h.push_action_result(Ok(()));
-        assert_eq!(p.process_action(5, ProcessAction::Terminate), Ok(()));
-        assert_eq!(p.process_action(6, ProcessAction::Kill), Err(State::NotSupported));
+        let (a, b) = (ProcKey { pid: 5, start_time: 50 }, ProcKey { pid: 6, start_time: 60 });
+        assert_eq!(p.process_action(a, ProcessAction::Terminate), Ok(()));
+        assert_eq!(p.process_action(b, ProcessAction::Kill), Err(State::NotSupported));
+        // the recorded calls carry the full identity key
         assert_eq!(
             h.action_calls(),
-            vec![(5, ProcessAction::Terminate), (6, ProcessAction::Kill)]
+            vec![(a, ProcessAction::Terminate), (b, ProcessAction::Kill)]
         );
     }
 

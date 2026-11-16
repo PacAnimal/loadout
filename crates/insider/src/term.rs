@@ -11,16 +11,14 @@ use crossbeam_channel::Sender;
 use crossterm::terminal;
 use insider_kitty::caps::{self, Caps};
 use insider_kitty::input::{ESC_TIMEOUT, Event, Parser};
-use insider_kitty::term::{PointerShape, pointer_shape, window_title};
+use insider_kitty::term::{PointerShape, TITLE_POP, TITLE_PUSH, pointer_shape, window_title};
 use insider_kitty::tty::{Tty, WinSize};
-use insider_kitty::{keyboard, mouse};
+use insider_kitty::{keyboard, mouse, signals};
 
 use crate::gfx::Gfx;
 
 static RESTORE: Mutex<String> = Mutex::new(String::new());
 static ACTIVE: AtomicBool = AtomicBool::new(false);
-static TERMINATE: AtomicBool = AtomicBool::new(false);
-static RESIZED: AtomicBool = AtomicBool::new(false);
 
 /// What `setup` turned on; `restore` undoes it in reverse.
 pub struct Session {
@@ -37,12 +35,32 @@ fn restore_sequence(caps: &Caps) -> String {
     if caps.pointer_shapes {
         s.push_str(&pointer_shape(PointerShape::Default));
     }
+    if caps.is_kitty {
+        s.push_str(mouse::IN_BAND_RESIZE_OFF);
+    }
     s.push_str(mouse::FOCUS_OFF);
     s.push_str(mouse::BRACKETED_PASTE_OFF);
     s.push_str(&mouse::disable());
     if caps.kitty_keyboard.is_some() {
         s.push_str(&keyboard::pop(1));
     }
+    s.push_str(TITLE_POP);
+    s
+}
+
+fn setup_sequence(caps: &Caps) -> String {
+    let mut s = String::new();
+    if caps.kitty_keyboard.is_some() {
+        s.push_str(&keyboard::push(keyboard::DEFAULT_FLAGS));
+    }
+    s.push_str(&mouse::enable(caps.use_pixel_mouse()));
+    s.push_str(mouse::BRACKETED_PASTE_ON);
+    s.push_str(mouse::FOCUS_ON);
+    if caps.is_kitty {
+        s.push_str(mouse::IN_BAND_RESIZE_ON);
+    }
+    s.push_str(TITLE_PUSH);
+    s.push_str(&window_title("insider"));
     s
 }
 
@@ -56,15 +74,7 @@ pub fn setup() -> io::Result<Session> {
     crossterm::execute!(out, terminal::EnterAlternateScreen, crossterm::cursor::Hide)?;
     let detected = caps::detect(caps::DETECT_TIMEOUT).unwrap_or_default();
     let caps = detected.caps;
-    let mut s = String::new();
-    if caps.kitty_keyboard.is_some() {
-        s.push_str(&keyboard::push(keyboard::DEFAULT_FLAGS));
-    }
-    s.push_str(&mouse::enable(caps.use_pixel_mouse()));
-    s.push_str(mouse::BRACKETED_PASTE_ON);
-    s.push_str(mouse::FOCUS_ON);
-    s.push_str(&window_title("insider"));
-    out.write_all(s.as_bytes())?;
+    out.write_all(setup_sequence(&caps).as_bytes())?;
     out.flush()?;
     if let Ok(mut r) = RESTORE.lock() {
         *r = restore_sequence(&caps);
@@ -98,58 +108,17 @@ fn install_panic_hook() {
 
 /// SIGTERM, SIGHUP or SIGINT arrived.
 pub fn terminate_requested() -> bool {
-    TERMINATE.load(Ordering::SeqCst)
+    signals::terminate_requested()
 }
 
 /// SIGWINCH arrived since the last call.
 pub fn take_resized() -> bool {
-    RESIZED.swap(false, Ordering::SeqCst)
+    signals::take_resized()
 }
 
 /// Current size with pixel fields, from `TIOCGWINSZ` on the controlling terminal.
 pub fn winsize() -> Option<WinSize> {
     Tty::open().ok()?.winsize().ok()
-}
-
-#[cfg(unix)]
-mod signals {
-    use std::sync::atomic::Ordering;
-
-    use super::{RESIZED, TERMINATE};
-
-    const SIGHUP: i32 = 1;
-    const SIGINT: i32 = 2;
-    const SIGTERM: i32 = 15;
-    // same number on macOS and Linux
-    const SIGWINCH: i32 = 28;
-
-    unsafe extern "C" {
-        fn signal(signum: i32, handler: usize) -> usize;
-    }
-
-    extern "C" fn on_terminate(_: i32) {
-        TERMINATE.store(true, Ordering::SeqCst);
-    }
-
-    extern "C" fn on_winch(_: i32) {
-        RESIZED.store(true, Ordering::SeqCst);
-    }
-
-    pub fn install() {
-        let term = on_terminate as extern "C" fn(i32) as usize;
-        let winch = on_winch as extern "C" fn(i32) as usize;
-        for sig in [SIGTERM, SIGHUP, SIGINT] {
-            // SAFETY: libc signal(2) with a handler that only stores to an atomic (async-signal-safe).
-            unsafe { signal(sig, term) };
-        }
-        // SAFETY: as above.
-        unsafe { signal(SIGWINCH, winch) };
-    }
-}
-
-#[cfg(not(unix))]
-mod signals {
-    pub fn install() {}
 }
 
 fn pack(cell: Option<(u16, u16)>) -> u32 {
@@ -246,5 +215,23 @@ mod tests {
         let k = restore_sequence(&c);
         assert!(k.contains("\x1b[<1u"));
         assert!(k.contains("a=d"));
+        assert!(k.ends_with(TITLE_POP));
+        assert!(!k.contains(mouse::IN_BAND_RESIZE_OFF));
+        c.is_kitty = true;
+        assert!(restore_sequence(&c).contains(mouse::IN_BAND_RESIZE_OFF));
+    }
+
+    #[test]
+    fn setup_sequence_matches_caps() {
+        let mut c = Caps::default();
+        let plain = setup_sequence(&c);
+        assert!(plain.contains(TITLE_PUSH));
+        assert!(plain.find(TITLE_PUSH) < plain.find("\x1b]2;insider"));
+        assert!(!plain.contains(mouse::IN_BAND_RESIZE_ON));
+        c.is_kitty = true;
+        c.kitty_keyboard = Some(0);
+        let k = setup_sequence(&c);
+        assert!(k.contains(mouse::IN_BAND_RESIZE_ON));
+        assert!(k.contains(&keyboard::push(keyboard::DEFAULT_FLAGS)));
     }
 }

@@ -13,8 +13,13 @@ const WAIT: Duration = Duration::from_secs(10);
 const TOP: usize = 5;
 
 pub fn dump() -> Result<(), String> {
+    // same derivation as the TUI, so showSelfInReports and perCoreCpuStatistics apply
+    let settings = insider::settings::default_path()
+        .map(|p| insider::settings::Settings::load(&p).settings)
+        .unwrap_or_default();
     let config = EngineConfig {
         speed: UpdateSpeed::Paused,
+        derive: insider::app::derive_options(&settings),
         ..EngineConfig::default()
     };
     let engine = Engine::start(insider_providers::default_provider(), config).map_err(|e| e.to_string())?;

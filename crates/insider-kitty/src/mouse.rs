@@ -18,6 +18,9 @@ pub const BRACKETED_PASTE_ON: &str = "\x1b[?2004h";
 pub const BRACKETED_PASTE_OFF: &str = "\x1b[?2004l";
 pub const FOCUS_ON: &str = "\x1b[?1004h";
 pub const FOCUS_OFF: &str = "\x1b[?1004l";
+/// kitty in-band resize notifications (`CSI 48 ; rows ; cols ; h ; w t`)
+pub const IN_BAND_RESIZE_ON: &str = "\x1b[?2048h";
+pub const IN_BAND_RESIZE_OFF: &str = "\x1b[?2048l";
 /// Kitty in-band resize notifications (mode 2048), reported as [`crate::input::Event::Resize`].
 pub const RESIZE_REPORTS_ON: &str = "\x1b[?2048h";
 pub const RESIZE_REPORTS_OFF: &str = "\x1b[?2048l";
@@ -33,6 +36,8 @@ mod tests {
         assert_eq!(disable(), "\x1b[?1016l\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l");
         assert_eq!(BRACKETED_PASTE_ON, "\x1b[?2004h");
         assert_eq!(FOCUS_OFF, "\x1b[?1004l");
+        assert_eq!(IN_BAND_RESIZE_ON, "\x1b[?2048h");
+        assert_eq!(IN_BAND_RESIZE_OFF, "\x1b[?2048l");
         assert_eq!(RESIZE_REPORTS_ON, "\x1b[?2048h");
         assert_eq!(RESIZE_REPORTS_OFF, "\x1b[?2048l");
     }

@@ -2,6 +2,9 @@
 
 mod detail;
 mod devices;
+// draw-at-every-size regression for every page (lives here: pages/mod.rs is not this module's)
+#[cfg(test)]
+mod fuzz;
 #[cfg(test)]
 mod tests;
 
@@ -775,7 +778,7 @@ impl Performance {
             for (c, (label, value)) in row.iter().enumerate() {
                 let x = inner.x + c as u16 * colw;
                 let w = if c + 1 == cols {
-                    inner.right() - x
+                    inner.right().saturating_sub(x)
                 } else {
                     colw.saturating_sub(1)
                 };
@@ -870,11 +873,15 @@ impl Performance {
                 break;
             }
             let w = if c + 1 == cols {
-                area.right() - x
+                area.right().saturating_sub(x)
             } else {
                 cw.saturating_sub(1)
             };
-            let h = if r + 1 == rows { area.bottom() - y } else { ch };
+            let h = if r + 1 == rows {
+                area.bottom().saturating_sub(y)
+            } else {
+                ch
+            };
             let mut series = vec![(ids::cpu_utilisation(i), "Utilization".into())];
             if self.kernel {
                 series.push((ids::cpu_kernel(i), "Kernel".into()));

@@ -11,6 +11,8 @@ use super::sys::{abs_to_ns, c_chars_to_string, errno, errno_state, timebase};
 const PID_LIMIT: i32 = 130_945;
 const PID_SLACK: usize = 128;
 const TASKALLINFO_SIZE: usize = 232;
+const _: () = assert!(TASKALLINFO_SIZE == std::mem::size_of::<libc::proc_taskallinfo>());
+const BSDINFO_SIZE: usize = std::mem::size_of::<libc::proc_bsdinfo>();
 /// rusage retry period after a failure.
 const RUSAGE_RETRY: u64 = 16;
 const PROC_PIDARCHINFO: i32 = 19;
@@ -359,6 +361,31 @@ fn rusage(pid: i32) -> Result<libc::rusage_info_v4, State> {
             _ => State::Unavailable,
         })
     }
+}
+
+/// Start time (µs) of `pid` from `PROC_PIDTBSDINFO`, the same source and unit as the process table.
+pub fn read_start_time(pid: i32) -> Result<u64, State> {
+    // SAFETY: an all-zero proc_bsdinfo is a valid value of this plain C struct.
+    let mut b: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    // SAFETY: `b` has BSDINFO_SIZE writable bytes.
+    let n = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut b as *mut libc::proc_bsdinfo).cast::<c_void>(),
+            BSDINFO_SIZE as i32,
+        )
+    };
+    if n as usize == BSDINFO_SIZE && b.pbi_pid == pid as u32 {
+        return Ok(start_us(b.pbi_start_tvsec, b.pbi_start_tvusec));
+    }
+    let e = errno();
+    // a vanished pid reads as 0 bytes with ESRCH (or no errno)
+    Err(match e {
+        libc::EPERM | libc::EACCES => State::AccessDenied,
+        _ => State::Unavailable,
+    })
 }
 
 /// `PROC_PIDT_SHORTBSDINFO` for rows that refuse task-all-info.
