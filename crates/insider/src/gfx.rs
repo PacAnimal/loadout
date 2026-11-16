@@ -708,7 +708,11 @@ fn draw_fallback_graph(f: &mut Frame, area: Rect, data: &GraphData, width_dip: f
                 }
             }
         });
-    canvas.render(area, f.buffer_mut());
+    // the canvas indexes cells directly: never hand it cells outside the buffer
+    let area = area.intersection(f.area());
+    if !area.is_empty() {
+        canvas.render(area, f.buffer_mut());
+    }
 }
 
 /// A horizontal VFD segment meter.
@@ -1048,6 +1052,29 @@ mod tests {
         for data in [g, inverted] {
             t.draw(|f| draw_fallback_graph(f, f.area(), &data, 20.0, &theme))
                 .unwrap();
+        }
+    }
+
+    #[test]
+    fn fallback_graph_outside_the_buffer_is_clipped() {
+        let theme = Theme::default();
+        let g = GraphData {
+            series: vec![SeriesData {
+                label: "x".into(),
+                points: VecDeque::from([Point::value(1, 5.0), Point::value(3, 70.0)]),
+                range: AxisRange::PERCENT,
+                dashed: false,
+            }],
+            view: GraphView {
+                shown_ns: 3,
+                ns_per_pixel: 1,
+                ..GraphView::default()
+            },
+        };
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(20, 5)).unwrap();
+        // reaches past the bottom and right edges, and one entirely outside
+        for area in [Rect::new(2, 3, 30, 6), Rect::new(25, 9, 4, 4)] {
+            t.draw(|f| draw_fallback_graph(f, area, &g, 30.0, &theme)).unwrap();
         }
     }
 

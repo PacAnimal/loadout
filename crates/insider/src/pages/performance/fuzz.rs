@@ -185,7 +185,9 @@ fn pages_at_every_size(frame: Option<&EngineFrame>, history: &History, images: b
         shown_ns: frame.map_or(0, |f| f.snapshot.timestamp_ns),
         ..GraphView::default()
     };
+    // the buffer must hold every test size: a page only ever gets an area inside the frame
     let mut term = Terminal::new(TestBackend::new(MAX_W, MAX_H)).unwrap();
+    assert!(sizes().iter().all(|&(w, h)| w <= MAX_W && h <= MAX_H));
     let mut pages = crate::pages::all();
     // images on: the raster is the slow part, so only the diagonal band of the small square
     let sizes = if images { sizes_with(diagonal()) } else { sizes() };
