@@ -11,11 +11,14 @@ use crossbeam_channel::Sender;
 use crossterm::terminal;
 use insider_kitty::caps::{self, Caps};
 use insider_kitty::input::{ESC_TIMEOUT, Event, Parser};
-use insider_kitty::term::{PointerShape, TITLE_POP, TITLE_PUSH, pointer_shape, window_title};
+use insider_kitty::term::{
+    DEFAULT_BG_RESET, PointerShape, TITLE_POP, TITLE_PUSH, default_bg, pointer_shape, window_title,
+};
 use insider_kitty::tty::{Tty, WinSize};
 use insider_kitty::{keyboard, mouse, signals};
 
 use crate::gfx::Gfx;
+use crate::theme::Theme;
 
 static RESTORE: Mutex<String> = Mutex::new(String::new());
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -44,12 +47,14 @@ fn restore_sequence(caps: &Caps) -> String {
     if caps.kitty_keyboard.is_some() {
         s.push_str(&keyboard::pop(1));
     }
+    s.push_str(DEFAULT_BG_RESET);
     s.push_str(TITLE_POP);
     s
 }
 
-fn setup_sequence(caps: &Caps) -> String {
-    let mut s = String::new();
+/// `bg`: the default background colour for the session (OSC 11; ignored where unsupported)
+fn setup_sequence(caps: &Caps, bg: [u8; 3]) -> String {
+    let mut s = default_bg(bg);
     if caps.kitty_keyboard.is_some() {
         s.push_str(&keyboard::push(keyboard::DEFAULT_FLAGS));
     }
@@ -74,7 +79,7 @@ pub fn setup() -> io::Result<Session> {
     crossterm::execute!(out, terminal::EnterAlternateScreen, crossterm::cursor::Hide)?;
     let detected = caps::detect(caps::DETECT_TIMEOUT).unwrap_or_default();
     let caps = detected.caps;
-    out.write_all(setup_sequence(&caps).as_bytes())?;
+    out.write_all(setup_sequence(&caps, Theme::default().bg_rgb()).as_bytes())?;
     out.flush()?;
     if let Ok(mut r) = RESTORE.lock() {
         *r = restore_sequence(&caps);
@@ -209,13 +214,14 @@ mod tests {
         let mut c = Caps::default();
         let plain = restore_sequence(&c);
         assert!(plain.contains("\x1b[?1000l"));
+        assert!(plain.contains("\x1b]111\x1b\\"));
         assert!(!plain.contains("\x1b[<1u"));
         c.kitty_keyboard = Some(0);
         c.kitty_graphics = true;
         let k = restore_sequence(&c);
         assert!(k.contains("\x1b[<1u"));
         assert!(k.contains("a=d"));
-        assert!(k.ends_with(TITLE_POP));
+        assert!(k.ends_with(&format!("{DEFAULT_BG_RESET}{TITLE_POP}")));
         assert!(!k.contains(mouse::IN_BAND_RESIZE_OFF));
         c.is_kitty = true;
         assert!(restore_sequence(&c).contains(mouse::IN_BAND_RESIZE_OFF));
@@ -224,13 +230,14 @@ mod tests {
     #[test]
     fn setup_sequence_matches_caps() {
         let mut c = Caps::default();
-        let plain = setup_sequence(&c);
+        let plain = setup_sequence(&c, [0x1c, 0x08, 0x03]);
+        assert!(plain.starts_with("\x1b]11;#1c0803\x1b\\"));
         assert!(plain.contains(TITLE_PUSH));
         assert!(plain.find(TITLE_PUSH) < plain.find("\x1b]2;insider"));
         assert!(!plain.contains(mouse::IN_BAND_RESIZE_ON));
         c.is_kitty = true;
         c.kitty_keyboard = Some(0);
-        let k = setup_sequence(&c);
+        let k = setup_sequence(&c, [0, 0, 0]);
         assert!(k.contains(mouse::IN_BAND_RESIZE_ON));
         assert!(k.contains(&keyboard::push(keyboard::DEFAULT_FLAGS)));
     }

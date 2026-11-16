@@ -73,7 +73,6 @@ struct SizedReadout {
     scale: u8,
     text: String,
     fg: [u8; 3],
-    bg: [u8; 3],
 }
 
 #[derive(Debug, Default)]
@@ -240,14 +239,12 @@ impl Summary {
                 if sized {
                     leave_to_terminal(f, area);
                     let [fr, fg, fb, _] = t.palette.title_top.to_rgba8();
-                    let [br, bg, bb, _] = t.palette.shadow.to_rgba8();
                     self.readout = Some(SizedReadout {
                         col: area.x,
                         row: area.y,
                         scale: rh as u8,
                         text,
                         fg: [fr, fg, fb],
-                        bg: [br, bg, bb],
                     });
                 } else {
                     let lit = t.highlight().fg.unwrap_or(Color::Reset);
@@ -692,9 +689,9 @@ impl Page for Summary {
             return;
         };
         let [fr, fg, fb] = r.fg;
-        let [br, bg, bb] = r.bg;
+        // default background, like the panel cells around it
         out.push_str(&format!(
-            "\x1b[{};{}H\x1b[1;38;2;{fr};{fg};{fb};48;2;{br};{bg};{bb}m",
+            "\x1b[{};{}H\x1b[0;1;38;2;{fr};{fg};{fb}m",
             r.row + 1,
             r.col + 1
         ));

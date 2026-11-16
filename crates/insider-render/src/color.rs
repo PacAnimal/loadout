@@ -313,6 +313,10 @@ pub fn skin_positional(i: usize, n: usize) -> Rgba {
     }
 }
 
+/// alpha of the graph / meter image ground, so it reads as a lifted inset over a translucent
+/// terminal background instead of an opaque box.
+pub const GROUND_ALPHA: f32 = 0.5;
+
 /// Theme supplied by the caller; every drawing function takes its colours from here.
 ///
 /// The raw theme colours (`base` … `bracket`) are the app theme's roles: the TUI draws panels,
@@ -343,7 +347,7 @@ pub struct Palette {
     /// Borders and brackets.
     pub bracket: Rgba,
 
-    /// Graph background.
+    /// Graph background; images paint it at [`GROUND_ALPHA`].
     pub graph_bg: Rgba,
     /// Grid line colour; its alpha is the grid alpha a₀.
     pub grid: Rgba,
@@ -362,7 +366,7 @@ pub struct Palette {
     /// Explicit unlit colour, used only when `meter_ghost_override` is set (like a skin's `unlit`);
     /// otherwise the ghost follows the 19 % rule.
     pub meter_ghost: Rgba,
-    /// Meter background.
+    /// Meter background; images paint it at [`GROUND_ALPHA`].
     pub meter_bg: Rgba,
     /// High-contrast palette: thicker lines, glow off.
     pub high_contrast: bool,

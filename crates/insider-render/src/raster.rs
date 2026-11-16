@@ -7,7 +7,7 @@ use tiny_skia::{
     PixmapPaint, Point, SpreadMode, Stroke, StrokeDash, Transform,
 };
 
-use crate::color::{Palette, Rgba, skin_positional, vfd_positional};
+use crate::color::{GROUND_ALPHA, Palette, Rgba, skin_positional, vfd_positional};
 use crate::meter::{
     CELL_RADIUS, GROUND_INSET, GROUND_RADIUS, Orientation, Rect, SKIN_HALO_OUTSET, SKIN_HALO_RADIUS, SegmentLayout,
     VFD_EDGE_INSET, VFD_EDGE_WIDTH, VFD_GLOSS_STOPS, VFD_HALO_PASSES, VFD_RADIUS, lit_count, skin_halo_alpha,
@@ -412,7 +412,7 @@ pub fn render_graph_into(
         return;
     };
     let scale = sane_scale(scale);
-    pm.fill(color(palette.graph_bg.with_alpha(1.0)));
+    pm.fill(color(palette.graph_bg.with_alpha(GROUND_ALPHA)));
     let ts = Transform::from_scale(scale, scale);
     let geo = spec.geometry(width_px, height_px, scale);
     let plot = geo.plot;
@@ -459,10 +459,15 @@ pub fn render_graph_into(
             c = c.with_alpha(c.a * 0.88);
         }
         pm.stroke_path(&path, &paint(c, BlendMode::SourceOver), &stroke, ts, clip.as_ref());
+        // the marker: only when the newest point is in the plot.
+        // an overscanned image is scrolled between samples, so its newest point lies right of
+        // the plot; a marker there slides into view at the right edge and vanishes at every upload.
+        // scrolled graphs draw no marker
         if s.marker
+            && over <= 0.0
             && built.point_count >= 2
             && let Some((x, y)) = built.last_point
-            && drawn.contains(x, y)
+            && plot.contains(x, y)
         {
             markers.push((x as f32, y as f32));
         }
@@ -810,7 +815,7 @@ pub fn render_meter_into(
     };
     let scale = sane_scale(scale);
     let ts = Transform::from_scale(scale, scale);
-    pm.fill(color(palette.meter_bg.with_alpha(1.0)));
+    pm.fill(color(palette.meter_bg.with_alpha(GROUND_ALPHA)));
     let layout = meter_layout(spec, width_px, height_px, scale);
     let n = layout.count;
     let lit = lit_count(spec.value_pct, n);
@@ -925,10 +930,13 @@ pub fn render_skin_meter(
     };
     let scale = sane_scale(scale);
     let ts = Transform::from_scale(scale, scale);
-    pm.fill(color(palette.meter_bg.with_alpha(1.0)));
     if spec.ground {
+        // the rounded plate replaces the image ground, translucent like it; corners stay clear
         let r = image_rect(width_px, height_px, scale);
-        fill_round(&mut pm, r, GROUND_RADIUS, palette.shadow, BlendMode::SourceOver, ts);
+        let plate = palette.shadow.with_alpha(GROUND_ALPHA);
+        fill_round(&mut pm, r, GROUND_RADIUS, plate, BlendMode::SourceOver, ts);
+    } else {
+        pm.fill(color(palette.meter_bg.with_alpha(GROUND_ALPHA)));
     }
     let layout = skin_meter_layout(spec, width_px, height_px, scale);
     let n = layout.count;
@@ -1025,8 +1033,37 @@ mod tests {
 
     const NPP: u64 = 1_000_000;
 
+    /// Terminal page colour the image is composited onto (the theme `shadow`, opaque here).
+    const PAGE: [u8; 3] = [0x1c, 0x08, 0x03];
+
+    /// What the user sees: the straight-alpha pixel at (x, y) over [`PAGE`], opaque.
     fn px(img: &RgbaImage, x: u32, y: u32) -> [u8; 4] {
-        img.pixel(x, y).expect("pixel in bounds")
+        seen(img.pixel(x, y).expect("pixel in bounds"))
+    }
+
+    fn seen(p: [u8; 4]) -> [u8; 4] {
+        let a = f32::from(p[3]) / 255.0;
+        let c = |i: usize| (f32::from(p[i]) * a + f32::from(PAGE[i]) * (1.0 - a)).round() as u8;
+        [c(0), c(1), c(2), 255]
+    }
+
+    /// The image ground as seen: `bg` at [`GROUND_ALPHA`] filled the way the painters fill it, over the page.
+    fn ground(bg: Rgba) -> [u8; 4] {
+        let mut pm = Pixmap::new(1, 1).unwrap();
+        pm.fill(color(bg.with_alpha(GROUND_ALPHA)));
+        let mut img = RgbaImage::default();
+        img.store(pm);
+        px(&img, 0, 0)
+    }
+
+    /// A raw (straight-alpha) pixel is the ground colour at [`GROUND_ALPHA`], within demultiply rounding.
+    fn assert_ground(p: [u8; 4], bg: Rgba) {
+        let want = bg.with_alpha(GROUND_ALPHA).to_rgba8();
+        assert_eq!(p[3], want[3], "ground alpha: {p:?} vs {want:?}");
+        assert!(
+            (0..3).all(|i| p[i].abs_diff(want[i]) <= 2),
+            "ground colour: {p:?} vs {want:?}"
+        );
     }
 
     fn brightness(p: [u8; 4]) -> u32 {
@@ -1052,8 +1089,9 @@ mod tests {
         let spec = bare_spec(1000 * NPP);
         let img = render_graph(&spec, &pal, 64, 32, 1.0);
         assert_eq!(img.data.len(), 64 * 32 * 4);
-        assert_eq!(px(&img, 10, 10), pal.graph_bg.to_rgba8());
-        assert!(img.is_opaque());
+        assert_ground(img.pixel(10, 10).unwrap(), pal.graph_bg);
+        // the translucent ground goes to kitty as rgba
+        assert!(!img.is_opaque());
         let img = render_graph(&spec, &pal, 64, 32, 2.0);
         assert_eq!(img.data.len(), 64 * 32 * 4);
     }
@@ -1108,7 +1146,7 @@ mod tests {
         let mut s = SeriesSpec::new(&pts, AxisRange::PERCENT);
         s.marker = false;
         spec.series.push(s);
-        let bgp = pal.graph_bg.to_rgba8();
+        let bgp = ground(pal.graph_bg);
         let bg = brightness(bgp);
         for scale in [1.0f32, 2.0] {
             let (w, h) = ((100.0 * scale) as u32, (40.0 * scale) as u32);
@@ -1151,7 +1189,7 @@ mod tests {
         let shown = 1000 * NPP;
         let top = flat_series(100.0, 20, shown);
         let bottom = flat_series(0.0, 20, shown);
-        let bg = brightness(pal.graph_bg.to_rgba8());
+        let bg = brightness(ground(pal.graph_bg));
         for scale in [1.0f32, 2.0, 3.0] {
             // a realistic graph: 8 cells of 16 dip, 200 dip wide
             let (w, h) = ((200.0 * scale) as u32, (128.0 * scale) as u32);
@@ -1181,7 +1219,13 @@ mod tests {
                 );
                 assert!(b(core) > bg + 50, "{what}");
                 // rising from the edge to the core: the glow is not cut off
-                assert!((0..core).all(|y| b(y) <= b(y + 1)), "{what}: not monotonic");
+                // a translucent ground stores the glow in 8-bit premultiplied pixels: one level per channel
+                const ROUNDING: u32 = 3;
+                assert!(
+                    (0..core).all(|y| b(y) <= b(y + 1) + ROUNDING),
+                    "{what}: not monotonic {:?}",
+                    (0..=core).map(b).collect::<Vec<_>>()
+                );
             }
         }
     }
@@ -1248,7 +1292,7 @@ mod tests {
         spec.series.push(s);
         let (w, h) = (120u32, 60u32);
         let img = render_graph(&spec, &pal, w, h, 1.0);
-        let bg = pal.graph_bg.to_rgba8();
+        let bg = ground(pal.graph_bg);
         let plot = spec.plot_rect(w, h, 1.0);
         for y in 0..h {
             for x in 0..w {
@@ -1283,7 +1327,7 @@ mod tests {
         let mut hc = pal.clone();
         hc.high_contrast = true;
         let a = render_graph(&spec, &hc, 100, 40, 1.0);
-        assert_eq!(px(&a, 50, 26), hc.graph_bg.to_rgba8());
+        assert_eq!(px(&a, 50, 26), ground(hc.graph_bg));
     }
 
     #[test]
@@ -1342,7 +1386,7 @@ mod tests {
     fn compressed_grid_lines_span_two_columns() {
         // a skipped source column at a strip seam dims a vertical grid line, never removes it
         let pal = Palette::phosphor();
-        let bg = brightness(pal.graph_bg.to_rgba8());
+        let bg = brightness(ground(pal.graph_bg));
         for (m, min_run) in [(4, 1), (15, 2), (40, 2)] {
             let mut spec = GraphSpec::new(1000 * 36 * NPP + 7 * NPP, NPP);
             spec.show_frame = false;
@@ -1373,7 +1417,7 @@ mod tests {
         let mut spec = GraphSpec::new(1000 * NPP, NPP);
         spec.show_frame = false;
         let img = render_graph(&spec, &pal, 100, 40, 1.0);
-        let bg = brightness(pal.graph_bg.to_rgba8());
+        let bg = brightness(ground(pal.graph_bg));
         assert!(brightness(px(&img, 5, 18)) > bg);
         assert!(brightness(px(&img, 5, 36)) > bg);
         assert_eq!(brightness(px(&img, 5, 9)), bg);
@@ -1395,7 +1439,7 @@ mod tests {
         assert_eq!((plot.x, plot.w), (0.0, 100.0));
         let img = render_graph(&spec, &pal, 140, 40, 1.0);
         assert_eq!(img.width, 140);
-        let bg = brightness(pal.graph_bg.to_rgba8());
+        let bg = brightness(ground(pal.graph_bg));
         let lit = |x: u32| (0..40).any(|y| brightness(px(&img, x, y)) > bg + 50);
         assert!(lit(50) && lit(110) && lit(128), "line continues into the overscan");
         assert!(!lit(138), "nothing past the newest point");
@@ -1471,7 +1515,7 @@ mod tests {
         let lit = px(&img, 6, 6);
         let ghost = px(&img, 58, 6);
         assert!(brightness(lit) > brightness(ghost) + 100, "{lit:?} {ghost:?}");
-        assert_ne!(ghost, pal.meter_bg.to_rgba8());
+        assert_ne!(ghost, ground(pal.meter_bg));
     }
 
     #[test]
@@ -1553,6 +1597,50 @@ mod tests {
     }
 
     #[test]
+    fn translucent_ground_keeps_lines_and_glow_valid() {
+        // glow is added with Plus over a half-alpha ground: premultiplied colour must stay <= alpha,
+        // which after demultiplying means no channel saturates at 255 on a pixel that is not opaque
+        let pal = Palette::phosphor();
+        let shown = 1000 * NPP;
+        let pts = flat_series(50.0, 20, shown);
+        let mut spec = bare_spec(shown);
+        spec.bloom = 1.0;
+        spec.show_grid = true;
+        let mut s = SeriesSpec::new(&pts, AxisRange::PERCENT);
+        s.glow_strength = 2.0;
+        s.marker = false;
+        spec.series.push(s);
+        let img = render_graph(&spec, &pal, 100, 40, 1.0);
+        let ground_a = pal.graph_bg.with_alpha(GROUND_ALPHA).to_rgba8()[3];
+        for p in img.data.as_chunks::<4>().0 {
+            assert!(p[3] >= ground_a, "nothing is more transparent than the ground: {p:?}");
+            if p[3] < 255 {
+                assert!(p[..3].iter().all(|&c| c < 255), "premultiplied overflow: {p:?}");
+            }
+        }
+        // the line core is close to opaque and bright over the page
+        let core = (0..40).max_by_key(|&y| brightness(px(&img, 50, y))).unwrap();
+        let p = img.pixel(50, core).unwrap();
+        assert!(p[3] >= 230, "line core alpha {p:?}");
+        assert!(brightness(px(&img, 50, core)) > brightness(ground(pal.graph_bg)) + 200);
+        // away from the line the ground keeps its alpha
+        assert_ground(img.pixel(50, 2).unwrap(), pal.graph_bg);
+    }
+
+    #[test]
+    fn meter_ground_is_translucent() {
+        let pal = Palette::phosphor();
+        let spec = MeterSpec {
+            value_pct: Some(0.0),
+            bloom: 0.0,
+            ..MeterSpec::default()
+        };
+        let img = render_meter(&spec, &pal, 64, 12, 1.0);
+        assert_ground(img.pixel(0, 0).unwrap(), pal.meter_bg);
+        assert!(!img.is_opaque());
+    }
+
+    #[test]
     fn skin_meter_painter() {
         let pal = Palette::phosphor();
         let spec = MeterSpec {
@@ -1570,7 +1658,7 @@ mod tests {
         // first skin positional segment is green-dominant
         assert!(lit[1] > lit[0], "{lit:?}");
         // ground plate in the corner margin
-        assert_ne!(px(&img, 1, 6), pal.meter_bg.to_rgba8());
+        assert_ne!(px(&img, 1, 6), ground(pal.meter_bg));
     }
 
     #[test]
@@ -1581,15 +1669,15 @@ mod tests {
             data: vec![200; 16],
         };
         apply_scanlines(&mut img, 0.5, 0);
-        assert_eq!(px(&img, 0, 0), [100, 100, 100, 200]);
-        assert_eq!(px(&img, 0, 1), [200, 200, 200, 200]);
+        assert_eq!(img.pixel(0, 0).unwrap(), [100, 100, 100, 200]);
+        assert_eq!(img.pixel(0, 1).unwrap(), [200, 200, 200, 200]);
         let mut img = RgbaImage {
             width: 1,
             height: 2,
             data: vec![200; 8],
         };
         apply_scanlines(&mut img, 0.5, u32::MAX);
-        assert_eq!(px(&img, 0, 0), [200, 200, 200, 200]);
-        assert_eq!(px(&img, 0, 1), [100, 100, 100, 200]);
+        assert_eq!(img.pixel(0, 0).unwrap(), [200, 200, 200, 200]);
+        assert_eq!(img.pixel(0, 1).unwrap(), [100, 100, 100, 200]);
     }
 }

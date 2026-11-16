@@ -668,7 +668,7 @@ impl Processes {
         for (n, (i, (e, row))) in visible.enumerate() {
             let y = body.y + n as u16;
             let selected = i == self.nav.selected;
-            let mut style = t.value().bg(color(p.shadow));
+            let mut style = t.value().bg(t.bg());
             let mut name_style = None;
             if e.context {
                 style = style.fg(color(p.caption));

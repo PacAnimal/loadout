@@ -721,6 +721,11 @@ impl<'a> GraphWidget<'a> {
         if area.width == 0 || area.height == 0 {
             return;
         }
+        let (label_row, area) = graph_label_split(area, !self.label.is_empty());
+        if let Some(row) = label_row {
+            // the label is a caption on its own row above the graph, not a box over the image
+            f.render_widget(Paragraph::new(Span::styled(self.label.clone(), theme.label())), row);
+        }
         let data = self.data(history, view, slots.dip_width(area.width));
         if slots.images {
             let buf = f.buffer_mut();
@@ -735,23 +740,30 @@ impl<'a> GraphWidget<'a> {
         } else {
             draw_fallback_graph(f, area, &data, slots.dip_width(area.width), theme);
         }
-        if !self.label.is_empty() && area.height > 1 {
-            let label = Line::from(Span::styled(format!(" {} ", self.label), theme.label()));
-            f.render_widget(
-                Paragraph::new(label).style(theme.panel()),
-                Rect {
-                    height: 1,
-                    width: (self.label.chars().count() as u16 + 2).min(area.width),
-                    ..area
-                },
-            );
-        }
         slots.push(ImageSlot {
             key: self.key.clone(),
             area,
             render: Render::Graph(data),
         });
     }
+}
+
+/// Fewest rows a labelled graph needs: the label row plus a graph of at least two rows.
+pub const GRAPH_LABEL_MIN_ROWS: u16 = 3;
+
+/// The label row (when there is a label and room for it) and the graph area below it.
+fn graph_label_split(area: Rect, labelled: bool) -> (Option<Rect>, Rect) {
+    if !labelled || area.height < GRAPH_LABEL_MIN_ROWS {
+        // too small: drop the label rather than cover the graph
+        return (None, area);
+    }
+    let row = Rect { height: 1, ..area };
+    let graph = Rect {
+        y: area.y + 1,
+        height: area.height - 1,
+        ..area
+    };
+    (Some(row), graph)
 }
 
 /// x1, y1, x2, y2 in canvas units
@@ -1144,7 +1156,8 @@ mod tests {
             let mut slots = Slots::new(true, Some(cell));
             let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(cols, rows)).unwrap();
             term.draw(|f| {
-                GraphWidget::new("summary.cpu.graph", "CPU")
+                // unlabelled: the slot is the whole area (labels take their own row above)
+                GraphWidget::new("summary.cpu.graph", "")
                     .series(ids::CPU_TOTAL_UTILISATION, "Utilization")
                     .series(ids::CPU_TOTAL_KERNEL, "Kernel")
                     .render(f, area, &hist, &view, &mut slots, &theme);
@@ -1273,7 +1286,7 @@ mod tests {
         // newest sample at 1600 ms, the clock 16 px behind it
         let first = gfx.sync(&frame(graph(1584 * NPP, 1600 * NPP)), &theme);
         assert_eq!(uploads(&first), 2);
-        assert!(first.contains("f=24"), "opaque graphs go as rgb");
+        assert!(first.contains("f=32"), "the translucent ground goes as rgba");
         assert!(first.contains("o=z"), "direct uploads are compressed");
         let sc = gfx.scroll("a").unwrap();
         assert_eq!(sc.placed, vec![0], "uncompressed graphs are one strip");
@@ -1451,8 +1464,24 @@ mod tests {
         )
     }
 
+    // brightness as seen over a page of the ground colour: the translucent ground then shows exactly
+    // as the old opaque one did, so every brightness threshold below keeps its calibration
     fn sum(p: [u8; 4]) -> i32 {
-        i32::from(p[0]) + i32::from(p[1]) + i32::from(p[2])
+        static PAGE: std::sync::LazyLock<[u8; 4]> =
+            std::sync::LazyLock::new(|| Theme::default().palette.graph_bg.to_rgba8());
+        let page = *PAGE;
+        let a = i32::from(p[3]);
+        (0..3)
+            .map(|i| (i32::from(p[i]) * a + i32::from(page[i]) * (255 - a) + 127) / 255)
+            .sum()
+    }
+
+    // the image ground as the rasteriser stores it (premultiplied and back), seen over the page
+    fn ground_sum(theme: &Theme) -> i32 {
+        let mut spec = GraphSpec::new(1, 1);
+        spec.show_grid = false;
+        spec.show_frame = false;
+        sum(render_graph(&spec, &theme.palette, 4, 4, 1.0).pixel(1, 1).unwrap())
     }
 
     // brightness-weighted centroid of the line in column x, frame rows excluded
@@ -1562,7 +1591,7 @@ mod tests {
             .filter(|&x| {
                 (0..got.height).any(|y| {
                     let (a, b) = (got.pixel(x, y).unwrap(), want.pixel(x, y).unwrap());
-                    (0..3).any(|c| (i32::from(a[c]) - i32::from(b[c])).abs() > CHANNEL_TOL)
+                    (0..4).any(|c| (i32::from(a[c]) - i32::from(b[c])).abs() > CHANNEL_TOL)
                 })
             })
             .count();
@@ -1587,7 +1616,7 @@ mod tests {
     /// shows from the escapes and compares it with a fresh raster at the same `shown`.
     fn check_smooth(m: u32, cell: (u16, u16), make: &dyn Fn(u64, u64, u32) -> GraphData, steep: bool) {
         let theme = Theme::default();
-        let bg = sum(theme.palette.graph_bg.to_rgba8());
+        let bg = ground_sum(&theme);
         let rows = 128 / cell.1;
         let area = Rect::new(0, 0, 40, rows);
         let slots = |g: GraphData| {
@@ -1686,16 +1715,81 @@ mod tests {
         let img1 = rasterize_graph(&g1, &theme, w + over1, h, scale, f64::from(over1) / s);
         let after = composite(&img1, &screen, w);
         assert_eq!(after, crop(&img1, w), "a new image starts at its own raster");
-        // the end marker moves on to the new newest point
-        let marker = (8.0 * s) as u32;
+        // nothing pops at the right edge across the upload
         assert_matches(
             &before,
             &after,
-            first_drawn_col(at(pp), m, w, s)..w - marker,
+            first_drawn_col(at(pp), m, w, s)..w,
             steep,
             bg,
             &format!("{} across the sample", what(pp)),
         );
+    }
+
+    /// Brightest pixel of the rightmost `cols` columns.
+    fn edge_peak(img: &RgbaImage, cols: u32) -> i32 {
+        (img.width - cols..img.width)
+            .flat_map(|x| (0..img.height).map(move |y| (x, y)))
+            .map(|(x, y)| sum(img.pixel(x, y).unwrap()))
+            .max()
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn right_edge_never_flashes() {
+        // a thumbnail graph scrolled over several samples: at every clock step the right edge shows
+        // no more than a fresh raster of the same instant, and its brightness never jumps
+        let theme = Theme::default();
+        let cell = (8u16, 16u16);
+        let area = Rect::new(0, 0, 17, 6);
+        let (w, h) = (17 * 8, 6 * 16);
+        let edge = 12;
+        for m in [4, 15] {
+            let make = |shown: u64, newest: u64| GraphData {
+                view: GraphView {
+                    bloom: 0.6,
+                    ..wave_period(48.0, shown, newest, m).view
+                },
+                ..wave_period(48.0, shown, newest, m)
+            };
+            let slots = |g: GraphData| {
+                let mut s = Slots::new(true, Some(cell));
+                s.push(ImageSlot {
+                    key: "t".into(),
+                    area,
+                    render: Render::Graph(g),
+                });
+                s
+            };
+            let mut gfx = Gfx::new(ImageManager::new(insider_kitty::graphics::Medium::Direct));
+            let mut screen = HashMap::new();
+            let mut img = RgbaImage::default();
+            let mut prev: Option<i32> = None;
+            let start = 1000 * P * NPP;
+            for sample in 0..4u64 {
+                let newest = start + (sample + 1) * P * NPP;
+                for step in 0..P {
+                    let shown = start + sample * P * NPP + step * NPP;
+                    let g = make(shown, newest);
+                    let out = gfx.sync(&slots(g.clone()), &theme);
+                    if out.contains("a=t,") {
+                        let over = gfx.scroll("t").unwrap().overscan_px;
+                        img = rasterize_graph(&g, &theme, w + over, h, 1.0, f64::from(over));
+                    }
+                    apply(&mut screen, &out, 8);
+                    let shown_px = composite(&img, &screen, w);
+                    let peak = edge_peak(&shown_px, edge);
+                    // the same instant drawn as one plain frame, no overscan
+                    let want = edge_peak(&rasterize_graph(&g, &theme, w, h, 1.0, 0.0), edge);
+                    let what = format!("m={m} sample={sample} step={step}");
+                    assert!(peak <= want + 24, "{what}: right edge peak {peak} > fresh {want}");
+                    if let Some(p) = prev {
+                        assert!((peak - p).abs() <= 60, "{what}: right edge peak jumps {p} -> {peak}");
+                    }
+                    prev = Some(peak);
+                }
+            }
+        }
     }
 
     #[test]
@@ -1733,6 +1827,73 @@ mod tests {
             check_smooth(m, (8, 16), &grid_only, false);
             check_smooth(m, (16, 32), &grid_only, false);
         }
+    }
+
+    #[test]
+    fn graph_label_sits_above_the_slot() {
+        let theme = Theme::default();
+        let hist = History::new(u64::MAX);
+        let view = GraphView {
+            shown_ns: 1_000_000_000,
+            ..GraphView::default()
+        };
+        let label_cells = |buf: &ratatui::buffer::Buffer, area: Rect| -> Vec<(u16, u16)> {
+            let mut out = Vec::new();
+            for y in area.top()..area.bottom() {
+                let row: String = (area.left()..area.right())
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect();
+                if let Some(at) = row.find("CPU") {
+                    let x0 = area.x + row[..at].chars().count() as u16;
+                    out.extend((x0..x0 + 3).map(|x| (x, y)));
+                }
+            }
+            out
+        };
+        for images in [true, false] {
+            let area = Rect::new(2, 3, 30, 6);
+            let mut slots = Slots::new(images, Some((8, 16)));
+            let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 12)).unwrap();
+            term.draw(|f| {
+                GraphWidget::new("g", "CPU")
+                    .series("cpu", "Utilization")
+                    .render(f, area, &hist, &view, &mut slots, &theme);
+            })
+            .unwrap();
+            let buf = term.backend().buffer().clone();
+            let slot = slots.items[0].area;
+            // the graph takes every row but the first; the label row is right above it
+            assert_eq!(slot, Rect::new(2, 4, 30, 5), "images {images}");
+            let cells = label_cells(&buf, area);
+            assert_eq!(
+                cells,
+                vec![(2, 3), (3, 3), (4, 3)],
+                "label at the graph's left edge, images {images}"
+            );
+            for &(x, y) in &cells {
+                assert!(!slot.contains((x, y).into()), "label cell ({x}, {y}) inside the slot");
+                // a caption, not a box: no background of its own
+                assert_eq!(buf[(x, y)].style().bg, Some(Color::Reset), "images {images}");
+                assert_eq!(buf[(x, y)].style().fg, theme.label().fg);
+            }
+        }
+        // a graph too short for a label row keeps its whole area and drops the label
+        for h in 1..GRAPH_LABEL_MIN_ROWS {
+            let area = Rect::new(0, 0, 30, h);
+            let mut slots = Slots::new(true, Some((8, 16)));
+            let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(30, 4)).unwrap();
+            term.draw(|f| {
+                GraphWidget::new("g", "CPU").render(f, area, &hist, &view, &mut slots, &theme);
+            })
+            .unwrap();
+            assert_eq!(slots.items[0].area, area);
+            assert!(label_cells(term.backend().buffer(), area).is_empty());
+        }
+        // unlabelled graphs keep the whole area
+        assert_eq!(
+            graph_label_split(Rect::new(0, 0, 10, 8), false),
+            (None, Rect::new(0, 0, 10, 8))
+        );
     }
 
     #[test]

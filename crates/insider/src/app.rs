@@ -634,8 +634,6 @@ impl App {
             };
             self.pages[self.current].draw(f, body, &mut ctx);
         }
-        self.gauges.end_frame();
-        self.animating = self.pages[self.current].animating() || self.gauges.is_moving();
         if show_filter && a.body.height > 1 {
             let row = Rect {
                 y: a.body.bottom() - 1,
@@ -657,7 +655,9 @@ impl App {
             paused,
             uptime_visible: self.settings.uptime_visible,
         };
-        chrome::draw_status(f, a.status, &info, &theme);
+        chrome::draw_status(f, a.status, &info, &mut self.gauges, &theme);
+        self.gauges.end_frame();
+        self.animating = self.pages[self.current].animating() || self.gauges.is_moving();
         if let Some(n) = &self.notice
             && a.status.height > 0
         {
@@ -867,9 +867,9 @@ pub fn dispatch(app: &mut App, gfx: &mut crate::gfx::Gfx, ev: Event) -> bool {
 fn write_wordmark(out: &mut String, area: Rect, theme: &Theme) {
     use insider_kitty::term::{TextSize, sized_text};
     let [r, g, b, _] = theme.palette.title_top.to_rgba8();
-    let [br, bg, bb, _] = theme.palette.shadow.to_rgba8();
+    // default background, like the header cells around it
     out.push_str(&format!(
-        "\x1b[{};{}H\x1b[1;38;2;{r};{g};{b};48;2;{br};{bg};{bb}m",
+        "\x1b[{};{}H\x1b[0;1;38;2;{r};{g};{b}m",
         area.y + 1,
         area.x + 1
     ));

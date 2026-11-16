@@ -29,8 +29,16 @@ impl Theme {
         }
     }
 
+    /// the base background: the terminal default, so kitty's `background_opacity` applies to it
+    /// like to the window padding. setup sets the default to [`Theme::bg_rgb`] via OSC 11.
     pub fn bg(&self) -> Color {
-        color(self.palette.base)
+        Color::Reset
+    }
+
+    /// the panel colour the terminal default background is set to
+    pub fn bg_rgb(&self) -> [u8; 3] {
+        let [r, g, b, _] = self.palette.shadow.to_rgba8();
+        [r, g, b]
     }
 
     /// whole-screen background
@@ -39,9 +47,7 @@ impl Theme {
     }
 
     pub fn panel(&self) -> Style {
-        Style::new()
-            .bg(color(self.palette.shadow))
-            .fg(color(self.palette.title_light))
+        Style::new().bg(self.bg()).fg(color(self.palette.title_light))
     }
 
     pub fn border(&self) -> Style {
@@ -124,20 +130,29 @@ mod tests {
     #[test]
     fn phosphor_roles() {
         let t = Theme::default();
-        assert_eq!(t.bg(), Color::Rgb(0x28, 0x0d, 0x05));
+        assert_eq!(t.bg_rgb(), [0x1c, 0x08, 0x03]);
         assert_eq!(t.border().fg, Some(Color::Rgb(0x7a, 0x40, 0x20)));
         assert_eq!(t.label().fg, Some(Color::Rgb(0xa0, 0x60, 0x3a)));
         assert_eq!(t.value().fg, Some(Color::Rgb(0xf5, 0xb8, 0x88)));
         assert_eq!(t.highlight().fg, Some(Color::Rgb(0xff, 0xe0, 0xb8)));
         assert_eq!(t.accent().fg, Some(Color::Rgb(0xd2, 0x6a, 0x2a)));
-        assert_eq!(t.panel().bg, Some(Color::Rgb(0x1c, 0x08, 0x03)));
         assert_eq!(t.selection().bg, Some(Color::Rgb(0x7a, 0x2c, 0x10)));
+    }
+
+    #[test]
+    fn base_background_is_terminal_default() {
+        let t = Theme::default();
+        assert_eq!(t.bg(), Color::Reset);
+        assert_eq!(t.base().bg, Some(Color::Reset));
+        assert_eq!(t.panel().bg, Some(Color::Reset));
+        // deliberately different backgrounds stay explicit
+        assert!(matches!(t.selection().bg, Some(Color::Rgb(..))));
     }
 
     #[test]
     fn tint_changes_accents_not_background() {
         let green = Theme::new(DisplayTint::Green);
-        assert_eq!(green.bg(), Theme::default().bg());
+        assert_eq!(green.bg_rgb(), Theme::default().bg_rgb());
         assert_ne!(green.accent().fg, Theme::default().accent().fg);
     }
 }

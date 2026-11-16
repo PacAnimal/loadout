@@ -1,5 +1,5 @@
 //! Escape string helpers: synchronized output, text sizing, hyperlinks, clipboard, pointer shapes,
-//! notifications and the window title.
+//! notifications, the window title and the default background colour.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -269,6 +269,14 @@ pub fn window_title(title: &str) -> String {
     format!("\x1b]2;{}{ST}", clean(title))
 }
 
+/// OSC 11: sets the terminal's default background colour. Undo with [`DEFAULT_BG_RESET`].
+pub fn default_bg([r, g, b]: [u8; 3]) -> String {
+    format!("\x1b]11;#{r:02x}{g:02x}{b:02x}{ST}")
+}
+
+/// OSC 111: restores the configured default background colour.
+pub const DEFAULT_BG_RESET: &str = "\x1b]111\x1b\\";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -372,5 +380,12 @@ mod tests {
         assert_eq!(window_title("insider\x07"), "\x1b]2;insider\x1b\\");
         assert_eq!(TITLE_PUSH, "\x1b[22;0t");
         assert_eq!(TITLE_POP, "\x1b[23;0t");
+    }
+
+    #[test]
+    fn default_background() {
+        assert_eq!(default_bg([0x28, 0x0d, 0x05]), "\x1b]11;#280d05\x1b\\");
+        assert_eq!(default_bg([0, 0xff, 0x0a]), "\x1b]11;#00ff0a\x1b\\");
+        assert_eq!(DEFAULT_BG_RESET, "\x1b]111\x1b\\");
     }
 }

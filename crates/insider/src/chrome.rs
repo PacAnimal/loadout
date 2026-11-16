@@ -7,6 +7,7 @@ use ratatui::layout::{Alignment, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
 
+use crate::odometer::{Gauges, Profile};
 use crate::theme::Theme;
 
 pub const HEADER_HEIGHT: u16 = 2;
@@ -227,15 +228,25 @@ pub struct StatusInfo<'a> {
     pub uptime_visible: bool,
 }
 
-/// Status bar fields
-pub fn status_spans<'a>(info: &StatusInfo, theme: &Theme) -> Vec<Span<'a>> {
+/// Status bar fields; processes, CPU and memory count through
+/// `gauges`.
+pub fn status_spans<'a>(info: &StatusInfo, gauges: &mut Gauges, theme: &Theme) -> Vec<Span<'a>> {
     let missing = || insider_render::format::MISSING.to_string();
     let d = info.frame.map(|f| &f.derived);
-    let procs = d
-        .and_then(|d| d.process_count.get())
-        .map_or_else(missing, |n| n.to_string());
-    let cpu = crate::pages::value_text(crate::pages::cpu_pct(info.frame));
-    let mem = crate::pages::value_text(crate::pages::mem_pct(info.frame));
+    // whole quanta on a whole count: a display off the count is ≥ 1 away, past the band, so the
+    // readout always lands on the count itself
+    let procs = gauges
+        .follow(
+            "status.processes",
+            d.and_then(|d| d.process_count.get()).map(|n| n as f64),
+            &Profile::READOUT,
+        )
+        .map_or_else(missing, |n| format!("{n:.0}"));
+    let pct = |key: &str, v: Option<f64>, gauges: &mut Gauges| {
+        crate::pages::value_text(gauges.follow(key, v, &Profile::METER))
+    };
+    let cpu = pct("status.cpu", crate::pages::cpu_pct(info.frame), gauges);
+    let mem = pct("status.memory", crate::pages::mem_pct(info.frame), gauges);
     let up = d.and_then(|d| d.uptime_s.shown()).map_or_else(missing, format_uptime);
     let generation = info.frame.map_or(0, |f| f.snapshot.generation);
     let (health, degraded) = health_summary(info.frame);
@@ -271,12 +282,12 @@ pub fn status_spans<'a>(info: &StatusInfo, theme: &Theme) -> Vec<Span<'a>> {
     v
 }
 
-pub fn draw_status(f: &mut Frame, area: Rect, info: &StatusInfo, theme: &Theme) {
+pub fn draw_status(f: &mut Frame, area: Rect, info: &StatusInfo, gauges: &mut Gauges, theme: &Theme) {
     if area.height == 0 {
         return;
     }
     f.render_widget(
-        Paragraph::new(Line::from(status_spans(info, theme))).style(theme.panel()),
+        Paragraph::new(Line::from(status_spans(info, gauges, theme))).style(theme.panel()),
         area,
     );
 }
@@ -330,5 +341,80 @@ mod tests {
     #[test]
     fn health_without_frame() {
         assert_eq!(health_summary(None).0, "Waiting for first sample");
+    }
+
+    fn status_frame(procs: u64, cpu: f64, mem: f64) -> EngineFrame {
+        use std::sync::Arc;
+
+        use insider_core::{DeriveOptions, Deriver, Snapshot, Value};
+        let snapshot = Arc::new(Snapshot::default());
+        let mut d = Deriver::new(DeriveOptions::default()).update(&snapshot);
+        d.process_count = Value::ok(procs);
+        d.cpu.total.utilisation = Value::ok(cpu);
+        d.memory.used_pct = Value::ok(mem);
+        EngineFrame {
+            snapshot,
+            derived: Arc::new(d),
+        }
+    }
+
+    // (processes, cpu, memory) texts of the status bar
+    fn status_texts(frame: Option<&EngineFrame>, gauges: &mut Gauges) -> (String, String, String) {
+        let info = StatusInfo {
+            frame,
+            speed: UpdateSpeed::default(),
+            paused: false,
+            uptime_visible: true,
+        };
+        let spans = status_spans(&info, gauges, &Theme::default());
+        let text = |i: usize| spans[i].content.to_string();
+        (text(1), text(4), text(7))
+    }
+
+    #[test]
+    fn status_shows_readings_on_first_sight() {
+        let fr = status_frame(312, 42.5, 63.4);
+        let mut g = Gauges::new();
+        g.begin_frame(0);
+        let (p, c, m) = status_texts(Some(&fr), &mut g);
+        g.end_frame();
+        assert_eq!((p.as_str(), c.as_str(), m.as_str()), ("312", "42.5%", "63.4%"));
+        assert!(!g.is_moving());
+        let (p, c, m) = status_texts(None, &mut Gauges::new());
+        let missing = insider_render::format::MISSING;
+        assert_eq!((p.as_str(), c.as_str(), m.as_str()), (missing, missing, missing));
+    }
+
+    #[test]
+    fn status_counts_like_a_speedometer() {
+        let mut g = Gauges::new();
+        let mut t = 0;
+        g.begin_frame(t);
+        status_texts(Some(&status_frame(300, 10.0, 50.0)), &mut g);
+        g.end_frame();
+        // the next sample jumps; redrawn at 30 fps until settled
+        let next = status_frame(320, 37.3, 50.0);
+        let (mut procs, mut cpus) = (Vec::new(), Vec::new());
+        for _ in 0..1000 {
+            t += 33_000_000;
+            g.begin_frame(t);
+            let (p, c, m) = status_texts(Some(&next), &mut g);
+            g.end_frame();
+            assert!(p.parse::<u64>().is_ok(), "integer count: {p}");
+            assert_eq!(m, "50.0%");
+            procs.push(p);
+            cpus.push(c);
+            if !g.is_moving() {
+                break;
+            }
+        }
+        assert!(!g.is_moving());
+        assert_eq!(procs.last().unwrap(), "320", "settles exactly");
+        assert_eq!(cpus.last().unwrap(), "37.3%", "settles exactly");
+        assert!(procs.iter().any(|p| p != "300" && p != "320"), "{procs:?}");
+        assert!(cpus.iter().any(|c| c != "10.0%" && c != "37.3%"), "{cpus:?}");
+        let counts: Vec<u64> = procs.iter().map(|p| p.parse().unwrap()).collect();
+        assert!(counts.windows(2).all(|w| w[1] >= w[0]), "monotone: {counts:?}");
+        assert!(counts.iter().all(|&n| n <= 320), "no overshoot: {counts:?}");
     }
 }
