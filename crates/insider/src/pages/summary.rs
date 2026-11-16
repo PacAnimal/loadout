@@ -16,6 +16,7 @@ use ratatui::widgets::{Block, Paragraph};
 
 use crate::gfx::{GraphView, GraphWidget, MeterWidget, RangeKind};
 use crate::keymap::{Action, Binding, Chord, Context};
+use crate::odometer::Odometer;
 use crate::page::{Ctx, EventCtx, ListNav, Page, PageEvent, Target};
 use crate::pages::{cpu_pct, mem_pct, value_text};
 use crate::settings::ThroughputUnit;
@@ -86,6 +87,12 @@ pub struct Summary {
     cpu_glow: RankGlow,
     mem_glow: RankGlow,
     glow_generation: Option<u64>,
+    /// big CPU readout, counting like a speedometer; `None` until the first value
+    odometer: Option<Odometer>,
+    /// draw time the odometer was last stepped
+    odometer_ns: u64,
+    /// an animation is still running after the last draw
+    animating: bool,
     readout: Option<SizedReadout>,
     /// widest readout so far, so a shrinking value overwrites the old digits
     readout_chars: usize,
@@ -182,11 +189,24 @@ impl Summary {
         }
         self.glow_generation = Some(fr.snapshot.generation);
         let now = fr.snapshot.timestamp_ns;
-        let new: Vec<ProcKey> = fr.derived.processes.iter().filter(|m| m.new).map(|m| m.key).collect();
         let cpu: Vec<ProcKey> = fr.derived.top_cpu.iter().map(|(k, _)| *k).collect();
         let mem: Vec<ProcKey> = fr.derived.top_mem.iter().map(|(k, _)| *k).collect();
-        self.cpu_glow.update(&cpu, &new, now);
-        self.mem_glow.update(&mem, &new, now);
+        self.cpu_glow.update(&cpu, now);
+        self.mem_glow.update(&mem, now);
+    }
+
+    /// Steps the readout odometer to `now_ns`; the integer to show.
+    fn readout_value(&mut self, pct: Option<f64>, now_ns: u64) -> Option<u32> {
+        let Some(target) = pct else {
+            self.odometer = None;
+            return None;
+        };
+        let dt = now_ns.saturating_sub(self.odometer_ns) as f64 / 1e9;
+        self.odometer_ns = now_ns;
+        let o = self.odometer.get_or_insert_with(|| Odometer::new(target));
+        let v = o.update(target, dt);
+        self.animating |= o.is_moving();
+        Some(v)
     }
 
     fn card<'a>(&self, t: &Theme, title: &str, f: Focus) -> Block<'a> {
@@ -217,8 +237,9 @@ impl Summary {
         } else {
             0
         };
-        // big readout, integer percent.
-        let text = pct.map_or_else(|| format::MISSING.to_string(), format::percent_int);
+        // big readout, integer percent, counting.
+        let shown = self.readout_value(pct, ctx.now_ns);
+        let text = shown.map_or_else(|| format::MISSING.to_string(), |v| format::percent_int(f64::from(v)));
         self.readout_chars = self.readout_chars.max(text.chars().count()).max(4);
         let text = format!("{text:>w$}", w = self.readout_chars);
         let n = text.chars().count() as u16;
@@ -514,11 +535,12 @@ impl Summary {
         let keys: Vec<ProcKey> = items.iter().take(TOP_N).map(|(k, _)| *k).collect();
         let selected_here = self.focus == which && ctx.focused;
         let glow = ctx.settings.highlight_process_updates;
-        let now = ctx.view.shown_ns;
+        let now = ctx.now_ns;
         let (nav, tracker) = match which {
             Focus::TopCpu => (&mut self.cpu_nav, &self.cpu_glow),
             _ => (&mut self.mem_nav, &self.mem_glow),
         };
+        self.animating |= glow && tracker.active(now);
         nav.layout(keys.len(), inner);
         if inner.width == 0 || inner.height == 0 {
             self.store_keys(which, keys);
@@ -547,20 +569,26 @@ impl Summary {
                 let name_w = w.saturating_sub(rank.len() + value.chars().count() + 1);
                 let name: String = name.chars().take(name_w).collect();
                 let pad = w.saturating_sub(rank.len() + name.chars().count() + value.chars().count());
-                let base = if selected_here && i == nav.selected {
-                    t.selection()
+                let selected = selected_here && i == nav.selected;
+                let base = if selected { t.selection() } else { t.value() };
+                let rank_style = base.fg(color(t.palette.caption));
+                // a glow tints the name and rank text towards the highlight colour, never
+                // the row background
+                let a = if glow && !selected {
+                    tracker.alpha(key, now)
                 } else {
-                    let a = if glow { tracker.alpha(key, now) } else { 0.0 };
+                    0.0
+                };
+                let tint = |s: Style, from: insider_render::Rgba| {
                     if a > 0.0 {
-                        let bg = t.palette.shadow.lerp(t.palette.glow, a as f32);
-                        t.value().bg(color(bg))
+                        s.fg(color(from.lerp(t.palette.title_top, a as f32)))
                     } else {
-                        t.value()
+                        s
                     }
                 };
                 Line::from(vec![
-                    Span::styled(rank, base.patch(Style::new().fg(t.label().fg.unwrap_or(Color::Reset)))),
-                    Span::styled(name, base),
+                    Span::styled(rank, tint(rank_style, t.palette.caption)),
+                    Span::styled(name, tint(base, t.palette.title_light)),
                     Span::styled(" ".repeat(pad), base),
                     Span::styled(value, base),
                 ])
@@ -646,6 +674,7 @@ impl Page for Summary {
         f.render_widget(block, area);
         self.cards.clear();
         self.readout = None;
+        self.animating = false;
         self.update_glow(ctx.frame);
         let a = layout(inner);
         self.draw_cpu(f, a.cpu, ctx);
@@ -681,6 +710,10 @@ impl Page for Summary {
             }
             None => false,
         }
+    }
+
+    fn animating(&self) -> bool {
+        self.animating
     }
 
     fn write_overlay(&self, out: &mut String) {
@@ -1093,6 +1126,7 @@ mod tests {
                 bloom: 0.6,
                 filter: "",
                 focused: true,
+                now_ns: 0,
             };
             page.draw(f, f.area(), &mut ctx);
         })
@@ -1230,6 +1264,30 @@ mod tests {
             app.page().selected_target(&app.settings),
             Some(Target::Process(pk(202)))
         );
+    }
+
+    #[test]
+    fn readout_counts_and_keeps_the_loop_awake() {
+        let mut p = Summary::default();
+        let ms = 1_000_000u64;
+        // the first value shows at once
+        assert_eq!(p.readout_value(Some(42.0), 0), Some(42));
+        assert!(!p.animating);
+        // a jump counts through the integers between, one redraw every 33 ms
+        let mut seen = vec![42];
+        let mut t = 0;
+        loop {
+            p.animating = false;
+            t += 33 * ms;
+            seen.push(p.readout_value(Some(50.0), t).unwrap());
+            if !p.animating {
+                break;
+            }
+            assert!(t < 5_000 * ms);
+        }
+        seen.dedup();
+        assert_eq!(seen, (42..=50).collect::<Vec<u32>>());
+        assert_eq!(p.readout_value(None, t), None);
     }
 
     #[test]

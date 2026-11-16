@@ -501,13 +501,13 @@ fn rank_glow_and_exited_rows() {
         pid,
         start_time: u64::from(pid) * 10,
     };
-    assert_eq!(p.glow_alpha(&k(1)), 0.0, "first table does not glow");
+    assert_eq!(p.glow_alpha(&k(1), p.now_ns), 0.0, "first table does not glow");
     let mut recs = three([3, 2, 1]);
     recs.push(rec(50, 0, "newbie", 0, 0));
     let fr = rig.tick(recs);
     p.build(Some(&fr), &s, "");
-    assert!(p.glow_alpha(&k(50)) > 0.0);
-    assert_eq!(p.glow_alpha(&k(1)), 0.0);
+    assert!(p.glow_alpha(&k(50), p.now_ns) > 0.0);
+    assert_eq!(p.glow_alpha(&k(1), p.now_ns), 0.0);
     // 30 exits: kept as Exited and fading
     let fr = rig.tick(vec![rec(1, 0, "launchd", 3, 0), rec(20, 1, "Safari", 2, 0)]);
     p.build(Some(&fr), &s, "");

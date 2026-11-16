@@ -130,6 +130,8 @@ pub struct GraphSpec<'a> {
     /// Extra drawing width right of the plot (device-independent px) for newer points, so the image can
     /// be scrolled with a source rectangle between samples. The time axis keeps the plot width.
     pub overscan: f32,
+    /// Keep the value axis clear of the plot's top and bottom edges by [`GraphSpec::headroom_dip`].
+    pub headroom: bool,
 }
 
 impl<'a> GraphSpec<'a> {
@@ -145,7 +147,43 @@ impl<'a> GraphSpec<'a> {
             show_frame: true,
             padding: 0.0,
             overscan: 0.0,
+            headroom: true,
         }
+    }
+
+    /// Vertical inset of the value axis inside the plot, device-independent px.
+    ///
+    /// A value at the range max or min keeps its whole stroke, 1 px of background and its glow inside
+    /// the frame: the inset is the farther of the stroke edge and the glow's reach, measured on the
+    /// real glow pass (stroke width, blur box sizes and opacity at this graph's bloom level), plus the
+    /// 1 dip frame line.
+    pub fn headroom_dip(&self, scale: f32, high_contrast: bool) -> f64 {
+        let scale = sane_scale(scale);
+        let line_w = if high_contrast { 2.0 } else { 1.0 };
+        let frame_px = scale.ceil();
+        let stroke_px = (line_w * scale / 2.0).ceil() + 1.0;
+        let glow_px = if high_contrast {
+            0.0
+        } else {
+            self.series
+                .iter()
+                .take(3)
+                .filter_map(|s| glow_pass(s, self.bloom, line_w))
+                .map(|g| glow_reach_px(g, scale))
+                .fold(0.0, f32::max)
+        };
+        f64::from((frame_px + stroke_px.max(glow_px)) / scale)
+    }
+
+    /// The rect the value axis maps into: the plot inset vertically by the headroom (at most a quarter
+    /// of its height each side). Frame, grid and clip stay on [`GraphSpec::plot_rect`].
+    pub fn line_rect(&self, width_px: u32, height_px: u32, scale: f32, high_contrast: bool) -> PlotRect {
+        let plot = self.plot_rect(width_px, height_px, scale);
+        if !self.headroom || !plot.is_finite() || plot.h <= 0.0 {
+            return plot;
+        }
+        let hr = self.headroom_dip(scale, high_contrast).min(plot.h / 4.0);
+        PlotRect::new(plot.x, plot.y + hr, plot.w, plot.h - 2.0 * hr)
     }
 
     fn overscan_dip(&self) -> f64 {
@@ -391,33 +429,22 @@ pub fn render_graph_into(
     };
     let hc = palette.high_contrast;
     let line_w: f32 = if hc { 2.0 } else { 1.0 };
+    // values map into the headroom-inset rect; time keeps the plot's x geometry
+    let line_geo = GraphGeometry {
+        plot: spec.line_rect(width_px, height_px, scale, hc),
+        ..geo
+    };
     let mut markers = Vec::new();
     for (k, s) in spec.series.iter().take(3).enumerate() {
-        let built = build_series_path(s.points, s.range, &geo);
+        let built = build_series_path(s.points, s.range, &line_geo);
         let Some(path) = to_skia_path(&built.cmds) else {
             continue;
         };
         let line_color = s.color.unwrap_or(palette.series[k]);
         let glow_color = s.glow_color.unwrap_or(palette.series_glow[k]);
         // high contrast turns glow off.
-        if !hc && spec.bloom > 0.0 {
-            let glow = match s.downward_bloom {
-                Some(d) => GlowPass {
-                    opacity: (d.strength * spec.bloom).min(1.0),
-                    sigma: d.blur,
-                    width: (2.0 * line_w).max(3.0),
-                    dy: d.dy,
-                },
-                None => GlowPass {
-                    opacity: (0.576 * s.glow_strength * spec.bloom).min(1.0),
-                    sigma: (1.6 * line_w).max(2.0),
-                    width: (2.2 * line_w).max(3.0),
-                    dy: 0.0,
-                },
-            };
-            if glow.opacity > 0.0 {
-                draw_glow(&mut pm, &path, glow_color, glow, scale, clip.as_ref());
-            }
+        if !hc && let Some(glow) = glow_pass(s, spec.bloom, line_w) {
+            draw_glow(&mut pm, &path, glow_color, glow, scale, clip.as_ref());
         }
         let mut stroke = Stroke {
             width: line_w,
@@ -481,6 +508,58 @@ struct GlowPass {
     width: f32,
     /// Downward offset, device-independent px.
     dy: f32,
+}
+
+/// The glow underlay of series `s` at bloom multiplier `bloom`; `None` when it draws nothing.
+fn glow_pass(s: &SeriesSpec, bloom: f32, line_w: f32) -> Option<GlowPass> {
+    if bloom.is_nan() || bloom <= 0.0 {
+        return None;
+    }
+    let g = match s.downward_bloom {
+        Some(d) => GlowPass {
+            opacity: (d.strength * bloom).min(1.0),
+            sigma: d.blur,
+            width: (2.0 * line_w).max(3.0),
+            dy: d.dy,
+        },
+        None => GlowPass {
+            opacity: (0.576 * s.glow_strength * bloom).min(1.0),
+            sigma: (1.6 * line_w).max(2.0),
+            width: (2.2 * line_w).max(3.0),
+            dy: 0.0,
+        },
+    };
+    (g.opacity > 0.0).then_some(g)
+}
+
+/// Glow fades to this alpha (of 255) at the frame edge.
+const GLOW_EDGE_ALPHA: f32 = 3.0;
+
+/// How far (device px) the glow of a horizontal line reaches from its centre before its alpha falls
+/// under [`GLOW_EDGE_ALPHA`]: the stroke's coverage profile through the same three box passes as
+/// [`blur`], scaled by the pass opacity, plus any downward offset.
+fn glow_reach_px(g: GlowPass, scale: f32) -> f32 {
+    let half = scale * g.width / 2.0;
+    let boxes = gaussian_box_sizes(scale * g.sigma);
+    let r: usize = boxes.iter().map(|b| (b - 1) / 2).sum();
+    let c = r + half.ceil() as usize + 2;
+    let n = 2 * c + 1;
+    // pixel-centre coverage of the stroke band [-half, half] around row c
+    let mut f: Vec<f32> = (0..n)
+        .map(|i| (half + 0.5 - (i as f32 - c as f32).abs()).clamp(0.0, 1.0))
+        .collect();
+    for b in boxes {
+        let br = (b - 1) / 2;
+        f = (0..n)
+            .map(|i| f[i.saturating_sub(br)..(i + br + 1).min(n)].iter().sum::<f32>() / b as f32)
+            .collect();
+    }
+    let reach = (0..n)
+        .filter(|&i| g.opacity * f[i] * 255.0 > GLOW_EDGE_ALPHA)
+        .map(|i| c.abs_diff(i) as f32)
+        .fold(0.0, f32::max);
+    // the inset is symmetric: a downward offset lengthens the reach below the line
+    reach + (g.dy * scale).abs() + 1.0
 }
 
 // blurred additive copy of the stroke on a layer cropped to the path bounds plus the blur reach
@@ -990,7 +1069,8 @@ mod tests {
     }
 
     #[test]
-    fn full_range_series_lights_top_rows() {
+    fn full_range_series_keeps_headroom() {
+        // a 100 % line sits the headroom below the top edge, not on it
         let pal = Palette::phosphor();
         let shown = 1000 * NPP;
         let pts = flat_series(100.0, 20, shown);
@@ -999,11 +1079,128 @@ mod tests {
         let mut s = SeriesSpec::new(&pts, AxisRange::PERCENT);
         s.marker = false;
         spec.series.push(s);
+        let bgp = pal.graph_bg.to_rgba8();
+        let bg = brightness(bgp);
+        for scale in [1.0f32, 2.0] {
+            let (w, h) = ((100.0 * scale) as u32, (40.0 * scale) as u32);
+            let img = render_graph(&spec, &pal, w, h, scale);
+            let row = |y: u32| (0..w).map(|x| brightness(px(&img, x, y))).max().unwrap();
+            let core = (0..h).max_by_key(|&y| row(y)).unwrap();
+            let want = spec.headroom_dip(scale, false) * f64::from(scale);
+            assert!(
+                (f64::from(core) + 0.5 - want).abs() <= 1.0,
+                "core row {core}, want {want}"
+            );
+            assert!(row(core) > bg + 50);
+            // at least one background row above the core
+            assert!(
+                core >= 1 && (0..core.saturating_sub(1)).all(|y| row(y) == bg),
+                "scale {scale}"
+            );
+            assert_eq!(row(0), bg);
+            assert_eq!(px(&img, w / 2, h * 3 / 4), bgp);
+        }
+        // 0 % sits the same headroom above the bottom edge
+        let zero = flat_series(0.0, 20, shown);
+        let mut s = SeriesSpec::new(&zero, AxisRange::PERCENT);
+        s.marker = false;
+        spec.series = vec![s];
         let img = render_graph(&spec, &pal, 100, 40, 1.0);
+        let row = |y: u32| (0..100).map(|x| brightness(px(&img, x, y))).max().unwrap();
+        assert_eq!(row(39), bg);
+        assert!(row(37) > bg + 50 || row(36) > bg + 50);
+        // opting out maps the range onto the plot edges again
+        spec.headroom = false;
+        let img = render_graph(&spec, &pal, 100, 40, 1.0);
+        assert!((0..100).map(|x| brightness(px(&img, x, 39))).max().unwrap() > bg + 50);
+    }
+
+    #[test]
+    fn full_range_glow_stays_inside() {
+        // at every bloom level a 100 % / 0 % line's glow fades to background by the frame edge
+        let pal = Palette::phosphor();
+        let shown = 1000 * NPP;
+        let top = flat_series(100.0, 20, shown);
+        let bottom = flat_series(0.0, 20, shown);
         let bg = brightness(pal.graph_bg.to_rgba8());
-        let top = (0..100).map(|x| brightness(px(&img, x, 0))).max().unwrap();
-        assert!(top > bg + 50, "top {top} bg {bg}");
-        assert_eq!(px(&img, 50, 30), pal.graph_bg.to_rgba8());
+        for scale in [1.0f32, 2.0, 3.0] {
+            // a realistic graph: 8 cells of 16 dip, 200 dip wide
+            let (w, h) = ((200.0 * scale) as u32, (128.0 * scale) as u32);
+            for level in 1..=11 {
+                let mut spec = bare_spec(shown);
+                spec.bloom = crate::color::bloom_multiplier(level as f32, false, None);
+                for pts in [&top, &bottom] {
+                    let mut s = SeriesSpec::new(pts, AxisRange::PERCENT);
+                    s.marker = false;
+                    spec.series.push(s);
+                }
+                let what = format!("scale {scale} level {level}");
+                let plot = spec.plot_rect(w, h, scale);
+                let hr = spec.headroom_dip(scale, false);
+                assert!(hr < plot.h / 4.0, "{what}: the quarter-height cap does not bind");
+                let img = render_graph(&spec, &pal, w, h, scale);
+                let b = |y: u32| brightness(px(&img, w / 2, y));
+                // the glow adds at most a trace on the edge rows
+                assert!(b(0) <= bg + 9, "{what}: top edge {} vs bg {bg}", b(0));
+                assert!(b(h - 1) <= bg + 9, "{what}: bottom edge {} vs bg {bg}", b(h - 1));
+                // the line core sits at the headroom and is the brightest row of the top half
+                let core = (0..h / 2).max_by_key(|&y| b(y)).unwrap();
+                let want = hr * f64::from(scale);
+                assert!(
+                    (f64::from(core) + 0.5 - want).abs() <= 1.0,
+                    "{what}: core {core}, want {want}"
+                );
+                assert!(b(core) > bg + 50, "{what}");
+                // rising from the edge to the core: the glow is not cut off
+                assert!((0..core).all(|y| b(y) <= b(y + 1)), "{what}: not monotonic");
+            }
+        }
+    }
+
+    #[test]
+    fn headroom_follows_the_glow() {
+        let shown = 1000 * NPP;
+        let pts = flat_series(50.0, 20, shown);
+        let mut spec = bare_spec(shown);
+        spec.series.push(SeriesSpec::new(&pts, AxisRange::PERCENT));
+        let at = |spec: &mut GraphSpec, level: i32, scale: f32| {
+            spec.bloom = crate::color::bloom_multiplier(level as f32, false, None);
+            spec.headroom_dip(scale, false)
+        };
+        for scale in [1.0f32, 2.0] {
+            let mut last = 0.0;
+            for level in 1..=11 {
+                let hr = at(&mut spec, level, scale);
+                assert!(hr >= last, "never shrinks as bloom grows");
+                last = hr;
+            }
+            // bloom off: frame, half the stroke and 1 px of background
+            let off = at(&mut spec, 1, scale);
+            let s = f64::from(scale);
+            assert_eq!(off, (s.ceil() + (s / 2.0).ceil() + 1.0) / s);
+            assert!(at(&mut spec, 11, scale) > off);
+        }
+        // no glowing series, or high contrast: the stroke alone
+        spec.bloom = 1.0;
+        let hc = spec.headroom_dip(1.0, true);
+        assert_eq!(hc, 1.0 + 1.0 + 1.0);
+        spec.series.clear();
+        assert_eq!(spec.headroom_dip(1.0, false), 3.0);
+    }
+
+    #[test]
+    fn line_rect_insets_values_only() {
+        let mut spec = bare_spec(1000 * NPP);
+        spec.padding = 2.0;
+        let plot = spec.plot_rect(100, 40, 1.0);
+        let line = spec.line_rect(100, 40, 1.0, false);
+        let hr = spec.headroom_dip(1.0, false);
+        assert_eq!((line.x, line.w), (plot.x, plot.w));
+        assert_eq!(line.y, plot.y + hr);
+        assert_eq!(line.h, plot.h - 2.0 * hr);
+        // a tiny plot keeps at least half its height for values
+        let line = spec.line_rect(100, 12, 1.0, false);
+        assert!(line.h >= spec.plot_rect(100, 12, 1.0).h / 2.0);
     }
 
     #[test]

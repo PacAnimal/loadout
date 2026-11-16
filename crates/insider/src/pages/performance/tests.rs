@@ -163,6 +163,7 @@ fn render(p: &mut Performance, w: &World, s: &Settings, cols: u16, rows: u16) ->
             bloom: 0.6,
             filter: "",
             focused: true,
+            now_ns: 0,
         };
         p.draw(f, f.area(), &mut ctx);
     })

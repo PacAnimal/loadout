@@ -1021,6 +1021,139 @@ mod tests {
     }
 
     #[test]
+    fn summary_cpu_graph_maps_full_range_inside_the_slot() {
+        // the Summary CPU graph's configuration (see pages/summary.rs draw_cpu), drawn through the
+        // widget, the slot and the real sync: 100 % on the left third, 50 % in the middle, 0 % on the
+        // right. The image must be rows × cell tall, placed unscaled, with each level at its row.
+        use insider_core::history::ids;
+        let theme = Theme::default();
+        let hc = theme.palette.high_contrast;
+        for cell in [(8u16, 16u16), (10, 20), (16, 32)] {
+            let (cols, rows) = (40u16, 6u16);
+            let scale = Slots::new(true, Some(cell)).scale();
+            let s = f64::from(scale);
+            let w = u32::from(cols) * u32::from(cell.0);
+            let h = u32::from(rows) * u32::from(cell.1);
+            let plot_dip = f64::from(w) / s;
+            let level = |age_dip: f64| {
+                if age_dip < plot_dip / 3.0 {
+                    0.0
+                } else if age_dip < 2.0 * plot_dip / 3.0 {
+                    50.0
+                } else {
+                    100.0
+                }
+            };
+            let shown = 10_000 * P * NPP;
+            let mut hist = History::new(u64::MAX);
+            for k in (0..=200u64).rev() {
+                let ts = shown - k * 4 * NPP;
+                let v = level((k * 4) as f64);
+                hist.record(ts, [(ids::CPU_TOTAL_UTILISATION, insider_core::Value::ok(v))]);
+            }
+            let view = GraphView {
+                shown_ns: shown,
+                ns_per_pixel: NPP,
+                dashed_secondary: true,
+                bloom: 0.0,
+                ..GraphView::default()
+            };
+            let area = Rect::new(0, 0, cols, rows);
+            let mut slots = Slots::new(true, Some(cell));
+            let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(cols, rows)).unwrap();
+            term.draw(|f| {
+                GraphWidget::new("summary.cpu.graph", "CPU")
+                    .series(ids::CPU_TOTAL_UTILISATION, "Utilization")
+                    .series(ids::CPU_TOTAL_KERNEL, "Kernel")
+                    .render(f, area, &hist, &view, &mut slots, &theme);
+            })
+            .unwrap();
+            let mut gfx = Gfx::new(ImageManager::new(insider_kitty::graphics::Medium::Direct));
+            let out = gfx.sync(&slots, &theme);
+            let kv = |seg: &str, k: &str| {
+                seg.split(';').next().unwrap().split(',').find_map(|kv| {
+                    kv.strip_prefix(k)
+                        .and_then(|v| v.strip_prefix('='))
+                        .map(|v| v.parse::<i64>().unwrap())
+                })
+            };
+            let upload = out.split("\x1b_Ga=t,").nth(1).expect("one upload");
+            let over = gfx.scroll("summary.cpu.graph").unwrap().overscan_px;
+            assert_eq!(kv(upload, "s"), Some(i64::from(w + over)));
+            assert_eq!(
+                kv(upload, "v"),
+                Some(i64::from(h)),
+                "image height is rows × cell height"
+            );
+            let places: Vec<&str> = out.split("\x1b_Ga=p,").skip(1).collect();
+            assert!(!places.is_empty());
+            for p in &places {
+                assert_eq!(kv(p, "r"), Some(i64::from(rows)), "placed over the slot's rows");
+                assert_eq!(kv(p, "y"), None, "no vertical source offset");
+                assert_eq!(kv(p, "h"), None, "full image height, never scaled");
+            }
+            let mut screen = HashMap::new();
+            apply(&mut screen, &out, u32::from(cell.0));
+
+            let Render::Graph(g) = &slots.items[0].render else {
+                panic!("graph slot");
+            };
+            let img = rasterize_graph(g, &theme, w + over, h, scale, f64::from(over) / s);
+            assert_eq!((img.width, img.height), (w + over, h));
+            let shown_img = composite(&img, &screen, w);
+            // the same raster with every point a gap: frame and grid only
+            let mut bare = g.clone();
+            for sd in &mut bare.series {
+                sd.points = sd.points.iter().map(|p| Point::gap(p.timestamp_ns)).collect();
+            }
+            let bare_raster = rasterize_graph(&bare, &theme, w + over, h, scale, f64::from(over) / s);
+            let bare_img = composite(&bare_raster, &screen, w);
+            let spec = graph_spec(g, &theme, f64::from(over) / s);
+            let line = spec.line_rect(w + over, h, scale, hc);
+            let plot = spec.plot_rect(w + over, h, scale);
+            assert_eq!(
+                (plot.y, plot.h * s),
+                (0.0, f64::from(h)),
+                "the plot spans the image height"
+            );
+            // line light: what the series adds over frame and grid
+            let lit =
+                |x: u32, y: u32| (sum(shown_img.pixel(x, y).unwrap()) - sum(bare_img.pixel(x, y).unwrap())).max(0);
+            // the 1 dip frame covers this many device rows at each edge
+            let edge = s.ceil() as u32;
+            // brightness-weighted centre of the line in a column, device px
+            let centre = |x: u32| {
+                let (mut m, mut my) = (0.0, 0.0);
+                for y in 0..h {
+                    let wgt = f64::from(lit(x, y));
+                    m += wgt;
+                    my += wgt * (f64::from(y) + 0.5);
+                }
+                (m > 0.0).then(|| my / m)
+            };
+            let what = format!("cell {cell:?}");
+            for (frac, v) in [(1.0 / 6.0, 100.0), (0.5, 50.0), (5.0 / 6.0, 0.0)] {
+                let x = (f64::from(w) * frac) as u32;
+                let want = (line.y + line.h * (1.0 - v / 100.0)) * s;
+                let got = centre(x).unwrap_or_else(|| panic!("{what}: no line at x={x}"));
+                assert!(
+                    (got - want).abs() <= 0.75,
+                    "{what}: {v} % at y {got:.2}, want {want:.2}"
+                );
+                // nothing of the line on the frame rows: it is not cropped at the edges
+                let clear = |y: u32| lit(x, y) == 0;
+                if v == 100.0 {
+                    assert!((0..edge).all(clear), "{what}: 100 % line on the top frame");
+                    assert!(got - f64::from(edge) >= 1.0, "{what}: < 1 px above the line core");
+                }
+                if v == 0.0 {
+                    assert!((h - edge..h).all(clear), "{what}: 0 % line on the bottom frame");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn graph_scrolls_by_source_rect_between_samples() {
         const NPP: u64 = 1_000_000;
         let theme = Theme::default();

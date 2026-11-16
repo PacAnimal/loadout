@@ -30,6 +30,8 @@ pub struct Ctx<'a> {
     pub filter: &'a str,
     /// whether the page has keyboard focus (no overlay is open)
     pub focused: bool,
+    /// monotonic time of this draw (the engine clock's timebase), for animations
+    pub now_ns: u64,
 }
 
 /// Input routed to a page.
@@ -124,6 +126,10 @@ pub trait Page {
     }
     /// escape sequences written after the draw (e.g. OSC 66 sized text over cells left `Skip`)
     fn write_overlay(&self, _out: &mut String) {}
+    /// the last draw left an animation running (a fading glow, a counting readout): redraw soon
+    fn animating(&self) -> bool {
+        false
+    }
 }
 
 /// A scrollable, selectable row list: keyboard, wheel and click handling for page tables.

@@ -7,8 +7,7 @@ mod tests;
 use std::collections::HashSet;
 
 use insider_core::processes::{
-    ProcKey, ProcRow, RANK_GLOW_DURATION_NS, RankGlow, Sort, SortColumn, SortDirection, Tree, filter_rows,
-    matches_filter, rows, sort_rows,
+    ProcKey, ProcRow, RankGlow, Sort, SortColumn, SortDirection, Tree, filter_rows, matches_filter, rows, sort_rows,
 };
 use insider_core::raw::ProcessAction;
 use insider_core::{Frame as EngineFrame, State, Value};
@@ -99,6 +98,8 @@ pub struct Processes {
     glow: RankGlow,
     glow_gen: Option<u64>,
     now_ns: u64,
+    /// a glow was still fading at the last draw
+    animating: bool,
     /// columns whose value is `not_supported` for every row
     absent: Vec<Col>,
     total: usize,
@@ -316,18 +317,12 @@ impl Processes {
         let mut ranked = all.to_vec();
         sort_rows(&mut ranked, sort, true);
         let keys: Vec<ProcKey> = ranked.iter().filter(|r| !r.is_exited()).map(ProcRow::key).collect();
-        let new: Vec<ProcKey> = all.iter().filter(|r| r.metrics.new).map(ProcRow::key).collect();
-        let now = self.now_ns + RANK_GLOW_DURATION_NS;
-        if self.glow_gen.is_none() {
-            // seed ranks one glow-length in the past so the first table does not light up
-            self.glow.update(&keys, &[], now - RANK_GLOW_DURATION_NS);
-        }
-        self.glow.update(&keys, &new, now);
+        // the first ranking only seeds, so the first table does not light up
+        self.glow.update(&keys, self.now_ns);
     }
 
-    /// glow alpha at the shifted timebase used by `update_glow`
-    fn glow_alpha(&self, key: &ProcKey) -> f64 {
-        self.glow.alpha(key, self.now_ns + RANK_GLOW_DURATION_NS)
+    fn glow_alpha(&self, key: &ProcKey, now_ns: u64) -> f64 {
+        self.glow.alpha(key, now_ns)
     }
 
     /// Keeps the selection on its key; falls back to the same index when the row is gone.
@@ -651,6 +646,8 @@ impl Processes {
         self.twisty.clear();
         let glow_on = ctx.settings.highlight_process_updates;
         let now = self.now_ns;
+        let draw_ns = ctx.now_ns;
+        self.animating = glow_on && self.glow.active(draw_ns);
         let mut lines = Vec::new();
         let visible = self
             .order
@@ -663,15 +660,17 @@ impl Processes {
             let y = body.y + n as u16;
             let selected = i == self.nav.selected;
             let mut style = t.value().bg(color(p.shadow));
+            let mut name_style = None;
             if e.context {
                 style = style.fg(color(p.caption));
             } else if row.is_exited() {
                 let a = row.exited_alpha(now);
                 style = style.fg(color(p.caption)).bg(mix(p.shadow, p.ramp[2], a));
-            } else if glow_on {
-                let a = self.glow_alpha(&e.key);
+            } else if glow_on && !(selected && ctx.focused) {
+                // the glow tints the name text, never the row background
+                let a = self.glow_alpha(&e.key, draw_ns);
                 if a > 0.0 {
-                    style = style.bg(mix(p.shadow, p.glow, a));
+                    name_style = Some(Style::new().fg(mix(p.title_light, p.title_top, a)));
                 }
             }
             if selected && ctx.focused {
@@ -713,7 +712,10 @@ impl Processes {
                         style,
                     });
                 }
-                spans.push(Span::raw(cell));
+                match name_style {
+                    Some(s) if c == Col::Name => spans.push(Span::styled(cell, s)),
+                    _ => spans.push(Span::raw(cell)),
+                }
             }
             lines.push(Line::from(spans).style(style));
         }
@@ -1075,6 +1077,10 @@ impl Page for Processes {
                 }
             }
         }
+    }
+
+    fn animating(&self) -> bool {
+        self.animating
     }
 
     fn write_overlay(&self, out: &mut String) {

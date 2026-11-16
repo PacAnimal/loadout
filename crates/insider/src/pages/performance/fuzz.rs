@@ -207,6 +207,7 @@ fn pages_at_every_size(frame: Option<&EngineFrame>, history: &History, images: b
                 bloom: 0.6,
                 filter: "",
                 focused: true,
+                now_ns: 0,
             };
             // a filtered draw on every third size covers the match path
             if (w + h) % 3 == 0 {

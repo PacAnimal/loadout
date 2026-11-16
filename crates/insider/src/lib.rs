@@ -4,6 +4,7 @@ pub mod app;
 pub mod chrome;
 pub mod gfx;
 pub mod keymap;
+pub mod odometer;
 pub mod page;
 pub mod pages;
 pub mod palette;

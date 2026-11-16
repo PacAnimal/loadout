@@ -80,6 +80,10 @@ pub struct App {
     pub process_actions: Vec<(ProcKey, ProcessAction)>,
     /// raw escape output (pointer shape) produced by input, written by the loop
     pub out: String,
+    /// monotonic time of the next draw (the engine clock); set by the loop
+    pub now_ns: u64,
+    /// the last draw left a page animation running
+    pub animating: bool,
 }
 
 fn interval_ns(speed: UpdateSpeed) -> u64 {
@@ -141,6 +145,8 @@ impl App {
             commands: Vec::new(),
             process_actions: Vec::new(),
             out: String::new(),
+            now_ns: 0,
+            animating: false,
         }
     }
 
@@ -603,6 +609,10 @@ impl App {
         let view = self.view();
         let bloom = self.bloom();
         let focused = matches!(self.overlay, Overlay::None | Overlay::Filter);
+        // never behind the newest sample, so a glow started on it is not seen from the past
+        let now_ns = self
+            .now_ns
+            .max(self.frame.as_ref().map_or(0, |fr| fr.snapshot.timestamp_ns));
         {
             let mut ctx = Ctx {
                 frame: self.frame.as_ref(),
@@ -615,9 +625,11 @@ impl App {
                 bloom,
                 filter: &filter,
                 focused,
+                now_ns,
             };
             self.pages[self.current].draw(f, body, &mut ctx);
         }
+        self.animating = self.pages[self.current].animating();
         if show_filter && a.body.height > 1 {
             let row = Rect {
                 y: a.body.bottom() - 1,
@@ -802,15 +814,24 @@ pub struct Waits {
     pub awaiting_frame: bool,
     /// process-action replies are outstanding
     pub pending_replies: bool,
+    /// a page animation (readout counting, glow fading) is running
+    pub animating: bool,
 }
 
+/// Redraw period while a page animates (about 30 fps).
+pub const ANIMATION_FRAME: Duration = Duration::from_millis(33);
+
 /// How long to block on input: the earliest of the graph tick, the next expected sample and the idle
-/// cap. A late sample, an awaited frame or pending replies poll at [`FRAME_POLL`].
+/// cap. A late sample, an awaited frame or pending replies poll at [`FRAME_POLL`]; a running page
+/// animation wakes at [`ANIMATION_FRAME`].
 pub fn next_wait(w: &Waits) -> Duration {
     let until = |t: Instant| t.saturating_duration_since(w.now);
     let mut wait = IDLE_MAX;
     if w.awaiting_frame || w.pending_replies {
         wait = wait.min(FRAME_POLL);
+    }
+    if w.animating {
+        wait = wait.min(ANIMATION_FRAME);
     }
     if let Some(t) = w.tick {
         wait = wait.min(until(t));
@@ -915,6 +936,7 @@ fn run_session(
 
     while !app.quit && !crate::term::terminate_requested() {
         if dirty {
+            app.now_ns = clock.now_ns();
             let backend = terminal.backend_mut();
             if app.caps.sync_output {
                 backend.write_all(insider_kitty::term::SYNC_BEGIN.as_bytes())?;
@@ -973,6 +995,7 @@ fn run_session(
             interval: app.settings.update_speed.interval(),
             awaiting_frame,
             pending_replies: !replies.is_empty(),
+            animating: app.animating,
         });
         crossbeam_channel::select! {
             recv(rx) -> ev => match ev {
@@ -998,6 +1021,8 @@ fn run_session(
             next_tick = None;
             dirty |= app.clock.tick(clock.now_ns());
         }
+        // a running animation redraws on its own frame period
+        dirty |= app.animating;
         let resized = crate::term::take_resized() | std::mem::take(&mut app.resize_pending);
         let now_size = crossterm::terminal::size()?;
         if resized || now_size != size {
@@ -1283,6 +1308,7 @@ mod tests {
             interval: Some(ms(500)),
             awaiting_frame: false,
             pending_replies: false,
+            animating: false,
         };
         // next sample expected 400 ms from now
         assert_eq!(next_wait(&base), IDLE_MAX.min(ms(400)));
@@ -1333,6 +1359,47 @@ mod tests {
             next_wait(&Waits {
                 interval: Some(ms(2000)),
                 ..base
+            }),
+            IDLE_MAX
+        );
+    }
+
+    #[test]
+    fn wait_follows_the_readout_odometer() {
+        use crate::odometer::Odometer;
+        let t0 = Instant::now();
+        let idle = Waits {
+            now: t0,
+            tick: None,
+            last_frame: Some(t0),
+            interval: None,
+            awaiting_frame: false,
+            pending_replies: false,
+            animating: false,
+        };
+        let mut o = Odometer::new(0.0);
+        o.set_target(60.0);
+        let dt = ANIMATION_FRAME.as_secs_f64();
+        let mut frames = 0;
+        while o.is_moving() {
+            // awake at the animation frame period while counting
+            assert_eq!(
+                next_wait(&Waits {
+                    animating: o.is_moving(),
+                    ..idle
+                }),
+                ANIMATION_FRAME
+            );
+            o.update(60.0, dt);
+            frames += 1;
+            assert!(frames < 200, "settles");
+        }
+        assert_eq!(o.value(), 60);
+        // settled: back to the idle cap
+        assert_eq!(
+            next_wait(&Waits {
+                animating: o.is_moving(),
+                ..idle
             }),
             IDLE_MAX
         );

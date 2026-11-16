@@ -15,10 +15,16 @@ pub const TOP_N: usize = 15;
 pub const EXITED_RETENTION_NS: u64 = 5_000_000_000;
 /// Initial alpha of an exited row's fading wash.
 pub const EXITED_PEAK_ALPHA: f64 = 0.3;
-/// Rank glow: rows entering or moving within the top 10 glow.
+/// Rank glow window: the top 10 by rank.
 pub const RANK_GLOW_TOP: usize = 10;
-pub const RANK_GLOW_ALPHA: f64 = 0.46;
-pub const RANK_GLOW_DURATION_NS: u64 = 1_300_000_000;
+// a subtle text tint instead of a full row wash, so reshuffles do not strobe
+pub const RANK_GLOW_ALPHA: f64 = 0.35;
+// 1.5 s fade (spec: 1.3 s)
+pub const RANK_GLOW_DURATION_NS: u64 = 1_500_000_000;
+// ranks a row must climb (and hold for two samples) to glow
+pub const RANK_GLOW_CLIMB: usize = 3;
+// a row glows at most once per 10 s
+pub const RANK_GLOW_COOLDOWN_NS: u64 = 10_000_000_000;
 
 /// Process identity: (PID, start time); ordered by PID, then start time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -297,9 +303,17 @@ impl Tree {
 }
 
 /// Rank glow tracker (`highlightProcessUpdates`).
+///
+/// an occasional accent. A row glows when it enters the top window, or when it climbs at
+/// least [`RANK_GLOW_CLIMB`] ranks and still holds that rank on the next sample; ordinary
+/// reshuffles never glow. A row glows at most once per [`RANK_GLOW_COOLDOWN_NS`]. The first ranking
+/// fed only seeds the ranks.
 #[derive(Clone, Debug, Default)]
 pub struct RankGlow {
+    seeded: bool,
     ranks: HashMap<ProcKey, usize>,
+    /// rows that climbed last sample: the rank they climbed from
+    climbing: HashMap<ProcKey, usize>,
     started: HashMap<ProcKey, u64>,
 }
 
@@ -308,29 +322,67 @@ impl RankGlow {
         Self::default()
     }
 
-    /// Feeds the current ranking (rows in display order) and the keys first seen this tick.
-    pub fn update(&mut self, ranked: &[ProcKey], newly_seen: &[ProcKey], now_ns: u64) {
+    /// Feeds the current ranking (rows in display order) of one sample.
+    pub fn update(&mut self, ranked: &[ProcKey], now_ns: u64) {
         let mut ranks = HashMap::with_capacity(RANK_GLOW_TOP);
+        let mut climbing = HashMap::new();
         for (rank, key) in ranked.iter().take(RANK_GLOW_TOP).enumerate() {
-            if self.ranks.get(key) != Some(&rank) {
-                self.started.insert(*key, now_ns);
-            }
             ranks.insert(*key, rank);
+            if !self.seeded {
+                continue;
+            }
+            let fire = match (self.ranks.get(key), self.climbing.get(key)) {
+                // entered the top window
+                (None, _) => true,
+                // climbed last sample and still holds it
+                (_, Some(&from)) if rank + RANK_GLOW_CLIMB <= from => true,
+                (Some(&prev), _) => {
+                    if rank + RANK_GLOW_CLIMB <= prev {
+                        climbing.insert(*key, prev);
+                    }
+                    false
+                }
+            };
+            if fire {
+                self.start(*key, now_ns);
+            }
         }
-        for key in newly_seen {
-            self.started.insert(*key, now_ns);
-        }
+        self.seeded = true;
         self.ranks = ranks;
+        self.climbing = climbing;
         self.started
-            .retain(|_, t| now_ns.saturating_sub(*t) < RANK_GLOW_DURATION_NS);
+            .retain(|_, t| now_ns.saturating_sub(*t) < RANK_GLOW_COOLDOWN_NS);
     }
 
-    /// Glow alpha: 0.46 fading to 0 over 1.3 s.
-    pub fn alpha(&self, key: &ProcKey, now_ns: u64) -> f64 {
-        self.started.get(key).map_or(0.0, |t| {
-            fade(RANK_GLOW_ALPHA, now_ns.saturating_sub(*t), RANK_GLOW_DURATION_NS)
-        })
+    fn start(&mut self, key: ProcKey, now_ns: u64) {
+        let cooling = self
+            .started
+            .get(&key)
+            .is_some_and(|t| now_ns.saturating_sub(*t) < RANK_GLOW_COOLDOWN_NS);
+        if !cooling {
+            self.started.insert(key, now_ns);
+        }
     }
+
+    /// Tint alpha: [`RANK_GLOW_ALPHA`] easing out to 0 over [`RANK_GLOW_DURATION_NS`].
+    pub fn alpha(&self, key: &ProcKey, now_ns: u64) -> f64 {
+        self.started
+            .get(key)
+            .map_or(0.0, |t| glow_alpha(now_ns.saturating_sub(*t)))
+    }
+
+    /// Whether any row is still fading at `now_ns` (the loop keeps redrawing while it is).
+    pub fn active(&self, now_ns: u64) -> bool {
+        self.started
+            .values()
+            .any(|t| glow_alpha(now_ns.saturating_sub(*t)) > 0.0)
+    }
+}
+
+// quadratic ease-out, so the tint fades smoothly per redraw
+fn glow_alpha(elapsed_ns: u64) -> f64 {
+    let left = fade(1.0, elapsed_ns, RANK_GLOW_DURATION_NS);
+    RANK_GLOW_ALPHA * left * left
 }
 
 #[cfg(test)]
@@ -525,20 +577,113 @@ mod tests {
         assert!(!collapsed.iter().any(|&(i, _)| i == 1));
     }
 
+    fn k(pid: u32) -> ProcKey {
+        ProcKey { pid, start_time: 0 }
+    }
+
+    const S: u64 = 1_000_000_000;
+
+    // feeds one ranking per second; returns which pids start glowing at each sample
+    fn script(g: &mut RankGlow, samples: &[&[u32]]) -> Vec<Vec<u32>> {
+        samples
+            .iter()
+            .enumerate()
+            .map(|(i, ranked)| {
+                let now = i as u64 * S;
+                let keys: Vec<ProcKey> = ranked.iter().map(|&p| k(p)).collect();
+                g.update(&keys, now);
+                let mut lit: Vec<u32> = ranked
+                    .iter()
+                    .copied()
+                    .filter(|&p| (g.alpha(&k(p), now) - RANK_GLOW_ALPHA).abs() < 1e-12)
+                    .collect();
+                lit.sort_unstable();
+                lit
+            })
+            .collect()
+    }
+
     #[test]
     fn rank_glow_fades() {
-        let k = |pid| ProcKey { pid, start_time: 0 };
         let mut g = RankGlow::new();
-        g.update(&[k(1), k(2)], &[], 0);
-        assert_eq!(g.alpha(&k(1), 0), RANK_GLOW_ALPHA);
-        assert!((g.alpha(&k(1), 650_000_000) - RANK_GLOW_ALPHA / 2.0).abs() < 1e-9);
-        assert_eq!(g.alpha(&k(1), RANK_GLOW_DURATION_NS), 0.0);
-        // unchanged ranks do not restart the glow
-        g.update(&[k(1), k(2)], &[], 2_000_000_000);
-        assert_eq!(g.alpha(&k(1), 2_000_000_000), 0.0);
-        // swap → both glow; newly seen glows
-        g.update(&[k(2), k(1)], &[k(9)], 3_000_000_000);
-        assert!(g.alpha(&k(1), 3_000_000_000) > 0.0);
-        assert!(g.alpha(&k(9), 3_000_000_000) > 0.0);
+        g.update(&[k(1), k(2)], 0);
+        // the first ranking only seeds
+        assert_eq!(g.alpha(&k(1), 0), 0.0);
+        g.update(&[k(1), k(2), k(3)], S);
+        assert_eq!(g.alpha(&k(3), S), RANK_GLOW_ALPHA);
+        // eases out: a quarter of the peak at half time, monotonically down, gone at the end
+        let half = g.alpha(&k(3), S + RANK_GLOW_DURATION_NS / 2);
+        assert!((half - RANK_GLOW_ALPHA / 4.0).abs() < 1e-9);
+        let mut last = RANK_GLOW_ALPHA;
+        for ms in (0..=1500).step_by(50) {
+            let a = g.alpha(&k(3), S + ms * 1_000_000);
+            assert!(a <= last);
+            last = a;
+        }
+        assert_eq!(g.alpha(&k(3), S + RANK_GLOW_DURATION_NS), 0.0);
+        assert!(g.active(S + RANK_GLOW_DURATION_NS - 1));
+        assert!(!g.active(S + RANK_GLOW_DURATION_NS));
+    }
+
+    #[test]
+    fn rank_glow_ignores_reshuffles() {
+        let mut g = RankGlow::new();
+        let lit = script(
+            &mut g,
+            &[
+                &[1, 2, 3, 4, 5],
+                &[2, 1, 4, 3, 5],
+                &[1, 3, 2, 5, 4],
+                // 5 climbs 2 ranks: not enough
+                &[1, 5, 3, 2, 4],
+                &[3, 1, 5, 4, 2],
+            ],
+        );
+        assert!(lit.iter().all(Vec::is_empty), "{lit:?}");
+    }
+
+    #[test]
+    fn rank_glow_on_entry_and_held_climb() {
+        let mut g = RankGlow::new();
+        let lit = script(
+            &mut g,
+            &[
+                &[1, 2, 3, 4, 5, 6],
+                // 9 enters the top list
+                &[1, 2, 3, 4, 5, 9],
+                // 9 climbs 4 ranks: held next sample → glows then, not now
+                &[1, 9, 2, 3, 4, 5],
+                &[1, 9, 2, 3, 4, 5],
+                // 5 climbs 3 but falls back on the next sample: never glows
+                &[1, 9, 5, 2, 3, 4],
+                &[1, 9, 2, 3, 4, 5],
+            ],
+        );
+        assert_eq!(lit, vec![vec![], vec![9], vec![], vec![], vec![], vec![]]);
+    }
+
+    #[test]
+    fn rank_glow_climb_held() {
+        let mut g = RankGlow::new();
+        let mut samples: Vec<&[u32]> = vec![&[1, 2, 3, 4, 5, 6]];
+        // 6 climbs to the top at t = 1 s and holds at t = 2 s
+        samples.push(&[6, 1, 2, 3, 4, 5]);
+        samples.push(&[6, 1, 2, 3, 4, 5]);
+        let lit = script(&mut g, &samples);
+        assert_eq!(lit, vec![vec![], vec![], vec![6]]);
+    }
+
+    #[test]
+    fn rank_glow_once_per_cooldown() {
+        let mut g = RankGlow::new();
+        let a: &[u32] = &[1, 2, 3];
+        let b: &[u32] = &[1, 2, 7];
+        // 7 and 3 take turns dropping out and re-entering every second
+        let samples: Vec<&[u32]> = (0..14).map(|i| if i % 2 == 0 { a } else { b }).collect();
+        let lit = script(&mut g, &samples);
+        let starts = |pid: u32| -> Vec<usize> { (0..lit.len()).filter(|&i| lit[i].contains(&pid)).collect() };
+        assert_eq!(starts(7), vec![1, 11]);
+        assert_eq!(starts(3), vec![2, 12]);
+        assert!(starts(1).is_empty() && starts(2).is_empty());
     }
 }
