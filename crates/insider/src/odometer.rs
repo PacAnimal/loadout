@@ -60,6 +60,11 @@ impl Odometer {
         if (self.shown - self.int as f64).abs() > 0.5 + DEAD_BAND {
             self.int = round_half_up(self.shown);
         }
+        // both inside the current integer's dead band: the shown integer cannot change, so settle
+        let near = |v: f64| (v - self.int as f64).abs() <= 0.5 + DEAD_BAND;
+        if near(self.shown) && near(self.target) {
+            self.shown = self.target;
+        }
         self.value()
     }
 
@@ -141,6 +146,12 @@ mod tests {
             }
         }
         assert!(shown.iter().all(|&v| v == 34), "{shown:?}");
+        // inside the band nothing animates: settled after one update each sample
+        let mut o = Odometer::new(34.0);
+        for target in [33.6, 34.4, 33.6, 34.4] {
+            assert_eq!(o.update(target, 1.0 / 30.0), 34);
+            assert!(!o.is_moving(), "target {target}");
+        }
         // from 33 the same jitter holds 33
         let mut o = Odometer::new(33.0);
         for i in 0..100 {

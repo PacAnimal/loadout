@@ -371,11 +371,20 @@ impl RankGlow {
             .map_or(0.0, |t| glow_alpha(now_ns.saturating_sub(*t)))
     }
 
-    /// Whether any row is still fading at `now_ns` (the loop keeps redrawing while it is).
+    /// Whether a row still in the top window is fading at `now_ns` (the loop keeps redrawing while
+    /// one is); rows that dropped out or exited are not drawn, so they do not count.
     pub fn active(&self, now_ns: u64) -> bool {
         self.started
-            .values()
-            .any(|t| glow_alpha(now_ns.saturating_sub(*t)) > 0.0)
+            .iter()
+            .any(|(k, t)| self.ranks.contains_key(k) && glow_alpha(now_ns.saturating_sub(*t)) > 0.0)
+    }
+
+    /// Forgets the ranking (e.g. after a sort or filter change): the next one only seeds. Cooldowns
+    /// are kept.
+    pub fn reseed(&mut self) {
+        self.seeded = false;
+        self.ranks.clear();
+        self.climbing.clear();
     }
 }
 
@@ -651,7 +660,8 @@ mod tests {
                 &[1, 2, 3, 4, 5, 6],
                 // 9 enters the top list
                 &[1, 2, 3, 4, 5, 9],
-                // 9 climbs 4 ranks: held next sample → glows then, not now
+                // 9 climbs 4 ranks and holds it next sample, but the 10 s cooldown from its entry glow
+                // one sample earlier suppresses a second glow
                 &[1, 9, 2, 3, 4, 5],
                 &[1, 9, 2, 3, 4, 5],
                 // 5 climbs 3 but falls back on the next sample: never glows
@@ -671,6 +681,31 @@ mod tests {
         samples.push(&[6, 1, 2, 3, 4, 5]);
         let lit = script(&mut g, &samples);
         assert_eq!(lit, vec![vec![], vec![], vec![6]]);
+    }
+
+    #[test]
+    fn rank_glow_active_only_for_listed_rows() {
+        let mut g = RankGlow::new();
+        g.update(&[k(1), k(2)], 0);
+        g.update(&[k(1), k(2), k(3)], S);
+        assert!(g.active(S + 1));
+        // 3 drops out (or exits) while still fading: nothing drawn, nothing keeps the loop awake
+        g.update(&[k(1), k(2)], S + 100_000_000);
+        assert!(g.alpha(&k(3), S + 100_000_000) > 0.0);
+        assert!(!g.active(S + 100_000_000));
+    }
+
+    #[test]
+    fn rank_glow_reseed_only_seeds() {
+        let mut g = RankGlow::new();
+        g.update(&[k(1), k(2), k(3)], 0);
+        g.reseed();
+        // a wholly different ranking after a sort change: nothing enters
+        g.update(&[k(7), k(8), k(9)], S);
+        assert!(!g.active(S));
+        // the ranking after that is compared as usual
+        g.update(&[k(7), k(8), k(4)], 2 * S);
+        assert_eq!(g.alpha(&k(4), 2 * S), RANK_GLOW_ALPHA);
     }
 
     #[test]

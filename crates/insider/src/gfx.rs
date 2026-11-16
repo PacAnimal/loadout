@@ -243,8 +243,10 @@ pub fn diff(prev: &HashMap<String, Placed>, next: &[(String, u64, Rect)], replac
 
 /// Scroll margin right of the newest sample, device-independent px.
 pub const SCROLL_MARGIN_DIP: f64 = 4.0;
-/// Overscan of compressed graphs is rounded up to this (device px) so strip plans can be shared.
-const OVERSCAN_QUANTUM_PX: u32 = 8;
+/// Longest sample interval in device-independent px (`graphPixelsPerUpdate` max,
+const MAX_INTERVAL_DIP: f64 = 32.0;
+/// Strip plans kept, most recently used last.
+const PLAN_CACHE: usize = 16;
 
 /// How an uploaded graph image maps to the graph clock: it was drawn with `shown0` at the plot's
 /// right edge and `overscan_px` extra pixels for newer times, and is shown through one placement
@@ -295,19 +297,10 @@ pub fn overscan_px(g: &GraphData, plot_px: u32, scale: f32) -> u32 {
     px.clamp(0.0, cap) as u32
 }
 
-/// [`overscan_px`], rounded up for compressed graphs so their strip plans can be shared.
-fn graph_overscan(g: &GraphData, plot_px: u32, scale: f32) -> u32 {
-    let over = overscan_px(g, plot_px, scale);
-    if TimeMap::new(g.view.multiplier).is_linear() {
-        over
-    } else {
-        over.div_ceil(OVERSCAN_QUANTUM_PX) * OVERSCAN_QUANTUM_PX
-    }
-}
-
 /// Placement of strip `i` of a graph in `area`: pixel-exact at the strip's x inside the plot, its
 /// source rectangle `steps` clock steps on. Columns are only given when they end exactly on the strip,
-/// else the terminal sizes it from the source rectangle, so nothing is scaled.
+/// else the terminal sizes it from the source rectangle, so nothing is scaled. Each moved strip costs
+/// one cursor move plus one `a=p` escape, about 80 B, so a clock step costs ≈ 80 B × moved strips.
 fn strip_place(strip: &Strip, i: usize, steps: u32, area: Rect, cell: (u16, u16)) -> (u16, Place) {
     let cw = u32::from(cell.0.max(1));
     let x_off = strip.x0 % cw;
@@ -334,8 +327,8 @@ pub struct Gfx {
     manager: ImageManager,
     placed: HashMap<String, Placed>,
     scroll: HashMap<String, Scroll>,
-    /// strip plans by (multiplier, plot px, overscan px)
-    plans: HashMap<(u32, u32, u32), Arc<StripPlan>>,
+    /// strip plans by (multiplier, plot px, scale bits), least recently used first
+    plans: Vec<((u32, u32, u32), Arc<StripPlan>)>,
     replace_all: bool,
     theme_hash: u64,
 }
@@ -346,7 +339,7 @@ impl Gfx {
             manager,
             placed: HashMap::new(),
             scroll: HashMap::new(),
-            plans: HashMap::new(),
+            plans: Vec::new(),
             replace_all: false,
             theme_hash: 0,
         }
@@ -362,15 +355,22 @@ impl Gfx {
         self.scroll.get(key)
     }
 
-    fn plan(&mut self, multiplier: u32, plot_px: u32, overscan_px: u32) -> Arc<StripPlan> {
-        let key = (multiplier.clamp(4, 63), plot_px, overscan_px);
-        if self.plans.len() > 64 {
-            self.plans.clear();
+    /// Strip plan for a plot, built once at the longest reach any sample interval needs.
+    fn plan(&mut self, multiplier: u32, plot_px: u32, scale: f32) -> Arc<StripPlan> {
+        let key = (multiplier.clamp(4, 63), plot_px, scale.to_bits());
+        if let Some(i) = self.plans.iter().position(|(k, _)| *k == key) {
+            let hit = self.plans.remove(i);
+            let plan = hit.1.clone();
+            self.plans.push(hit);
+            return plan;
         }
-        self.plans
-            .entry(key)
-            .or_insert_with(|| Arc::new(StripPlan::new(&TimeMap::new(key.0), plot_px, overscan_px)))
-            .clone()
+        let reach = ((MAX_INTERVAL_DIP + SCROLL_MARGIN_DIP) * f64::from(scale)).ceil() as u32;
+        let plan = Arc::new(StripPlan::new(&TimeMap::new(key.0), plot_px, reach));
+        if self.plans.len() >= PLAN_CACHE {
+            self.plans.remove(0);
+        }
+        self.plans.push((key, plan.clone()));
+        plan
     }
 
     /// Escape output that brings the screen in line with `slots` and `theme`.
@@ -448,8 +448,8 @@ impl Gfx {
             let (w, h) = px(*area);
             let (img, scroll) = match &slot.render {
                 Render::Graph(g) => {
-                    let over = graph_overscan(g, w, scale);
-                    let plan = self.plan(g.view.multiplier, w, over);
+                    let over = overscan_px(g, w, scale);
+                    let plan = self.plan(g.view.multiplier, w, scale);
                     let img = rasterize_graph(g, theme, w + over, h, scale, f64::from(over) / f64::from(scale));
                     let sc = Scroll {
                         shown0: g.view.shown_ns,
@@ -1252,11 +1252,16 @@ mod tests {
     const P: u64 = 16;
 
     fn wave(shown: u64, newest: u64, m: u32) -> GraphData {
+        wave_period(1200.0, shown, newest, m)
+    }
+
+    // a sine with `period` samples
+    fn wave_period(period: f64, shown: u64, newest: u64, m: u32) -> GraphData {
         let points = (0..=newest / (P * NPP))
             .map(|k| {
                 Point::value(
                     k * P * NPP,
-                    50.0 + 30.0 * (k as f64 * std::f64::consts::TAU / 1200.0).sin(),
+                    50.0 + 30.0 * (k as f64 * std::f64::consts::TAU / period).sin(),
                 )
             })
             .collect();
@@ -1343,18 +1348,6 @@ mod tests {
         out
     }
 
-    /// Seams where the strip on the right shows its source one or more columns further on: the
-    /// skipped source columns there are the rounding of the true sub-pixel compression.
-    fn skips(screen: &HashMap<u32, (u32, u32, u32)>) -> Vec<u32> {
-        let mut strips: Vec<_> = screen.values().copied().collect();
-        strips.sort_unstable();
-        strips
-            .windows(2)
-            .filter(|p| p[1].1 > p[0].1 + p[0].2)
-            .map(|p| p[1].0)
-            .collect()
-    }
-
     fn crop(img: &RgbaImage, w: u32) -> RgbaImage {
         let mut out = RgbaImage {
             width: w,
@@ -1369,7 +1362,7 @@ mod tests {
     }
 
     fn fresh(g: &GraphData, theme: &Theme, w: u32, h: u32, scale: f32) -> RgbaImage {
-        let over = graph_overscan(g, w, scale);
+        let over = overscan_px(g, w, scale);
         crop(
             &rasterize_graph(g, theme, w + over, h, scale, f64::from(over) / f64::from(scale)),
             w,
@@ -1391,29 +1384,87 @@ mod tests {
         (m > 0.0).then(|| my / m)
     }
 
-    // vertical grid lines: lit columns between the first two horizontal grid lines
-    fn grid_cols(img: &RgbaImage, bg: i32) -> Vec<u32> {
-        (0..img.width)
-            .filter(|&x| sum(img.pixel(x, 9).unwrap()) > bg + 3)
+    // vertical grid lines: centres of runs brighter than `bg + min` between the first two horizontal
+    // grid lines (a soft line covers two columns, one more where a seam splits it)
+    fn grid_cols(img: &RgbaImage, bg: i32, min: i32) -> Vec<f64> {
+        let mut runs: Vec<(u32, u32)> = Vec::new();
+        for x in (0..img.width).filter(|&x| sum(img.pixel(x, 9).unwrap()) > bg + min) {
+            match runs.last_mut() {
+                Some(r) if x <= r.1 + 2 => r.1 = x,
+                _ => runs.push((x, x)),
+            }
+        }
+        runs.iter().map(|&(a, b)| f64::from(a + b) / 2.0).collect()
+    }
+
+    // x positions (device px, interpolated) where the line core's row crosses `level` in either direction
+    fn crossings(img: &RgbaImage, cols: std::ops::Range<u32>, level: f64, bg: i32) -> Vec<f64> {
+        let ys: Vec<(u32, f64)> = cols.filter_map(|x| line_y(img, x, bg).map(|y| (x, y))).collect();
+        ys.windows(2)
+            .filter(|p| p[1].0 == p[0].0 + 1 && (p[0].1 < level) != (p[1].1 < level))
+            .map(|p| f64::from(p[0].0) + (level - p[0].1) / (p[1].1 - p[0].1))
             .collect()
     }
 
     const CHANNEL_TOL: i32 = 48;
+    /// brightness sum above the background at which a grid line counts as visible
+    const GRID_SEEN: i32 = 6;
 
     /// Compares what the strips show with a fresh raster. The line is checked in columns `lines`:
     /// left of the oldest drawn point the plain line drops the segment entering the window
-    /// , which a moving raster only does at the next sample. A 1 px
-    /// grid line may drop out for a step at a seam in `skips`.
+    /// , which a moving raster only does at the next sample.
+    /// A `steep` line is only checked horizontally: there a sub-pixel shift moves y by many pixels.
     fn assert_matches(
         got: &RgbaImage,
         want: &RgbaImage,
         lines: std::ops::Range<u32>,
-        skips: &[u32],
+        steep: bool,
         bg: i32,
         what: &str,
     ) {
         assert_eq!((got.width, got.height), (want.width, want.height));
-        for x in lines {
+        // horizontal error: where the line crosses fixed heights
+        for frac in [0.35, 0.5, 0.65] {
+            let level = 3.0 + frac * f64::from(got.height - 6);
+            let (a, b) = (
+                crossings(got, lines.clone(), level, bg),
+                crossings(want, lines.clone(), level, bg),
+            );
+            let near = |xs: &[f64], x: f64| xs.iter().any(|c| (c - x).abs() <= 1.0);
+            for &x in &b {
+                assert!(
+                    near(&a, x),
+                    "{what}: line crosses y={level:.1} at x={x:.2}: {a:?} vs {b:?}"
+                );
+            }
+            for &x in &a {
+                assert!(
+                    near(&b, x),
+                    "{what}: stray crossing of y={level:.1} at x={x:.2}: {a:?} vs {b:?}"
+                );
+            }
+        }
+        // every clearly visible grid line has a trace in the other image within 1.5 px: a soft line is
+        // two columns and a seam may skip one, moving its centre by half a column; lines fading out
+        // where compressed history thins the grid may be below the visible level in one of the two
+        let (gc, wc) = (grid_cols(got, bg, GRID_SEEN), grid_cols(want, bg, GRID_SEEN));
+        let (gt, wt) = (grid_cols(got, bg, 0), grid_cols(want, bg, 0));
+        let w = f64::from(got.width);
+        let near = |cols: &[f64], x: f64| cols.iter().any(|&c| (c - x).abs() <= 1.5);
+        for &x in &wc {
+            if x >= 2.0 && x + 2.0 < w {
+                assert!(near(&gt, x), "{what}: grid line at x={x} missing: {gt:?} vs {wc:?}");
+            }
+        }
+        for &x in &gc {
+            if x >= 2.0 && x + 2.0 < w {
+                assert!(near(&wt, x), "{what}: stray grid line at x={x}: {gc:?} vs {wt:?}");
+            }
+        }
+        if steep {
+            return;
+        }
+        for x in lines.clone() {
             match (line_y(got, x, bg), line_y(want, x, bg)) {
                 (Some(a), Some(b)) => {
                     assert!((a - b).abs() <= 1.0, "{what}: line y {a:.2} vs {b:.2} at x={x}");
@@ -1422,42 +1473,37 @@ mod tests {
                 (a, b) => panic!("{what}: line {a:?} vs {b:?} at x={x}"),
             }
         }
-        let off = got
-            .data
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(want.data.as_chunks::<4>().0)
-            .filter(|(a, b)| (0..3).any(|c| (i32::from(a[c]) - i32::from(b[c])).abs() > CHANNEL_TOL))
+        // a column is wrong when any pixel in it is off by more than the tolerance. Left of `lines`
+        // the moving raster still shows the segment to the point a fresh raster has just dropped
+        let wrong = lines
+            .clone()
+            .filter(|&x| {
+                (0..got.height).any(|y| {
+                    let (a, b) = (got.pixel(x, y).unwrap(), want.pixel(x, y).unwrap());
+                    (0..3).any(|c| (i32::from(a[c]) - i32::from(b[c])).abs() > CHANNEL_TOL)
+                })
+            })
             .count();
-        let total = (got.width * got.height) as usize;
-        assert!(off * 100 <= total, "{what}: {off} of {total} pixels differ");
-        let (gc, wc) = (grid_cols(got, bg), grid_cols(want, bg));
-        let near = |cols: &[u32], x: u32| cols.iter().any(|&c| c.abs_diff(x) <= 1);
-        for &x in &wc {
-            if x >= 2 && x + 2 < got.width && !near(skips, x) {
-                assert!(near(&gc, x), "{what}: grid line at x={x} missing: {gc:?} vs {wc:?}");
-            }
-        }
-        for &x in &gc {
-            if x >= 2 && x + 2 < got.width {
-                assert!(near(&wc, x), "{what}: stray grid line at x={x}: {gc:?} vs {wc:?}");
-            }
-        }
+        assert!(
+            wrong * 200 <= got.width as usize,
+            "{what}: {wrong} of {} columns differ",
+            got.width
+        );
     }
 
-    // first device column right of the oldest point a raster at `shown` draws
+    // first device column right of the oldest point a raster at `shown` draws, past its round cap and
+    // antialiased edge
     fn first_drawn_col(shown: u64, m: u32, w: u32, scale: f64) -> u32 {
         let dip = f64::from(w) / scale;
         let span = timex::visible_span_ns(dip, NPP, m);
         let oldest = timex::oldest_visible_ns(shown, span).div_ceil(P * NPP) * P * NPP;
         let x = TimeMap::new(m).x_for(oldest, shown, timex::live_span_ns(dip, NPP), 0.0, dip);
-        (x * scale).ceil() as u32 + 2
+        (x * scale).ceil() as u32 + (3.0 * scale) as u32
     }
 
     /// Scrolls a graph from one sample to the next with placements only, rebuilds what the terminal
     /// shows from the escapes and compares it with a fresh raster at the same `shown`.
-    fn check_smooth(m: u32, cell: (u16, u16), make: fn(u64, u64, u32) -> GraphData) {
+    fn check_smooth(m: u32, cell: (u16, u16), make: &dyn Fn(u64, u64, u32) -> GraphData, steep: bool) {
         let theme = Theme::default();
         let bg = sum(theme.palette.graph_bg.to_rgba8());
         let rows = 128 / cell.1;
@@ -1511,13 +1557,14 @@ mod tests {
             &composite(&img0, &screen, w),
             &fresh(&g0, &theme, w, h, scale),
             0..w,
-            &[],
+            steep,
             bg,
             &what(0),
         );
 
+        // every clock step up to the newest sample, compared with a fresh raster each time
         let mut moved_total = 0;
-        for steps in 1..pp {
+        for steps in 1..=pp {
             let out = gfx.sync(&slots(make(at(steps), newest, m)), &theme);
             assert_eq!(uploads(&out), 0, "{}: no re-upload between samples", what(steps));
             let moved = apply(&mut screen, &out, u32::from(cell.0));
@@ -1535,24 +1582,20 @@ mod tests {
                 out.len()
             );
             moved_total += moved;
-            if [1, 5, pp - 1].contains(&steps) {
-                let shown = composite(&img0, &screen, w);
-                assert_matches(
-                    &shown,
-                    &fresh(&make(at(steps), newest, m), &theme, w, h, scale),
-                    first(at(steps)),
-                    &skips(&screen),
-                    bg,
-                    &what(steps),
-                );
-            }
+            assert_matches(
+                &composite(&img0, &screen, w),
+                &fresh(&make(at(steps), newest, m), &theme, w, h, scale),
+                first(at(steps)),
+                steep,
+                bg,
+                &what(steps),
+            );
         }
-        assert!(moved_total < n * (pp as usize - 1) || n == 1);
+        assert!(moved_total < n * pp as usize || n == 1);
         let before = composite(&img0, &screen, w);
-        let before_skips = skips(&screen);
 
         // the next sample arrives at the same `shown`: one upload, and the screen does not jump
-        let g1 = make(at(pp - 1), newest + P * NPP, m);
+        let g1 = make(at(pp), newest + P * NPP, m);
         let out = gfx.sync(&slots(g1.clone()), &theme);
         assert_eq!(uploads(&out), 1);
         apply(&mut screen, &out, u32::from(cell.0));
@@ -1566,36 +1609,47 @@ mod tests {
         assert_matches(
             &before,
             &after,
-            first_drawn_col(at(pp - 1), m, w, s)..w - marker,
-            &before_skips,
+            first_drawn_col(at(pp), m, w, s)..w - marker,
+            steep,
             bg,
-            &format!("{} across the sample", what(pp - 1)),
+            &format!("{} across the sample", what(pp)),
         );
     }
 
     #[test]
     fn compressed_graph_scrolls_smoothly_m15() {
-        check_smooth(15, (8, 16), wave);
-        check_smooth(15, (16, 32), wave);
+        check_smooth(15, (8, 16), &wave, false);
+        check_smooth(15, (16, 32), &wave, false);
     }
 
     #[test]
     fn compressed_graph_scrolls_smoothly_m40() {
-        check_smooth(40, (8, 16), wave);
-        check_smooth(40, (16, 32), wave);
+        check_smooth(40, (8, 16), &wave, false);
+        check_smooth(40, (16, 32), &wave, false);
     }
 
     #[test]
     fn uncompressed_graph_scrolls_smoothly() {
-        check_smooth(4, (8, 16), wave);
-        check_smooth(4, (16, 32), wave);
+        check_smooth(4, (8, 16), &wave, false);
+        check_smooth(4, (16, 32), &wave, false);
+    }
+
+    #[test]
+    fn steep_lines_do_not_shift_sideways() {
+        for period in [24.0, 48.0, 120.0] {
+            let make = move |shown, newest, m| wave_period(period, shown, newest, m);
+            for m in [4, 15, 40] {
+                check_smooth(m, (8, 16), &make, true);
+                check_smooth(m, (16, 32), &make, true);
+            }
+        }
     }
 
     #[test]
     fn grid_does_not_jump() {
         for m in [4, 15, 40] {
-            check_smooth(m, (8, 16), grid_only);
-            check_smooth(m, (16, 32), grid_only);
+            check_smooth(m, (8, 16), &grid_only, false);
+            check_smooth(m, (16, 32), &grid_only, false);
         }
     }
 

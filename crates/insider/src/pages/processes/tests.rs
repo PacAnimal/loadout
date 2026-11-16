@@ -491,6 +491,59 @@ fn navigation_keys_and_wheel() {
 }
 
 #[test]
+fn sort_or_filter_change_reseeds_the_glow() {
+    let rig = Rig::new();
+    let mut s = flat();
+    let mut p = Processes::default();
+    let many = |n: u32| -> Vec<ProcessRecord> {
+        (1..=n)
+            .map(|i| rec(i * 10, 0, &format!("p{i}"), u64::from(i) * 1000, 0))
+            .collect()
+    };
+    let fr = rig.tick(many(30));
+    p.build(Some(&fr), &s, "");
+    let lit = |p: &Processes| {
+        (1..=30u32)
+            .filter(|&i| {
+                p.glow_alpha(
+                    &ProcKey {
+                        pid: i * 10,
+                        start_time: u64::from(i) * 100,
+                    },
+                    p.now_ns,
+                ) > 0.0
+            })
+            .count()
+    };
+    let fr = rig.tick(many(30));
+    p.build(Some(&fr), &s, "");
+    assert_eq!(lit(&p), 0);
+    // flip the direction: a wholly new top 10, but nothing glows
+    s.process_table_sort_direction = match s.process_table_sort_direction {
+        settings::SortDirection::Ascending => settings::SortDirection::Descending,
+        settings::SortDirection::Descending => settings::SortDirection::Ascending,
+    };
+    let fr = rig.tick(many(30));
+    p.build(Some(&fr), &s, "");
+    assert_eq!(lit(&p), 0, "sort change");
+    // another column
+    s.process_table_sort_column = "pid".into();
+    let fr = rig.tick(many(30));
+    p.build(Some(&fr), &s, "");
+    assert_eq!(lit(&p), 0, "column change");
+    // a filter
+    let fr = rig.tick(many(30));
+    p.build(Some(&fr), &s, "p2");
+    assert_eq!(lit(&p), 0, "filter change");
+    // with sort and filter unchanged, a newcomer entering the top still glows
+    let mut recs = many(30);
+    recs.push(rec(5, 0, "p2new", 0, 0));
+    let fr = rig.tick(recs);
+    p.build(Some(&fr), &s, "p2");
+    assert!(p.glow_alpha(&ProcKey { pid: 5, start_time: 50 }, p.now_ns) > 0.0);
+}
+
+#[test]
 fn rank_glow_and_exited_rows() {
     let rig = Rig::new();
     let s = flat();

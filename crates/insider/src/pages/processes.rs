@@ -97,6 +97,8 @@ pub struct Processes {
     reveal: Option<ProcKey>,
     glow: RankGlow,
     glow_gen: Option<u64>,
+    /// sort and filter the glow ranking was seeded under
+    glow_key: Option<(Sort, String)>,
     now_ns: u64,
     /// a glow was still fading at the last draw
     animating: bool,
@@ -243,6 +245,13 @@ impl Processes {
             .into_iter()
             .filter(|c| !all.is_empty() && all.iter().all(|r| c.state(r).is_some_and(columns::absent)))
             .collect();
+        // a new sort or filter reorders everything; the next ranking only seeds the glow
+        let glow_key = (sort, filter.to_string());
+        if self.glow_key.as_ref() != Some(&glow_key) {
+            self.glow.reseed();
+            self.glow_key = Some(glow_key);
+            self.glow_gen = None;
+        }
         if self.glow_gen != Some(fr.derived.generation) {
             self.update_glow(&all, sort);
             self.glow_gen = Some(fr.derived.generation);

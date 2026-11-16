@@ -125,7 +125,8 @@ pub struct GraphSpec<'a> {
     pub bloom: f32,
     pub show_grid: bool,
     pub show_frame: bool,
-    /// Inset of the plot from the image edge, device-independent px.
+    /// Inset of the plot from the image edge, device-independent px. Horizontal padding is dropped
+    /// whenever `overscan > 0`: a scrolled image has no fixed left or right edge.
     pub padding: f32,
     /// Extra drawing width right of the plot (device-independent px) for newer points, so the image can
     /// be scrolled with a source rectangle between samples. The time axis keeps the plot width.
@@ -632,6 +633,9 @@ fn draw_marker(pm: &mut Pixmap, x: f32, y: f32, palette: &Palette, ts: Transform
     );
 }
 
+/// Smallest gap (device-independent px) between vertical grid lines in compressed history.
+const MIN_GRID_GAP_DIP: f64 = 12.0;
+
 fn draw_grid(pm: &mut Pixmap, geo: &GraphGeometry, overscan: f64, palette: &Palette, scale: f32) {
     let plot = geo.plot;
     let stroke = Stroke {
@@ -647,6 +651,11 @@ fn draw_grid(pm: &mut Pixmap, geo: &GraphGeometry, overscan: f64, palette: &Pale
     let period = geo.ns_per_pixel.saturating_mul(36);
     if geo.shown_ns != 0 && period != 0 && live > 0.0 {
         let map = TimeMap::new(geo.multiplier);
+        let soft = !map.is_linear();
+        let soft_stroke = Stroke {
+            width: 2.0,
+            ..Stroke::default()
+        };
         let phase = geo.shown_ns % period;
         let limit = geo.visible_span_ns() + period as f64;
         // lines newer than `shown` fall in the overscan (negative age, linear)
@@ -664,17 +673,37 @@ fn draw_grid(pm: &mut Pixmap, geo: &GraphGeometry, overscan: f64, palette: &Pale
                 continue;
             }
             let t = ((x - plot.x) / plot.w).clamp(0.0, 1.0) as f32;
-            let alpha = 0.06 + (a0 - 0.06) * t * t;
-            let xs = snap(x);
+            let mut alpha = 0.06 + (a0 - 0.06) * t * t;
+            // where history is compressed the lines crowd together (a few px apart in the
+            // oldest quarter), so they are thinned in screen space to about MIN_GRID_GAP_DIP apart:
+            // line n has level = trailing zeros of n, and the stride 2^j needed at x is
+            // j = log2(gap · density / period). Lines stay anchored to time; a line fades out over one
+            // level as it drifts into denser history, so nothing pops between samples
+            if soft {
+                let n = (geo.shown_ns / period) as i64 - i;
+                let level = if n == 0 { 63.0 } else { f64::from(n.trailing_zeros()) };
+                let d = (plot.x + plot.w - x) / plot.w;
+                let j = (MIN_GRID_GAP_DIP * map.density(d) / 36.0).log2();
+                let keep = (level + 1.0 - j).clamp(0.0, 1.0) as f32;
+                if keep <= 0.0 {
+                    continue;
+                }
+                alpha *= keep;
+            }
+            // with compressed history the image is shown through strips whose seams may skip
+            // one source column between samples; a line two device px wide at half alpha (the same
+            // ink as one crisp px) still shows a column when one is skipped: dimmed, never removed
+            let (xs, c, st) = if soft {
+                (
+                    (x * f64::from(scale)).round() as f32,
+                    palette.grid.with_alpha(alpha / 2.0),
+                    &soft_stroke,
+                )
+            } else {
+                (snap(x), palette.grid.with_alpha(alpha), &stroke)
+            };
             if let Some(p) = line_path(xs, top, xs, bottom) {
-                let c = palette.grid.with_alpha(alpha);
-                pm.stroke_path(
-                    &p,
-                    &paint(c, BlendMode::SourceOver),
-                    &stroke,
-                    Transform::identity(),
-                    None,
-                );
+                pm.stroke_path(&p, &paint(c, BlendMode::SourceOver), st, Transform::identity(), None);
             }
         }
     }
@@ -1307,6 +1336,35 @@ mod tests {
         // inside the arrowhead, left of the right edge, below the line
         let p = px(&img, 98, 22);
         assert!(brightness(p) > brightness(pal.series[0].to_rgba8()));
+    }
+
+    #[test]
+    fn compressed_grid_lines_span_two_columns() {
+        // a skipped source column at a strip seam dims a vertical grid line, never removes it
+        let pal = Palette::phosphor();
+        let bg = brightness(pal.graph_bg.to_rgba8());
+        for (m, min_run) in [(4, 1), (15, 2), (40, 2)] {
+            let mut spec = GraphSpec::new(1000 * 36 * NPP + 7 * NPP, NPP);
+            spec.show_frame = false;
+            spec.multiplier = m;
+            let img = render_graph(&spec, &pal, 300, 40, 1.0);
+            let lit: Vec<bool> = (0..300).map(|x| brightness(px(&img, x, 9)) > bg).collect();
+            let mut runs = Vec::new();
+            let mut n = 0;
+            for &l in lit.iter().chain([false].iter()) {
+                if l {
+                    n += 1;
+                } else if n > 0 {
+                    runs.push(n);
+                    n = 0;
+                }
+            }
+            assert!(runs.len() >= 3, "m={m}: {runs:?}");
+            assert!(runs.iter().all(|&r| r >= min_run), "m={m}: {runs:?}");
+            if m == 4 {
+                assert!(runs.iter().all(|&r| r == 1), "uncompressed lines stay crisp: {runs:?}");
+            }
+        }
     }
 
     #[test]
