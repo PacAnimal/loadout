@@ -222,7 +222,7 @@ impl Summary {
         };
         // big readout, integer percent, counting.
         let shown = ctx.gauges.follow(READOUT_KEY, pct, &Profile::READOUT);
-        let text = shown.map_or_else(|| format::MISSING.to_string(), format::percent_int);
+        let text = shown.map_or_else(|| format::MISSING.to_string(), |v| format::percent_int(v.max(0.0)));
         self.readout_chars = self.readout_chars.max(text.chars().count()).max(4);
         let text = format!("{text:>w$}", w = self.readout_chars);
         let n = text.chars().count() as u16;
@@ -904,7 +904,7 @@ mod tests {
 
     use insider_core::arith::NS_PER_SEC;
     use insider_core::engine::ManualClock;
-    use insider_core::raw::{CpuStatic, CpuTime, CpuTimes, Memory, ProcStatus, ProcessRecord, SystemInfo};
+    use insider_core::raw::{CpuStatic, CpuTime, CpuTimes, Memory, NetIfRecord, ProcStatus, ProcessRecord, SystemInfo};
     use insider_core::{Engine, EngineConfig, FakeProvider, History, RawSample, UpdateSpeed, Value};
     use insider_kitty::{Caps, Event, KeyEvent, Modifiers, MouseEvent};
     use ratatui::Terminal;
@@ -932,12 +932,23 @@ mod tests {
     }
 
     fn sample(step: u64) -> RawSample {
+        sample_at(step, 42 * step, 0)
+    }
+
+    // cumulative cpu busy `busy` of 100 per step; `rx` cumulative bytes received on en0
+    fn sample_at(step: u64, busy: u64, rx: u64) -> RawSample {
         let cpu = Value::ok(CpuTime {
-            busy: 42 * step,
+            busy,
             kernel: 10 * step,
             total: 100 * step,
         });
         RawSample {
+            net_ifs: Value::ok(vec![NetIfRecord {
+                name: "en0".into(),
+                rx_bytes: Value::ok(rx),
+                tx_bytes: Value::ok(0),
+                ..NetIfRecord::default()
+            }]),
             cpu_times: Value::ok(CpuTimes {
                 per_cpu: vec![cpu.clone(), cpu],
                 aggregate: Value::not_supported(),
@@ -966,22 +977,36 @@ mod tests {
 
     /// two ticks of a FakeProvider through the real engine, one second apart
     fn frame() -> (EngineFrame, History) {
+        frames(vec![sample(1), sample(2)]).pop().unwrap()
+    }
+
+    /// one engine frame (with the history at that point) per sample after the first, one second apart
+    fn frames(samples: Vec<RawSample>) -> Vec<(EngineFrame, History)> {
         let clock = ManualClock::new(NS_PER_SEC);
         let config = EngineConfig {
             speed: UpdateSpeed::Paused,
             clock: Arc::new(clock.clone()),
             ..EngineConfig::default()
         };
-        let engine = Engine::start(Box::new(FakeProvider::new([sample(1), sample(2)])), config).unwrap();
+        let n = samples.len();
+        let engine = Engine::start(Box::new(FakeProvider::new(samples)), config).unwrap();
         let wait = Duration::from_secs(10);
         engine.refresh();
         engine.recv_timeout(wait).expect("frame 1");
-        clock.advance(NS_PER_SEC);
-        engine.refresh();
-        let f = engine.recv_timeout(wait).expect("frame 2");
-        let h = engine.history().read().clone();
+        let mut out = Vec::new();
+        for _ in 1..n {
+            clock.advance(NS_PER_SEC);
+            engine.refresh();
+            let f = engine.recv_timeout(wait).expect("frame");
+            out.push((f, engine.history().read().clone()));
+        }
         engine.shutdown();
-        (f, h)
+        out
+    }
+
+    /// CPU 42 % and nothing received, then CPU 90 % and 1 MiB/s received
+    fn cpu_jump() -> Vec<(EngineFrame, History)> {
+        frames(vec![sample(1), sample(2), sample_at(3, 84 + 90, 1 << 20)])
     }
 
     fn screen(t: &Terminal<TestBackend>) -> String {
@@ -1011,6 +1036,46 @@ mod tests {
 
     fn key(code: KeyCode) -> Event {
         Event::Key(KeyEvent::new(code, Modifiers::NONE))
+    }
+
+    #[test]
+    fn app_draw_reports_gauges_moving() {
+        // the real app and page: a changed reading animates the next draws, then the app goes idle
+        let mut frames = cpu_jump().into_iter();
+        let (fr1, _) = frames.next().unwrap();
+        let (fr2, hist) = frames.next().unwrap();
+        let mut app = App::new(Settings::default(), Caps::default(), None);
+        assert_eq!(app.page().slug(), "summary");
+        let ms = 1_000_000;
+        let ts1 = fr1.snapshot.timestamp_ns;
+        app.on_frame(fr1);
+        app.now_ns = ts1;
+        app_render(&mut app, &hist, 120, 40);
+        assert!(!app.animating, "first sight is settled");
+        app.now_ns = ts1 + 33 * ms;
+        app_render(&mut app, &hist, 120, 40);
+        assert!(!app.animating, "nothing changed");
+        // the next sample: 42 % → 90 %, after redraws up to it as the loop does
+        let ts2 = fr2.snapshot.timestamp_ns;
+        app.now_ns = ts2 - 33 * ms;
+        app_render(&mut app, &hist, 120, 40);
+        assert!(!app.animating);
+        app.on_frame(fr2);
+        let mut now = ts2;
+        app.now_ns = now;
+        app_render(&mut app, &hist, 120, 40);
+        assert!(app.animating, "a changed reading animates");
+        let mut frames = 0;
+        while app.animating {
+            now += 33 * ms;
+            app.now_ns = now;
+            app_render(&mut app, &hist, 120, 40);
+            frames += 1;
+            assert!(frames < 300, "settles");
+        }
+        assert!(frames > 3, "it counted over several draws");
+        assert!(app_render(&mut app, &hist, 120, 40).contains("90.0%"));
+        assert!(!app.animating);
     }
 
     #[test]
@@ -1271,7 +1336,9 @@ mod tests {
     #[test]
     fn meters_and_rates_count_on_redraw() {
         use crate::odometer::Gauges;
-        let (fr, hist) = frame();
+        let mut frames = cpu_jump().into_iter();
+        let (fr1, _) = frames.next().unwrap();
+        let (fr2, hist) = frames.next().unwrap();
         let theme = Theme::default();
         let settings = Settings::default();
         let caps = Caps::default();
@@ -1302,14 +1369,64 @@ mod tests {
             gauges.end_frame();
             screen(&t)
         };
-        let first = draw(&mut page, &mut gauges, &fr, 0);
+        // the CPU meter row (label, then the ▮▯ bar) and its percent label, as drawn
+        let cpu_label = |s: &str| -> f64 {
+            let line = s
+                .lines()
+                .find(|l| l.contains("CPU ▮") || l.contains("CPU ▯"))
+                .expect("cpu meter");
+            // `CPU <bar> 42.0%│…`: the label sits against the card border
+            let at = line.find("CPU ").unwrap();
+            let pct = line[at..].split_whitespace().nth(2).expect("cpu percent");
+            let pct = pct.split('│').next().unwrap();
+            assert!(pct.ends_with('%'), "{pct:?} in {line:?}");
+            pct.trim_end_matches('%').parse().unwrap()
+        };
+        let rx = |s: &str| -> String {
+            let line = s.lines().find(|l| l.contains('↓')).expect("net rates");
+            let at = line.find('↓').unwrap();
+            line[at..]
+                .trim_start_matches('↓')
+                .trim()
+                .split("  ")
+                .next()
+                .unwrap()
+                .trim()
+                .to_string()
+        };
+        let first = draw(&mut page, &mut gauges, &fr1, 0);
         // first sight: everything at its reading, nothing to animate
-        assert!(!gauges.is_empty());
         assert!(!gauges.is_moving());
-        assert!(first.contains("42"));
-        // redrawing the same frame later keeps everything settled
-        assert_eq!(draw(&mut page, &mut gauges, &fr, 33_000_000), first);
+        assert_eq!(cpu_label(&first), 42.0);
+        assert_eq!(rx(&first), "0 B/sec");
+        // a redraw of the same frame keeps everything settled
+        assert_eq!(draw(&mut page, &mut gauges, &fr1, 33_000_000), first);
         assert!(!gauges.is_moving());
+        // a new sample: 90 % and 1 MiB/s; the next redraws show values on the way
+        let mut t_ns = 33_000_000;
+        let mut cpus = vec![42.0];
+        let mut rates = vec![rx(&first)];
+        loop {
+            t_ns += 33_000_000;
+            let s = draw(&mut page, &mut gauges, &fr2, t_ns);
+            cpus.push(cpu_label(&s));
+            rates.push(rx(&s));
+            if !gauges.is_moving() {
+                break;
+            }
+            assert!(t_ns < 10_000_000_000, "settles");
+        }
+        assert_eq!(*cpus.last().unwrap(), 90.0, "{cpus:?}");
+        assert_eq!(rates.last().unwrap(), "1.00 MB/sec", "{rates:?}");
+        assert!(
+            cpus.iter().any(|v| *v > 42.0 && *v < 90.0),
+            "intermediate cpu: {cpus:?}"
+        );
+        assert!(
+            rates.iter().any(|r| r != "0 B/sec" && r != "1.00 MB/sec"),
+            "intermediate rate: {rates:?}"
+        );
+        assert!(cpus.windows(2).all(|w| w[1] >= w[0]), "counts up: {cpus:?}");
     }
 
     #[test]

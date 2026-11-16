@@ -31,8 +31,7 @@ pub fn or_missing(v: Option<String>) -> String {
 /// A stated live rate, counting through `gauges` under `key` ([`Gauges::rate`]); other states show as
 /// [`show`] does and reset the key.
 pub fn live_rate(g: &mut Gauges, key: &str, v: &Value<f64>, fmt: impl FnOnce(f64) -> String) -> Option<String> {
-    let live = matches!(v.state, State::Ok | State::Stale).then_some(v.value);
-    let text = g.rate(key, live, fmt);
+    let text = g.rate(key, v.shown(), fmt);
     show(v, |_| text)
 }
 

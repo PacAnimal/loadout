@@ -1475,26 +1475,6 @@ mod tests {
     }
 
     #[test]
-    fn app_draw_reports_gauges_moving() {
-        let mut a = app();
-        let ms = 1_000_000;
-        a.now_ns = 0;
-        render(&mut a, 120, 40);
-        a.gauges.begin_frame(0);
-        a.gauges.follow("x", Some(10.0), &crate::odometer::Profile::METER);
-        a.gauges.end_frame();
-        a.gauges.begin_frame(33 * ms);
-        a.gauges.follow("x", Some(90.0), &crate::odometer::Profile::METER);
-        a.gauges.end_frame();
-        assert!(a.gauges.is_moving());
-        // the next draw drops keys no page followed, and with nothing moving the loop idles
-        a.now_ns = 66 * ms;
-        render(&mut a, 120, 40);
-        assert!(!a.gauges.is_moving());
-        assert!(!a.animating);
-    }
-
-    #[test]
     fn graphics_replies_go_to_the_image_layer() {
         use insider_kitty::Reply;
         use insider_kitty::graphics::{ImageManager, Medium};

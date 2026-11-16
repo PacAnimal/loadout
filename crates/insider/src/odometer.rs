@@ -1,12 +1,7 @@
-//! Speedometer-style readouts: displayed values that count towards their targets.
+//! Speedometer-style readouts that count towards their targets.
 //!
-//! live numbers count up and down instead of jumping. A value follows its target as a
-//! critically damped (non-overshooting) first-order lag, its speed clamped while away from the target,
-//! so it passes through the steps it crosses and settles exactly. What is shown is quantised to the
-//! profile's quantum with a dead band: it only changes once the value is more than 0.5 + dead band
-//! quanta away from it, so jittering input never flickers between neighbours. Rates spanning orders
-//! of magnitude follow in log space (log2(1 + v)), so a jump from 1 KB/s to 1 GB/s counts as fast as
-//! one from 1 MB/s to 1 GB/s. [`Gauges`] owns every live odometer of a draw by key.
+//! a rate-clamped, critically damped follow, quantised with a dead band so jitter never
+//! flickers; rates follow in log space. [`Gauges`] owns every live odometer by key.
 
 use std::collections::HashMap;
 
@@ -89,9 +84,7 @@ impl Profile {
         exact: true,
         ..Profile::READOUT
     };
-    /// Byte and bit rates: in log2 space, steps of 1/64 (about 1.1 %) with a half-step dead band, so
-    /// the three significant digits of a formatted rate count without flicker; 0 → 1 GB/s takes about
-    /// two seconds.
+    /// Byte and bit rates, in log2 steps of 1/64 (about 1.1 %).
     pub const RATE: Profile = Profile {
         tau_s: TAU_S,
         min_rate: 0.5,
@@ -117,6 +110,7 @@ pub struct Odometer {
     at_raw: bool,
 }
 
+#[cfg(test)]
 impl Default for Odometer {
     fn default() -> Self {
         Self::new(0.0)
@@ -124,6 +118,7 @@ impl Default for Odometer {
 }
 
 impl Odometer {
+    #[cfg(test)]
     /// An odometer with the [`Profile::READOUT`] profile at `v`.
     pub fn new(v: f64) -> Self {
         Self::with_profile(v, Profile::READOUT)
@@ -150,6 +145,7 @@ impl Odometer {
         }
     }
 
+    #[cfg(test)]
     /// Moves `dt` seconds towards `target`; returns the integer to show.
     pub fn update(&mut self, target: f64, dt: f64) -> u32 {
         self.step(target, dt);
@@ -204,12 +200,14 @@ impl Odometer {
         }
     }
 
+    #[cfg(test)]
     /// The value shown as an integer (negative values show 0).
     pub fn value(&self) -> u32 {
         let v = self.display().round().max(0.0);
         if v >= f64::from(u32::MAX) { u32::MAX } else { v as u32 }
     }
 
+    #[cfg(test)]
     /// The continuous displayed value.
     pub fn shown(&self) -> f64 {
         if self.shown == self.target {
@@ -307,10 +305,12 @@ impl Gauges {
         self.items.values().any(|g| g.odometer.is_moving())
     }
 
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.items.len()
     }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
