@@ -491,7 +491,7 @@ fn navigation_keys_and_wheel() {
 }
 
 #[test]
-fn sort_or_filter_change_reseeds_the_glow() {
+fn sort_change_reseeds_the_glow() {
     let rig = Rig::new();
     let mut s = flat();
     let mut p = Processes::default();
@@ -531,16 +531,51 @@ fn sort_or_filter_change_reseeds_the_glow() {
     let fr = rig.tick(many(30));
     p.build(Some(&fr), &s, "");
     assert_eq!(lit(&p), 0, "column change");
-    // a filter
-    let fr = rig.tick(many(30));
-    p.build(Some(&fr), &s, "p2");
-    assert_eq!(lit(&p), 0, "filter change");
-    // with sort and filter unchanged, a newcomer entering the top still glows
+    // with the sort unchanged, a newcomer entering the top still glows
     let mut recs = many(30);
     recs.push(rec(5, 0, "p2new", 0, 0));
     let fr = rig.tick(recs);
-    p.build(Some(&fr), &s, "p2");
+    p.build(Some(&fr), &s, "");
     assert!(p.glow_alpha(&ProcKey { pid: 5, start_time: 50 }, p.now_ns) > 0.0);
+}
+
+#[test]
+fn held_climb_survives_a_filter_change() {
+    let rig = Rig::new();
+    let s = flat();
+    let mut p = Processes::default();
+    // memory descending: p30 first … p25 at rank 5
+    let many = |boost: bool| -> Vec<ProcessRecord> {
+        (1..=30u32)
+            .map(|i| {
+                let mem = if boost && i == 25 {
+                    1_000_000
+                } else {
+                    u64::from(i) * 1000
+                };
+                rec(i * 10, 0, &format!("p{i}"), mem, 0)
+            })
+            .collect()
+    };
+    let p25 = ProcKey {
+        pid: 250,
+        start_time: 2500,
+    };
+    let fr = rig.tick(many(false));
+    p.build(Some(&fr), &s, "");
+    let fr = rig.tick(many(false));
+    p.build(Some(&fr), &s, "");
+    // typing a filter redraws the same sample: nothing reseeds or re-ranks
+    p.build(Some(&fr), &s, "p2");
+    // first sample after typing: p25 climbs to the top, not yet held
+    let fr = rig.tick(many(true));
+    p.build(Some(&fr), &s, "p2");
+    assert_eq!(p.glow_alpha(&p25, p.now_ns), 0.0);
+    // more typing, then the second sample: the climb held and glows
+    p.build(Some(&fr), &s, "p25");
+    let fr = rig.tick(many(true));
+    p.build(Some(&fr), &s, "p25");
+    assert!(p.glow_alpha(&p25, p.now_ns) > 0.0);
 }
 
 #[test]
