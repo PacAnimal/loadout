@@ -188,9 +188,11 @@ fn exposes(event: &WindowEvent) -> bool {
 }
 
 /// Whether a redraw may skip presenting: the app asked for it (`asked`), nothing visible changed, no
-/// expose is pending and a first frame is already on screen.
-fn skip_present(asked: bool, changed: bool, exposed: bool, frames: u64) -> bool {
-    asked && !changed && !exposed && frames > 0
+/// expose is pending and a first frame is already on screen. Never on X11 ([`display_name`]): a plain
+/// Expose (part of the window uncovered) arrives only as a redraw request that winit may merge with
+/// the app's, and XPutImage is cheap next to a stale window.
+fn skip_present(display: &str, asked: bool, changed: bool, exposed: bool, frames: u64) -> bool {
+    display != "x11" && asked && !changed && !exposed && frames > 0
 }
 
 impl Running {
@@ -276,7 +278,7 @@ impl Running {
         // system asked for, or that follows an expose, always is
         let asked = std::mem::take(&mut self.dirty);
         self.last_draw = Some(Instant::now());
-        if skip_present(asked, changed, self.exposed, self.frames) {
+        if skip_present(self.display, asked, changed, self.exposed, self.frames) {
             // the canvas still holds the frame on screen: a screenshot request is served from it
             if let Some(path) = shot {
                 serve_shot(path, || self.screen.canvas.to_png())?;
@@ -526,11 +528,15 @@ mod tests {
         assert!(!exposes(&WindowEvent::RedrawRequested));
         assert!(!exposes(&WindowEvent::Focused(true)));
         // an app tick with nothing new is skipped; an expose merged into it is not
-        assert!(skip_present(true, false, false, 1));
-        assert!(!skip_present(true, false, true, 1), "an expose is pending");
-        assert!(!skip_present(true, true, false, 1), "something changed");
-        assert!(!skip_present(false, false, false, 1), "the window system asked");
-        assert!(!skip_present(true, false, false, 0), "the first frame");
+        for d in ["wayland", "appkit", "win32"] {
+            assert!(skip_present(d, true, false, false, 1), "{d}");
+            assert!(!skip_present(d, true, false, true, 1), "{d}: an expose is pending");
+            assert!(!skip_present(d, true, true, false, 1), "{d}: something changed");
+            assert!(!skip_present(d, false, false, false, 1), "{d}: the window system asked");
+            assert!(!skip_present(d, true, false, false, 0), "{d}: the first frame");
+        }
+        // X11: a plain Expose may hide in a merged redraw request, so every redraw presents
+        assert!(!skip_present("x11", true, false, false, 1), "x11 always presents");
     }
 
     #[test]
