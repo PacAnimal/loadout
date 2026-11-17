@@ -261,4 +261,44 @@ err="$(cat "$WORK/insider.err")"
 [ "$err" = "insider: gui display $WANT_DISPLAY" ] ||
 	fail "expected stderr to be only 'insider: gui display $WANT_DISPLAY', got: $(head -c 2000 "$WORK/insider.err")"
 echo "ok: insider stderr is only 'insider: gui display $WANT_DISPLAY'"
+
+# --- 10. the GPU lost at runtime: the same window goes on with the CPU painter ----------------------
+# INSIDER_GUI_FAIL_GPU_AFTER destroys the GPU device after 3 presented frames, as a driver reset would
+if [ "$DESKTOP" = x11 ]; then
+	start_gui "$WORK/fallback.err" INSIDER_GUI_FAIL_GPU_AFTER=3 INSIDER_GUI_SHOT="$WORK/fallback.png"
+	renderer_is_cpu() { [ "$(header renderer)" = cpu ]; }
+	wait_for "fallback: dump switches to 'renderer: cpu'" 30 renderer_is_cpu
+	f0="$(frame)"
+	wait_for "fallback: the CPU painter keeps presenting (frame after $f0)" 15 frame_above "$f0"
+	wait_for "fallback: insider's window is mapped" 20 gui_window
+	# the canvas the CPU painter presents, served on request
+	shot_served() { [ -s "$WORK/fallback.png" ] && [ ! -e "$WORK/fallback.png.req" ]; }
+	touch "$WORK/fallback.png.req"
+	wait_for "fallback: INSIDER_GUI_SHOT served from the CPU canvas" 15 shot_served
+	canvas_lit() {
+		LIT="$(convert "$WORK/fallback.png" -colorspace Gray -threshold 12% -format '%[fx:mean]' info:)" &&
+			awk -v m="$LIT" 'BEGIN { exit !(m > 0.005) }'
+	}
+	check "fallback: the served canvas is not blank" canvas_lit
+	echo "   canvas lit fraction $LIT"
+	# and the pixels reached the window: the X server's copy of it is not blank either
+	window_lit() {
+		import -window "$VIEW_XID" "$OUT_D/fallback-window.png" 2>/dev/null &&
+			LIT="$(convert "$OUT_D/fallback-window.png" -colorspace Gray -threshold 12% -format '%[fx:mean]' info:)" &&
+			awk -v m="$LIT" 'BEGIN { exit !(m > 0.005) }'
+	}
+	wait_for "fallback: the window shows the CPU frames (screenshot lit)" 15 window_lit
+	echo "   window lit fraction $LIT"
+	kill -TERM "$GUI_PID"
+	wait_for "fallback: insider exits on SIGTERM" 15 exited "$GUI_PID"
+	gui_exit_status
+	[ "$GUI_RC" = 0 ] || fail "fallback: expected insider to exit 0 on SIGTERM, got $GUI_RC"
+	# stderr: the display line, then the one line reporting the switch
+	fallback_err() {
+		[ "$(sed -n 1p "$WORK/fallback.err")" = "insider: gui display $WANT_DISPLAY" ] &&
+			[ "$(wc -l <"$WORK/fallback.err")" -eq 2 ] &&
+			sed -n 2p "$WORK/fallback.err" | grep -q '^insider: gui renderer cpu (gpu device lost'
+	}
+	check "fallback: stderr is the display line and one 'gui renderer cpu (gpu device lost …)' line" fallback_err
+fi
 echo "e2e: passed"

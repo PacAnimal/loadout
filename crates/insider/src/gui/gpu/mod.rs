@@ -165,15 +165,38 @@ pub struct Device {
 }
 
 /// Why the GPU stopped working, set from wgpu's callbacks (any thread); the first reason wins.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Failure {
     reason: std::sync::Mutex<Option<String>>,
+    /// wakes the event loop when the GPU fails, so the switch to the CPU painter happens at once
+    /// even while nothing else would redraw
+    wake: std::sync::Mutex<Option<Waker>>,
 }
+
+/// Wakes the GUI's event loop (from any thread).
+pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
 impl Failure {
     pub fn set(&self, reason: String) {
-        if let Ok(mut r) = self.reason.lock() {
-            r.get_or_insert(reason);
+        let first = match self.reason.lock() {
+            Ok(mut r) => {
+                let first = r.is_none();
+                r.get_or_insert(reason);
+                first
+            }
+            Err(_) => false,
+        };
+        if first
+            && let Ok(w) = self.wake.lock()
+            && let Some(w) = w.as_ref()
+        {
+            w();
+        }
+    }
+
+    fn set_waker(&self, wake: Waker) {
+        if let Ok(mut w) = self.wake.lock() {
+            *w = Some(wake);
         }
     }
 
@@ -544,12 +567,22 @@ impl Renderer {
         self.gpu.failed.set(reason);
     }
 
+    /// Calls `wake` (once) when the renderer fails: an uncaptured error or a lost device arrive on
+    /// wgpu's callbacks, maybe while the GUI sleeps.
+    pub fn on_failure(&self, wake: Waker) {
+        self.gpu.failed.set_waker(wake);
+    }
+
+    /// Destroys the device as a driver reset would (the `INSIDER_GUI_FAIL_GPU_AFTER` test seam).
+    pub fn destroy_device(&self) {
+        self.gpu.device.destroy();
+        let _ = self.gpu.device.poll(wgpu::PollType::wait_indefinitely());
+    }
+
     /// Destroys the device, as a driver reset would: for tests of the fallback.
     #[cfg(test)]
     pub fn lose_device(&self) {
-        self.gpu.device.destroy();
-        // a destroyed device is lost once its queue drained
-        let _ = self.gpu.device.poll(wgpu::PollType::wait_indefinitely());
+        self.destroy_device();
     }
 
     pub fn device(&self) -> &Device {

@@ -39,6 +39,35 @@ use screen::Screen;
 pub const DUMP_ENV: &str = "INSIDER_GUI_DUMP";
 /// Test seam: while `<path>.req` exists, the next presented frame is written to `<path>` as a PNG.
 pub const SHOT_ENV: &str = "INSIDER_GUI_SHOT";
+/// Test seam: on the GPU renderer, the device is destroyed (as a driver reset would) after this many
+/// presented frames, so the switch to the CPU painter can be checked on a real window.
+pub const FAIL_GPU_AFTER_ENV: &str = "INSIDER_GUI_FAIL_GPU_AFTER";
+
+/// [`FAIL_GPU_AFTER_ENV`]'s frame count; unset or empty is none, anything else not a count an error.
+pub fn fail_gpu_after(v: Option<&str>) -> io::Result<Option<u64>> {
+    match v {
+        None | Some("") => Ok(None),
+        Some(v) => v
+            .parse()
+            .map(Some)
+            .map_err(|_| io::Error::other(format!("{FAIL_GPU_AFTER_ENV}={v}: expected a frame count"))),
+    }
+}
+
+/// A screenshot of `frame()` for a pending request at `path`. A frame that cannot be read (the GPU
+/// read back failed) skips the shot and is returned as the reason: the renderer is then failed, the
+/// next redraw falls back to the CPU painter and serves the request, which stays pending.
+fn shot_or_failure(path: &Path, frame: impl FnOnce() -> io::Result<paint::Canvas>) -> io::Result<Option<String>> {
+    if !shot_request(path).exists() {
+        return Ok(None);
+    }
+    let canvas = match frame() {
+        Ok(c) => c,
+        Err(e) => return Ok(Some(format!("screenshot read back: {e}"))),
+    };
+    serve_shot(path, || canvas.to_png())?;
+    Ok(None)
+}
 
 /// The request file of a screenshot path: `<path>.req`.
 pub fn shot_request(path: &Path) -> PathBuf {
@@ -185,6 +214,8 @@ enum Output {
         px: (u32, u32),
     },
     Gpu(gpu::Presenter),
+    /// between the two: the GPU surface already released, softbuffer not attached yet
+    None,
 }
 
 /// The output for `window` and the renderer it needs: the GPU when it starts (always when forced),
@@ -233,6 +264,8 @@ struct Running {
     exposed: bool,
     /// the last present found no surface texture: retry at the animation frame ([`redraw_due`])
     retry: bool,
+    /// [`FAIL_GPU_AFTER_ENV`]: destroy the GPU device after this many presented frames
+    fail_gpu_after: Option<u64>,
     frames: u64,
     last_draw: Option<Instant>,
 }
@@ -335,10 +368,26 @@ impl Running {
         }
     }
 
+    /// Serves a pending screenshot at `path`; a frame that cannot be read fails the GPU renderer and
+    /// leaves the request for the next redraw (on the CPU painter).
+    fn shot(&mut self, path: &Path) -> io::Result<()> {
+        if let Some(reason) = shot_or_failure(path, || self.screen.frame())? {
+            if let Some(r) = self.screen.gpu() {
+                r.fail(reason);
+            }
+            self.exposed = true;
+            self.retry = true;
+        }
+        Ok(())
+    }
+
     /// Switches to the CPU painter and softbuffer when the GPU renderer failed; logged once.
     fn fall_back_if_gpu_failed(&mut self) -> io::Result<()> {
         if let Some(reason) = self.screen.fall_back_if_failed() {
             eprintln!("insider: gui renderer cpu ({reason})");
+            // the wgpu surface (on Windows its DXGI swapchain) goes before softbuffer attaches to the
+            // same window: a window still holding a flip-model swapchain may not show GDI blits
+            self.output = Output::None;
             self.output = cpu_output(&self.window)?;
             self.renderer = "cpu".into();
             self.exposed = true;
@@ -361,7 +410,7 @@ impl Running {
         if skip_present(self.display, asked, changed, self.exposed, self.frames) {
             // the frame on screen is still the last one drawn: a screenshot request is served from it
             if let Some(path) = shot {
-                serve_shot(path, || self.screen.frame()?.to_png())?;
+                self.shot(path)?;
             }
             return Ok(());
         }
@@ -380,6 +429,7 @@ impl Running {
                 buf[..n].copy_from_slice(&self.screen.canvas.pixels[..n]);
                 buf.present().map_err(gui_error)?;
             }
+            Output::None => return Ok(()),
             Output::Gpu(presenter) => {
                 let Some(renderer) = self.screen.gpu() else {
                     return Ok(());
@@ -423,7 +473,13 @@ impl Running {
         }
         if let Some(path) = shot {
             // the presented pixels, at the surface's physical size (read back from the GPU there)
-            serve_shot(path, || self.screen.frame()?.to_png())?;
+            self.shot(path)?;
+        }
+        if self.fail_gpu_after.is_some_and(|n| self.frames >= n)
+            && let Some(r) = self.screen.gpu()
+        {
+            self.fail_gpu_after = None;
+            r.destroy_device();
         }
         Ok(())
     }
@@ -454,6 +510,15 @@ impl Gui {
         let px = (size.width, size.height);
         let mut screen = Screen::new(fonts, window.scale_factor(), px);
         let (output, renderer) = output(&window, &mut screen)?;
+        if let Some(r) = screen.gpu() {
+            // a device lost or an error while the GUI is idle wakes it to switch to the CPU painter
+            let proxy = Mutex::new(self.proxy.clone());
+            r.on_failure(Arc::new(move || {
+                if let Ok(p) = proxy.lock() {
+                    let _ = p.send_event(UserEvent::Wake);
+                }
+            }));
+        }
         let loaded = self.loaded.take().unwrap_or_default();
         let bg = crate::theme::Theme::new(loaded.settings.tint()).bg_rgb();
         let caps = screen::caps(&screen.metrics, px, bg);
@@ -484,6 +549,7 @@ impl Gui {
             dirty: true,
             exposed: true,
             retry: false,
+            fail_gpu_after: fail_gpu_after(std::env::var(FAIL_GPU_AFTER_ENV).ok().as_deref())?,
             frames: 0,
             last_draw: None,
         })
@@ -510,7 +576,13 @@ impl ApplicationHandler<UserEvent> for Gui {
     }
 
     fn user_event(&mut self, _: &ActiveEventLoop, _: UserEvent) {
-        // the engine woke us; about_to_wait pumps the session
+        // the engine or a failing GPU woke us; about_to_wait pumps the session and redraws
+        if let Some(r) = self.running.as_mut()
+            && r.screen.gpu().is_some_and(|g| g.failure().is_some())
+        {
+            r.exposed = true;
+            r.dirty = true;
+        }
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
@@ -632,6 +704,58 @@ pub fn physical(logical: (f64, f64), scale: f64) -> (u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fail_gpu_after_seam() {
+        assert_eq!(fail_gpu_after(None).unwrap(), None);
+        assert_eq!(fail_gpu_after(Some("")).unwrap(), None);
+        assert_eq!(fail_gpu_after(Some("3")).unwrap(), Some(3));
+        assert!(fail_gpu_after(Some("soon")).is_err());
+    }
+
+    #[test]
+    fn a_failed_read_back_skips_the_shot_and_keeps_the_request() {
+        let dir = std::env::temp_dir().join(format!("insider-shotfail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shot = dir.join("shot.png");
+        // no request: nothing read
+        let read = std::cell::Cell::new(false);
+        let none = shot_or_failure(&shot, || {
+            read.set(true);
+            Ok(paint::Canvas::new(1, 1))
+        });
+        assert_eq!(none.unwrap(), None);
+        assert!(!read.get(), "no request, no read back");
+        std::fs::write(shot_request(&shot), "").unwrap();
+        let failed = shot_or_failure(&shot, || Err(io::Error::other("device lost"))).unwrap();
+        assert!(
+            failed.is_some_and(|r| r.contains("device lost")),
+            "the failure is returned, not raised"
+        );
+        assert!(shot_request(&shot).exists(), "the request waits for the next frame");
+        assert!(!shot.exists());
+        // the next frame (on the CPU painter) serves it
+        assert_eq!(shot_or_failure(&shot, || Ok(paint::Canvas::new(2, 2))).unwrap(), None);
+        assert!(shot.exists() && !shot_request(&shot).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_lost_device_wakes_the_event_loop_once() {
+        let r = golden::test_renderer();
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let w = wakes.clone();
+        r.on_failure(Arc::new(move || {
+            w.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+        assert_eq!(wakes.load(std::sync::atomic::Ordering::SeqCst), 0);
+        // lost while idle: the callback alone (no redraw) wakes the loop
+        r.destroy_device();
+        assert_eq!(wakes.load(std::sync::atomic::Ordering::SeqCst), 1, "woken by the loss");
+        assert!(r.failure().is_some());
+        r.fail("again".into());
+        assert_eq!(wakes.load(std::sync::atomic::Ordering::SeqCst), 1, "once");
+    }
 
     #[test]
     fn a_refused_present_retries_at_the_animation_frame() {

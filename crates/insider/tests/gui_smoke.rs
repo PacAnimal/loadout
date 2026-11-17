@@ -29,42 +29,106 @@ fn frame_number(dump: &str) -> Option<u64> {
         .ok()
 }
 
-/// The dump once it shows `display: appkit`, two presented frames and the summary page.
-fn ready(path: &Path) -> Option<String> {
+/// The dump once it shows `display: appkit`, a renderer line starting with `renderer`, at least
+/// `frames` presented frames and the summary page.
+fn ready(path: &Path, renderer: &str, frames: u64) -> Option<String> {
     let dump = std::fs::read_to_string(path).ok()?;
     let ok = dump.lines().next() == Some("display: appkit")
-        && frame_number(&dump).is_some_and(|n| n >= 2)
+        && dump.lines().nth(1).is_some_and(|l| l.starts_with(renderer))
+        && frame_number(&dump).is_some_and(|n| n >= frames)
         && dump.contains("INSIDER")
         && dump.contains("SUMMARY");
     ok.then_some(dump)
 }
 
+/// How one GUI run is set up and what it must show.
+struct Run<'a> {
+    name: &'a str,
+    env: &'a [(&'a str, &'a str)],
+    /// the dump's renderer line starts with this once ready
+    renderer: &'a str,
+    frames: u64,
+    /// take a screenshot and require it to be non-blank
+    shot: bool,
+    /// a line stderr must contain besides the display line
+    stderr: Option<&'a str>,
+}
+
 #[test]
 fn gui_opens_draws_and_exits_on_sigterm() {
-    run_gui(None, "renderer: gpu Metal ");
+    // graphics-accelerated on the Mac by default: wgpu on Metal
+    run_gui(&Run {
+        name: "auto",
+        env: &[],
+        renderer: "renderer: gpu Metal ",
+        frames: 2,
+        shot: true,
+        stderr: None,
+    });
 }
 
 #[test]
 fn forced_cpu_renderer_still_draws() {
-    run_gui(Some("cpu"), "renderer: cpu");
+    run_gui(&Run {
+        name: "cpu",
+        env: &[("INSIDER_GUI_RENDERER", "cpu")],
+        renderer: "renderer: cpu",
+        frames: 2,
+        shot: true,
+        stderr: None,
+    });
 }
 
-/// Runs the GUI (with `INSIDER_GUI_RENDERER=renderer` when given) until its dump is ready, checks
-/// the renderer line starts with `want`, then stops it with SIGTERM.
-fn run_gui(renderer: Option<&str>, want: &str) {
-    let home = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
-        "gui-home-{}-{}",
-        std::process::id(),
-        renderer.unwrap_or("auto")
-    ));
+#[test]
+fn a_gpu_lost_at_runtime_falls_back_to_the_cpu_painter() {
+    // the device is destroyed after three frames on Metal: the same window goes on with the CPU
+    // painter (softbuffer), keeps presenting, and its screenshots are the CPU canvas
+    run_gui(&Run {
+        name: "fail",
+        env: &[("INSIDER_GUI_FAIL_GPU_AFTER", "3")],
+        renderer: "renderer: cpu",
+        frames: 5,
+        shot: true,
+        stderr: Some("insider: gui renderer cpu (gpu device lost"),
+    });
+}
+
+/// Writes a screenshot request next to `dump` and waits for the PNG; true when some pixel differs
+/// from the first (the frame is not blank).
+fn shot_is_lit(dir: &Path, child: &mut Child) -> bool {
+    let shot = dir.join("shot.png");
+    let req = dir.join("shot.png.req");
+    std::fs::write(&req, "").expect("request a shot");
+    let start = Instant::now();
+    while req.exists() || !shot.exists() {
+        assert!(start.elapsed() < DEADLINE, "no screenshot within {DEADLINE:?}");
+        if let Some(status) = child.try_wait().ok().flatten() {
+            panic!("insider --gui exited with {status} before the screenshot");
+        }
+        std::thread::sleep(POLL);
+    }
+    let dec = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&shot).expect("shot")));
+    let mut reader = dec.read_info().expect("png header");
+    let mut buf = vec![0; reader.output_buffer_size().unwrap_or(0)];
+    let info = reader.next_frame(&mut buf).expect("png data");
+    let px = info.color_type.samples();
+    let data = &buf[..info.buffer_size()];
+    let first = &data[..px];
+    data.chunks(px).any(|p| p != first)
+}
+
+/// Runs the GUI as `run` says until its dump is ready, checks it, then stops it with SIGTERM.
+fn run_gui(run: &Run<'_>) {
+    let home = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("gui-home-{}-{}", std::process::id(), run.name));
     std::fs::create_dir_all(&home).expect("create temp home");
     let dump = home.join("dump.txt");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_insider"));
-    if let Some(r) = renderer {
-        cmd.env("INSIDER_GUI_RENDERER", r);
+    for (k, v) in run.env {
+        cmd.env(k, v);
     }
     let child = cmd
         .arg("--gui")
+        .env("INSIDER_GUI_SHOT", home.join("shot.png"))
         .env("INSIDER_GUI_DUMP", &dump)
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
@@ -78,7 +142,7 @@ fn run_gui(renderer: Option<&str>, want: &str) {
 
     let start = Instant::now();
     let text = loop {
-        if let Some(t) = ready(&dump) {
+        if let Some(t) = ready(&dump, run.renderer, run.frames) {
             break t;
         }
         if let Some(status) = guard.0.as_mut().and_then(|c| c.try_wait().ok().flatten()) {
@@ -91,11 +155,12 @@ fn run_gui(renderer: Option<&str>, want: &str) {
         );
         std::thread::sleep(POLL);
     };
-    // graphics-accelerated on the Mac by default: wgpu on Metal
-    let line = text.lines().nth(1).unwrap_or_default();
-    assert!(line.starts_with(want), "{line}");
     let size = text.lines().nth(2).unwrap_or_default();
     assert!(size.starts_with("size: ") && size.contains(" scale "), "{size}");
+    if run.shot {
+        let child = guard.0.as_mut().expect("child");
+        assert!(shot_is_lit(&home, child), "{}: the screenshot is blank", run.name);
+    }
 
     let killed = Command::new("kill")
         .args(["-TERM", &pid.to_string()])
@@ -125,5 +190,8 @@ fn run_gui(renderer: Option<&str>, want: &str) {
         .unwrap_or_default();
     assert!(status.success(), "exit {status}; stderr:\n{stderr}");
     assert!(stderr.contains("insider: gui display appkit"), "stderr:\n{stderr}");
+    if let Some(line) = run.stderr {
+        assert!(stderr.contains(line), "stderr lacks {line:?}:\n{stderr}");
+    }
     let _ = std::fs::remove_dir_all(&home);
 }

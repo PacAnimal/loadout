@@ -6,6 +6,8 @@ setlocal
 cd /d "%~dp0"
 set "INSIDER_GUI_DUMP=%~dp0dump.txt"
 set "INSIDER_GUI_SHOT=%~dp0canvas.png"
+rem the fallback run: gui-smoke.sh writes the frame count after which the GPU device is destroyed
+if exist "%~dp0fail-gpu-after.txt" set /p INSIDER_GUI_FAIL_GPU_AFTER=<"%~dp0fail-gpu-after.txt"
 set "APPDATA=%~dp0appdata\Roaming"
 set "LOCALAPPDATA=%~dp0appdata\Local"
 mkdir "%APPDATA%" "%LOCALAPPDATA%" 2>nul
