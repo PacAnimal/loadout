@@ -1762,6 +1762,23 @@ mod tests {
     }
 
     #[test]
+    fn reply_default_bg_split_mid_sequence() {
+        let mut p = Parser::new();
+        assert!(p.feed(b"\x1b]11;rgb:2828/0d").is_empty());
+        assert_eq!(
+            p.feed(b"0d/0505\x1b\\"),
+            vec![Event::Reply(Reply::DefaultBg([0x28, 0x0d, 0x05]))]
+        );
+    }
+
+    #[test]
+    fn reply_default_bg_split_inside_st() {
+        let mut p = Parser::new();
+        assert!(p.feed(b"\x1b]11;rgb:fafa/fafa/f0f0\x1b").is_empty());
+        assert_eq!(p.feed(b"\\"), vec![Event::Reply(Reply::DefaultBg([0xfa, 0xfa, 0xf0]))]);
+    }
+
+    #[test]
     fn reply_default_bg() {
         assert_eq!(
             reply(b"\x1b]11;rgb:2828/0d0d/0505\x1b\\"),

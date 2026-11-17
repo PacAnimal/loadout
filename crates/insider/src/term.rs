@@ -47,9 +47,9 @@ fn restore_sequence(caps: &Caps) -> String {
         s.push_str(&keyboard::pop(1));
     }
     if let Some(bg) = caps.default_bg {
-        // explicit set for terminals without osc 111, then 111 so ones with it drop the override
-        s.push_str(&default_bg(bg));
+        // 111 first (ignored where unsupported), then the queried colour so both kinds end on it
         s.push_str(DEFAULT_BG_RESET);
+        s.push_str(&default_bg(bg));
     }
     s.push_str(TITLE_POP);
     s
@@ -243,7 +243,7 @@ mod tests {
             ..Caps::default()
         };
         assert!(
-            restore_sequence(&c).ends_with("\x1b]11;#fafaf0\x1b\\\x1b]111\x1b\\\x1b[23;0t"),
+            restore_sequence(&c).ends_with("\x1b]111\x1b\\\x1b]11;#fafaf0\x1b\\\x1b[23;0t"),
             "{:?}",
             restore_sequence(&c)
         );
