@@ -190,7 +190,42 @@ pub fn write_atomic(path: &Path, data: impl AsRef<[u8]>) -> io::Result<()> {
         f.write_all(data.as_ref())?;
         f.flush()?;
     }
-    std::fs::rename(&tmp, path)
+    // on Windows the replace fails while a reader holds `path` open without delete sharing; such a
+    // reader closes it within moments, so a short retry usually gets through
+    let mut tries = 0;
+    loop {
+        match std::fs::rename(&tmp, path) {
+            Err(e) if cfg!(windows) && tries < 3 && e.kind() == io::ErrorKind::PermissionDenied => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            r => return r,
+        }
+    }
+}
+
+/// The dump seam's writer: a failed write is logged once (and again only after one succeeded) and
+/// tried afresh with the next frame; it never stops the GUI.
+#[derive(Debug, Default)]
+struct DumpWriter {
+    failing: bool,
+}
+
+impl DumpWriter {
+    /// Writes `text` to `path`; returns the message logged, when this failure is the first in a row.
+    fn write(&mut self, path: &Path, text: &str) -> Option<String> {
+        match write_atomic(path, text) {
+            Ok(()) => {
+                self.failing = false;
+                None
+            }
+            Err(e) if !std::mem::replace(&mut self.failing, true) => Some(format!(
+                "insider: gui dump {}: {e} (retried every frame)",
+                path.display()
+            )),
+            Err(_) => None,
+        }
+    }
 }
 
 fn terminate_requested() -> bool {
@@ -266,6 +301,7 @@ struct Running {
     retry: bool,
     /// [`FAIL_GPU_AFTER_ENV`]: destroy the GPU device after this many presented frames
     fail_gpu_after: Option<u64>,
+    dump_writer: DumpWriter,
     frames: u64,
     last_draw: Option<Instant>,
 }
@@ -469,7 +505,9 @@ impl Running {
                 },
                 &self.screen.screen_rows(&self.app.overlays()),
             );
-            write_atomic(path, &text)?;
+            if let Some(msg) = self.dump_writer.write(path, &text) {
+                eprintln!("{msg}");
+            }
         }
         if let Some(path) = shot {
             // the presented pixels, at the surface's physical size (read back from the GPU there)
@@ -550,6 +588,7 @@ impl Gui {
             exposed: true,
             retry: false,
             fail_gpu_after: fail_gpu_after(std::env::var(FAIL_GPU_AFTER_ENV).ok().as_deref())?,
+            dump_writer: DumpWriter::default(),
             frames: 0,
             last_draw: None,
         })
@@ -704,6 +743,41 @@ pub fn physical(logical: (f64, f64), scale: f64) -> (u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failing_dump_write_is_reported_once_and_retried() {
+        let dir = std::env::temp_dir().join(format!("insider-dumpfail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // the dump path is a directory: every write fails
+        let path = dir.join("dump.txt");
+        std::fs::create_dir_all(&path).unwrap();
+        let mut w = DumpWriter::default();
+        let first = w.write(&path, "frame: 1\n");
+        assert!(
+            first.is_some_and(|m| m.contains("gui dump")),
+            "the first failure is reported"
+        );
+        for n in 2..10 {
+            assert_eq!(
+                w.write(&path, &format!("frame: {n}\n")),
+                None,
+                "later failures are quiet"
+            );
+        }
+        // the path becomes writable: the next frame's dump goes through, and a new failure is
+        // reported again
+        std::fs::remove_dir_all(&path).unwrap();
+        let _ = std::fs::remove_file(dir.join("dump.txt.tmp"));
+        assert_eq!(w.write(&path, "frame: 10\n"), None);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "frame: 10\n");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir_all(&path).unwrap();
+        assert!(
+            w.write(&path, "frame: 11\n").is_some(),
+            "reported again after a success"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn fail_gpu_after_seam() {

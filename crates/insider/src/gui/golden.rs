@@ -189,7 +189,7 @@ fn a_lost_gpu_device_falls_back_to_the_cpu_painter() {
     screen.draw(&mut app, &world.1);
     assert!(screen.fall_back_if_failed().is_none(), "a working GPU stays");
     // the driver resets: the device is gone, and drawing on it must not panic
-    screen.gpu().expect("on the GPU").lose_device();
+    screen.gpu().expect("on the GPU").destroy_device();
     screen.paint(&app);
     let reason = screen.fall_back_if_failed().expect("the loss is noticed");
     assert!(reason.contains("lost") || reason.contains("error"), "{reason}");

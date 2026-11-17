@@ -6,7 +6,16 @@ param([string]$Png, [int]$Width, [int]$Height)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
 
-$bmp = New-Object System.Drawing.Bitmap $Png
+# read into memory through a stream that shares read, write and delete, and is closed at once: a Bitmap
+# opened on the path keeps the file open without delete sharing, which would make insider's next rename over
+# it (a re-served screenshot) fail
+$f = [System.IO.File]::Open($Png, 'Open', 'Read', 'ReadWrite, Delete')
+try {
+	$mem = New-Object System.IO.MemoryStream
+	$f.CopyTo($mem)
+} finally { $f.Dispose() }
+$mem.Position = 0
+$bmp = New-Object System.Drawing.Bitmap $mem
 try {
 	if ($bmp.Width -ne $Width -or $bmp.Height -ne $Height) {
 		throw "canvas.png is $($bmp.Width)x$($bmp.Height), the dump says ${Width}x${Height}"
@@ -20,7 +29,7 @@ try {
 		[System.Runtime.InteropServices.Marshal]::Copy($data.Scan0, $bytes, 0, $bytes.Length)
 		$stride = $data.Stride
 	} finally { $bmp.UnlockBits($data) }
-} finally { $bmp.Dispose() }
+} finally { $bmp.Dispose(); $mem.Dispose() }
 
 $counts = @{}
 $samples = 0

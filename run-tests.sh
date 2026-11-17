@@ -275,19 +275,26 @@ win_desktop_smoke() {
 		rc=$?
 	out="test-output/$(date -u +%Y%m%dT%H%M%SZ)-windows"
 	mkdir -p "$out" || return 1
-	# into a file first, so a dropped link fails here instead of half-extracting; missing files are skipped
-	if ! win_ssh "[ ! -d '$WIN_DIR/test-output/win-gui' ] || { cd '$WIN_DIR/test-output/win-gui' &&
-		tar cf - --ignore-failed-read dump.txt stderr.txt rc.txt canvas.png close.err 2>/dev/null; }" \
-		> "$out/artifacts.tar"; then
-		echo "   could not copy the GUI smoke artifacts back to $out" >&2
-		return 1
-	fi
-	if [ -s "$out/artifacts.tar" ] && ! tar xf "$out/artifacts.tar" -C "$out"; then
-		echo "   could not unpack the GUI smoke artifacts in $out" >&2
-		return 1
-	fi
-	rm -f "$out/artifacts.tar"
-	echo "   gui smoke artifacts: $out/"
+	# both runs: the default one into $out/, the GPU-fallback one into $out/fallback/
+	local src dst
+	for src in win-gui win-gui-fallback; do
+		dst="$out"
+		[ "$src" = win-gui ] || dst="$out/fallback"
+		mkdir -p "$dst" || return 1
+		# into a file first, so a dropped link fails here instead of half-extracting; missing files are skipped
+		if ! win_ssh "[ ! -d '$WIN_DIR/test-output/$src' ] || { cd '$WIN_DIR/test-output/$src' &&
+			tar cf - --ignore-failed-read dump.txt stderr.txt rc.txt canvas.png window.png window.txt close.err 2>/dev/null; }" \
+			> "$dst/artifacts.tar"; then
+			echo "   could not copy the GUI smoke artifacts of $src back to $dst" >&2
+			return 1
+		fi
+		if [ -s "$dst/artifacts.tar" ] && ! tar xf "$dst/artifacts.tar" -C "$dst"; then
+			echo "   could not unpack the GUI smoke artifacts of $src in $dst" >&2
+			return 1
+		fi
+		rm -f "$dst/artifacts.tar"
+	done
+	echo "   gui smoke artifacts: $out/ (fallback run: $out/fallback/)"
 	return "$rc"
 }
 

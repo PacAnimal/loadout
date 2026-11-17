@@ -579,12 +579,6 @@ impl Renderer {
         let _ = self.gpu.device.poll(wgpu::PollType::wait_indefinitely());
     }
 
-    /// Destroys the device, as a driver reset would: for tests of the fallback.
-    #[cfg(test)]
-    pub fn lose_device(&self) {
-        self.destroy_device();
-    }
-
     pub fn device(&self) -> &Device {
         &self.gpu
     }

@@ -82,6 +82,9 @@ psh "\$a = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument '/c \"$wincmd\"'
 	Register-ScheduledTask -TaskName '$task' -Action \$a -Principal \$p -Settings \$s -Force | Out-Null
 	Start-ScheduledTask -TaskName '$task'" || fail "could not register or start the scheduled task as $user"
 
+# insider replaces dump.txt and canvas.png by renaming over them, which Windows refuses while a reader holds
+# the file without delete sharing; cygwin's tools open with read, write and delete sharing, so these polls
+# never block it (agent.ps1 and check-shot.ps1 open the same way explicitly)
 frame() { { sed -n 's/^frame: \([0-9][0-9]*\)\r*$/\1/p' "$dir/dump.txt" 2>/dev/null || true; } | head -n 1; }
 shows_pages() {
 	grep -qx $'display: win32\r*' "$dir/dump.txt" 2>/dev/null || return 1
@@ -144,6 +147,22 @@ read -r pxw pxh <<< "$px"
 powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$(cygpath -w "$PWD/testing/windows/check-shot.ps1")" \
 	"$(cygpath -w "$dir/canvas.png")" "$pxw" "$pxh" || fail "canvas.png failed its check"
 
+# the window as the desktop shows it, when it can be observed: a screen copy needs a connected (Active)
+# session; in a disconnected one (the usual case) it is skipped, and said so
+rm -f "$dir/capture.ok" "$dir/capture.err" "$dir/window.txt"
+touch "$dir/capture.req" || fail "could not request the window capture"
+wait_for 30 "capture answer from agent.ps1" up_and any capture.ok capture.err
+[ ! -e "$dir/capture.err" ] || fail "could not capture the window: $(cat "$dir/capture.err")"
+why="$(tr -d '\r' < "$dir/window.txt")"
+case "$why" in
+	captured\ *)
+		powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$(cygpath -w "$PWD/testing/windows/check-shot.ps1")" \
+			"$(cygpath -w "$dir/window.png")" "$pxw" "$pxh" || fail "window.png (a screen copy of the window) failed its check"
+		echo "   window capture: $why: not blank"
+		;;
+	*) echo "   window capture skipped: $why" ;;
+esac
+
 up_and true
 touch "$dir/close.req"
 wait_for 30 "close answer from agent.ps1" any close.ok close.err
@@ -157,9 +176,10 @@ if [ "$mode" = gpu ]; then
 	echo "   closed gracefully, rc 0, stderr is the display line"
 else
 	# the display line, then the one line reporting the switch
-	[ "$(sed -n 1p <<<"$err")" = 'insider: gui display win32' ] && [ "$(wc -l <<<"$err")" -eq 2 ] &&
-		sed -n 2p <<<"$err" | grep -q '^insider: gui renderer cpu (gpu device lost' ||
+	if ! { [ "$(sed -n 1p <<<"$err")" = 'insider: gui display win32' ] && [ "$(wc -l <<<"$err")" -eq 2 ] &&
+		sed -n 2p <<<"$err" | grep -q '^insider: gui renderer cpu (gpu device lost'; }; then
 		fail "stderr is not the display line and one 'gui renderer cpu (gpu device lost …)' line: $err"
+	fi
 	echo "   closed gracefully, rc 0, stderr reports the switch to the CPU painter"
 fi
 psh "Unregister-ScheduledTask -TaskName '$task' -Confirm:\$false -ErrorAction SilentlyContinue" || true
