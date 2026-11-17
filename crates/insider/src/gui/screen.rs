@@ -50,6 +50,9 @@ pub struct Screen {
     rasters: Rasters,
     /// the last drawn grid
     buffer: Buffer,
+    /// overlays of the last paint, and whether the canvas must be painted afresh (new size)
+    overlays: Vec<Overlay>,
+    stale: bool,
 }
 
 impl Screen {
@@ -65,6 +68,8 @@ impl Screen {
             terminal,
             rasters: Rasters::new(),
             buffer: Buffer::empty(Rect::new(0, 0, cols, rows)),
+            overlays: Vec::new(),
+            stale: true,
         }
     }
 
@@ -75,6 +80,7 @@ impl Screen {
         self.canvas.resize(px.0, px.1);
         self.terminal.backend_mut().resize(cols, rows);
         self.terminal.resize(Rect::new(0, 0, cols, rows)).unwrap_or_else(never);
+        self.stale = true;
         (cols, rows)
     }
 
@@ -83,22 +89,38 @@ impl Screen {
         (a.width, a.height)
     }
 
-    /// Draws the app and paints it into [`Screen::canvas`].
-    pub fn draw(&mut self, app: &mut App, history: &History) {
+    /// Draws the app and paints it into [`Screen::canvas`]; returns whether anything visible changed
+    /// (cells, overlays, graph images or the size). An unchanged frame is not painted again, so the
+    /// window need not present it.
+    pub fn draw(&mut self, app: &mut App, history: &History) -> bool {
         let done = self.terminal.draw(|f| app.draw(f, history)).unwrap_or_else(never);
-        self.buffer = done.buffer.clone();
-        self.paint(app);
+        let cells = *done.buffer != self.buffer;
+        if cells {
+            self.buffer = done.buffer.clone();
+        }
+        let images = self.rasters.sync(&app.slots, &app.theme, self.metrics.cell());
+        let overlays = app.overlays();
+        let changed = std::mem::take(&mut self.stale) || cells || images || overlays != self.overlays;
+        if changed {
+            self.overlays = overlays;
+            self.paint_now(app);
+        }
+        changed
     }
 
     /// Paints the last grid again with the app's current slots and overlays.
     pub fn paint(&mut self, app: &App) {
         self.rasters.sync(&app.slots, &app.theme, self.metrics.cell());
+        self.overlays = app.overlays();
+        self.paint_now(app);
+    }
+
+    fn paint_now(&mut self, app: &App) {
         let images = self.rasters.images();
-        let overlays = app.overlays();
         paint(
             &mut self.canvas,
             &self.buffer,
-            &overlays,
+            &self.overlays,
             &images,
             &self.fonts,
             &self.metrics,
@@ -174,6 +196,33 @@ fn grid(m: &CellMetrics, px: (u32, u32)) -> (u16, u16) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unchanged_frames_are_not_repainted() {
+        let fonts = Fonts::load().unwrap();
+        let m = fonts.metrics(1.0);
+        let px = (u32::from(m.width) * 100, u32::from(m.height) * 30);
+        let mut screen = Screen::new(fonts, 1.0, px);
+        let mut app = App::new(crate::settings::Settings::default(), caps(&m, px, [0; 3]), None);
+        app.resize(100);
+        let history = History::default();
+        assert!(screen.draw(&mut app, &history), "the first frame paints");
+        assert!(
+            !screen.draw(&mut app, &history),
+            "the same frame again: nothing to present"
+        );
+        // a change of text repaints
+        app.on_event(insider_kitty::Event::Key(insider_kitty::KeyEvent::new(
+            insider_kitty::KeyCode::Char('?'),
+            insider_kitty::Modifiers::NONE,
+        )));
+        assert!(screen.draw(&mut app, &history), "the help overlay changes the cells");
+        assert!(!screen.draw(&mut app, &history));
+        // a new size repaints even when the cells would match
+        screen.set_size(1.0, px);
+        assert!(screen.draw(&mut app, &history), "resized: painted afresh");
+        assert!(!screen.draw(&mut app, &history));
+    }
 
     #[test]
     fn grid_follows_size_and_scale() {

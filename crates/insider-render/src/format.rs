@@ -76,7 +76,7 @@ pub fn rate(bytes_per_sec: f64, network_bits: Option<bool>) -> String {
     }
 }
 
-/// "Scale <rate>" label.
+/// `Scale <rate>` label.
 pub fn network_scale_label(scale_bytes_per_sec: f64) -> String {
     format!("Scale {}", byte_rate(scale_bytes_per_sec))
 }

@@ -171,8 +171,26 @@ struct Running {
     clipboard: Option<arboard::Clipboard>,
     display: &'static str,
     dirty: bool,
+    /// the window system showed (part of) the window afresh since the last present ([`exposes`]):
+    /// the next redraw presents even when nothing changed
+    exposed: bool,
     frames: u64,
     last_draw: Option<Instant>,
+}
+
+/// Whether `event` may leave window contents to repaint: winit merges such an expose with a pending
+/// app redraw into one `RedrawRequested`, so it must be remembered, not inferred from that event.
+fn exposes(event: &WindowEvent) -> bool {
+    matches!(
+        event,
+        WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Occluded(false)
+    )
+}
+
+/// Whether a redraw may skip presenting: the app asked for it (`asked`), nothing visible changed, no
+/// expose is pending and a first frame is already on screen.
+fn skip_present(asked: bool, changed: bool, exposed: bool, frames: u64) -> bool {
+    asked && !changed && !exposed && frames > 0
 }
 
 impl Running {
@@ -249,12 +267,23 @@ impl Running {
 
     fn redraw(&mut self, dump: Option<&Path>, shot: Option<&Path>) -> io::Result<()> {
         self.app.now_ns = self.session.now_ns();
-        {
+        let changed = {
             let history = self.session.history();
-            self.screen.draw(&mut self.app, &history);
-        }
-        self.dirty = false;
+            self.screen.draw(&mut self.app, &history)
+        };
+        // a redraw the app asked for (it was dirty) that changes nothing visible — the graph clock
+        // between visible steps, an animation frame that settled — is not presented; one the window
+        // system asked for, or that follows an expose, always is
+        let asked = std::mem::take(&mut self.dirty);
         self.last_draw = Some(Instant::now());
+        if skip_present(asked, changed, self.exposed, self.frames) {
+            // the canvas still holds the frame on screen: a screenshot request is served from it
+            if let Some(path) = shot {
+                serve_shot(path, || self.screen.canvas.to_png())?;
+            }
+            return Ok(());
+        }
+        self.exposed = false;
         let (w, h) = (self.screen.canvas.width, self.screen.canvas.height);
         let (Some(nw), Some(nh)) = (NonZeroU32::new(w), NonZeroU32::new(h)) else {
             return Ok(());
@@ -341,6 +370,7 @@ impl Gui {
             clipboard: None,
             display,
             dirty: true,
+            exposed: true,
             frames: 0,
             last_draw: None,
         })
@@ -375,6 +405,10 @@ impl ApplicationHandler<UserEvent> for Gui {
         let Some(r) = self.running.as_mut() else {
             return;
         };
+        if exposes(&event) {
+            r.exposed = true;
+            r.window.request_redraw();
+        }
         match event {
             WindowEvent::CloseRequested | WindowEvent::Destroyed => event_loop.exit(),
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => r.relayout(),
@@ -483,6 +517,21 @@ pub fn physical(logical: (f64, f64), scale: f64) -> (u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exposes_force_a_present() {
+        assert!(exposes(&WindowEvent::Resized(PhysicalSize::new(10, 10))));
+        assert!(exposes(&WindowEvent::Occluded(false)));
+        assert!(!exposes(&WindowEvent::Occluded(true)));
+        assert!(!exposes(&WindowEvent::RedrawRequested));
+        assert!(!exposes(&WindowEvent::Focused(true)));
+        // an app tick with nothing new is skipped; an expose merged into it is not
+        assert!(skip_present(true, false, false, 1));
+        assert!(!skip_present(true, false, true, 1), "an expose is pending");
+        assert!(!skip_present(true, true, false, 1), "something changed");
+        assert!(!skip_present(false, false, false, 1), "the window system asked");
+        assert!(!skip_present(true, false, false, 0), "the first frame");
+    }
 
     #[test]
     fn dump_format() {

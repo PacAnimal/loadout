@@ -434,7 +434,8 @@ impl ImageManager {
         out.unwrap_or_else(|| Self::transmit_compressed(id, width, height, &data, format, place))
     }
 
-    /// Like [`ImageManager::upload_as`] but always direct (zlib, base64), whatever the medium.
+    /// Like [`ImageManager::upload_as`] but always direct (base64), whatever the medium, compressed
+    /// fast ([`crate::zlib::compress_fast`]): for images re-sent many times a second.
     pub fn upload_direct(
         &mut self,
         id: u32,
@@ -446,7 +447,12 @@ impl ImageManager {
     ) -> String {
         let data = pack(rgba, format);
         self.sizes.insert(id, (width, height));
-        Self::transmit_compressed(id, width, height, &data, format, place)
+        let img = Image {
+            format,
+            compressed: true,
+            ..Image::rgba(id, width, height)
+        };
+        transmit_direct(&img, place, &crate::zlib::compress_fast(&data))
     }
 
     fn transmit_compressed(
@@ -526,6 +532,14 @@ impl ImageManager {
         });
         if q.is_empty() {
             self.shm_names.remove(&id);
+        }
+    }
+
+    /// Gives up on every outstanding object of `id`: unlinks them. For a terminal that stopped reading;
+    /// one it reaches later fails to open, which is answered like any refusal.
+    pub fn abandon_shm(&mut self, id: u32) {
+        for name in self.shm_names.remove(&id).into_iter().flatten() {
+            unlink_name(&name);
         }
     }
 

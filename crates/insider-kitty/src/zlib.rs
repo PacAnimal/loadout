@@ -164,6 +164,16 @@ fn adler32(data: &[u8]) -> u32 {
 
 /// Compresses `data` into a zlib stream.
 pub fn compress(data: &[u8]) -> Vec<u8> {
+    compress_with(data, MAX_CHAIN, true)
+}
+
+/// A faster, slightly larger zlib stream: a short match chain, and only the start of each match is
+/// indexed. For images re-sent many times a second, where encode time matters more than bytes.
+pub fn compress_fast(data: &[u8]) -> Vec<u8> {
+    compress_with(data, 4, false)
+}
+
+fn compress_with(data: &[u8], max_chain: usize, index_matches: bool) -> Vec<u8> {
     let mut b = Bits {
         out: Vec::with_capacity(data.len() / 8 + 16),
         acc: 0,
@@ -190,7 +200,7 @@ pub fn compress(data: &[u8]) -> Vec<u8> {
             let max = (data.len() - i).min(MAX_MATCH);
             let mut cand = head[hash(data, i)];
             let mut chain = 0;
-            while cand != usize::MAX && i - cand <= WINDOW && chain < MAX_CHAIN {
+            while cand != usize::MAX && i - cand <= WINDOW && chain < max_chain {
                 let mut l = 0;
                 while l < max && data[cand + l] == data[i + l] {
                     l += 1;
@@ -212,8 +222,12 @@ pub fn compress(data: &[u8]) -> Vec<u8> {
         if best.0 >= MIN_MATCH {
             length(&mut b, best.0);
             distance(&mut b, best.1);
-            for k in i..i + best.0 {
-                insert(&mut head, &mut prev, k);
+            if index_matches {
+                for k in i..i + best.0 {
+                    insert(&mut head, &mut prev, k);
+                }
+            } else {
+                insert(&mut head, &mut prev, i);
             }
             i += best.0;
         } else {
@@ -303,7 +317,10 @@ mod tests {
         }
         for data in [&b""[..], b"a", b"abcabcabcabcabc", &noise, &flat, &rgb] {
             assert_eq!(inflate(&compress(data)), data);
+            assert_eq!(inflate(&compress_fast(data)), data, "fast");
         }
+        assert!(compress_fast(&flat).len() < flat.len() / 100);
+        assert!(compress_fast(&rgb).len() < rgb.len() / 10);
         // flat graph backgrounds shrink by orders of magnitude
         assert!(compress(&flat).len() < flat.len() / 100);
         assert!(compress(&rgb).len() < rgb.len() / 20);
@@ -324,5 +341,6 @@ mod tests {
             }
         }
         assert_eq!(inflate(&compress(&data)), data);
+        assert_eq!(inflate(&compress_fast(&data)), data);
     }
 }

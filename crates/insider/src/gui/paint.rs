@@ -199,18 +199,13 @@ fn cell_colors(fg: Color, bg: Color, modifier: Modifier, theme: &Theme) -> ([u8;
 /// what is there.
 fn blit_images(canvas: &mut Canvas, images: &[SlotImage<'_>], m: &CellMetrics) {
     let (cw, ch) = (i64::from(m.width), i64::from(m.height));
+    let stride = canvas.width as usize;
+    let rows_left = |y0: i64| (i64::from(canvas.height) - y0).max(0) as u32;
     for si in images {
-        let x0 = i64::from(si.area.x) * cw;
-        let y0 = i64::from(si.area.y) * ch;
-        let rows = (u32::from(si.area.height) * u32::from(m.height)).min(si.image.height);
-        let cols = (u32::from(si.area.width) * u32::from(m.width)).min(si.src.len() as u32);
-        for y in 0..rows {
-            for x in 0..cols {
-                if let Some(p) = si.sample(x, y) {
-                    canvas.blend(x0 + i64::from(x), y0 + i64::from(y), [p[0], p[1], p[2]], p[3]);
-                }
-            }
-        }
+        let origin = (i64::from(si.area.x) * cw, i64::from(si.area.y) * ch);
+        let rows = (u32::from(si.area.height) * u32::from(m.height)).min(rows_left(origin.1));
+        let cols = u32::from(si.area.width) * u32::from(m.width);
+        si.draw_over(&mut canvas.pixels, stride, origin, (cols, rows));
     }
 }
 
@@ -425,6 +420,7 @@ mod tests {
     use ratatui::layout::Rect;
 
     use super::*;
+    use crate::gfx::OwnedSlotImage;
 
     fn setup(cols: u16, rows: u16) -> (Fonts, CellMetrics, Canvas, Buffer) {
         let fonts = Fonts::load().unwrap();
@@ -544,11 +540,8 @@ mod tests {
         let area = Rect::new(0, 0, 4, 2);
         let img = red_image(u32::from(4 * m.width), u32::from(2 * m.height));
         let src: Vec<f32> = (0..img.width).map(|x| x as f32).collect();
-        let images = [SlotImage {
-            area,
-            image: &img,
-            src: &src,
-        }];
+        let owned = OwnedSlotImage::new(area, &img, &src);
+        let images = [owned.as_slot()];
         buf[(3, 1)].set_bg(Color::Rgb(0, 0, 90));
         paint(&mut canvas, &buf, &[], &images, &fonts, &m, &t);
         assert!(cell_px(&canvas, &m, 0, 0).iter().all(|&p| p == [255, 0, 0]));
@@ -571,11 +564,8 @@ mod tests {
         }
         // whole and fractional source positions: column 0 reads x 4, column 1 halfway 4..5
         let src: Vec<f32> = std::iter::once(4.0).chain((1..w).map(|x| x as f32 + 3.5)).collect();
-        let images = [SlotImage {
-            area: Rect::new(0, 0, 2, 1),
-            image: &img,
-            src: &src,
-        }];
+        let owned = OwnedSlotImage::new(Rect::new(0, 0, 2, 1), &img, &src);
+        let images = [owned.as_slot()];
         paint(&mut canvas, &buf, &[], &images, &fonts, &m, &t);
         assert_eq!(canvas.get(0, 3), Some([0, 255, 0]));
         assert_eq!(

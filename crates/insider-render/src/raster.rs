@@ -3,8 +3,8 @@
 use std::collections::VecDeque;
 
 use tiny_skia::{
-    BlendMode, FillRule, GradientStop, IntSize, LineCap, LineJoin, LinearGradient, Mask, Paint, PathBuilder, Pixmap,
-    PixmapPaint, Point, SpreadMode, Stroke, StrokeDash, Transform,
+    BlendMode, FillRule, GradientStop, IntRect, IntSize, LineCap, LineJoin, LinearGradient, Mask, Paint, PathBuilder,
+    Pixmap, Point, SpreadMode, Stroke, StrokeDash, Transform,
 };
 
 use crate::color::{GROUND_ALPHA, Palette, Rgba, skin_positional, vfd_positional};
@@ -43,11 +43,13 @@ impl RgbaImage {
         self.data.as_chunks::<4>().0.iter().all(|p| p[3] == 255)
     }
 
-    /// Takes the pixmap's buffer, demultiplied in place.
+    /// Takes the pixmap's buffer, demultiplied in place (rounded as tiny-skia's `take_demultiplied`).
     fn store(&mut self, p: Pixmap) {
         self.width = p.width();
         self.height = p.height();
-        self.data = p.take_demultiplied();
+        let mut data = p.take();
+        demultiply(&mut data);
+        self.data = data;
     }
 
     fn clear(&mut self) {
@@ -325,45 +327,102 @@ fn blur(pixmap: &mut Pixmap, sigma_px: f32) {
     }
 }
 
+/// One box pass of radius `r` (zero outside the image), along rows or columns. Both run row-major:
+/// a column pass keeps one running sum per byte of a row, so it reads memory in order.
 fn box_pass(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize, horizontal: bool) {
-    let (lines, len) = if horizontal { (h, w) } else { (w, h) };
-    if len == 0 {
+    if w == 0 || h == 0 {
         return;
     }
-    let idx = |line: usize, i: usize| {
-        if horizontal {
-            (line * w + i) * 4
-        } else {
-            (i * w + line) * 4
-        }
-    };
     let div = (2 * r + 1) as u32;
-    for line in 0..lines {
-        let mut sum = [0u32; 4];
-        for i in 0..=r.min(len - 1) {
-            let p = idx(line, i);
-            for c in 0..4 {
-                sum[c] += u32::from(src[p + c]);
-            }
-        }
-        for i in 0..len {
-            let p = idx(line, i);
-            for c in 0..4 {
-                dst[p + c] = (sum[c] / div) as u8;
-            }
-            if i + r + 1 < len {
-                let q = idx(line, i + r + 1);
+    // x / div as (x × inv) >> 24 with inv = ⌈2^24 / div⌉: the error x·(inv·div − 2^24) / 2^24 stays
+    // below 1/div for every x ≤ 255·div (a box sum) while div < 256, so the floor is exact
+    debug_assert!(
+        div < 256,
+        "box width {div}: the fixed-point divide is exact only below 256"
+    );
+    let inv = ((1u64 << 24) + u64::from(div) - 1) / u64::from(div);
+    let q = |sum: u32| ((u64::from(sum) * inv) >> 24) as u8;
+    if horizontal {
+        for (row, out) in src.chunks_exact(w * 4).zip(dst.chunks_exact_mut(w * 4)) {
+            let mut sum = [0u32; 4];
+            for i in 0..=r.min(w - 1) {
                 for c in 0..4 {
-                    sum[c] += u32::from(src[q + c]);
+                    sum[c] += u32::from(row[i * 4 + c]);
                 }
             }
-            if i >= r {
-                let q = idx(line, i - r);
+            for i in 0..w {
                 for c in 0..4 {
-                    sum[c] -= u32::from(src[q + c]);
+                    out[i * 4 + c] = q(sum[c]);
+                }
+                if i + r + 1 < w {
+                    for c in 0..4 {
+                        sum[c] += u32::from(row[(i + r + 1) * 4 + c]);
+                    }
+                }
+                if i >= r {
+                    for c in 0..4 {
+                        sum[c] -= u32::from(row[(i - r) * 4 + c]);
+                    }
                 }
             }
         }
+        return;
+    }
+    let stride = w * 4;
+    let mut sum = vec![0u32; stride];
+    for y in 0..=r.min(h - 1) {
+        for (s, &v) in sum.iter_mut().zip(&src[y * stride..(y + 1) * stride]) {
+            *s += u32::from(v);
+        }
+    }
+    for y in 0..h {
+        for (d, &s) in dst[y * stride..(y + 1) * stride].iter_mut().zip(&sum) {
+            *d = q(s);
+        }
+        if y + r + 1 < h {
+            for (s, &v) in sum.iter_mut().zip(&src[(y + r + 1) * stride..(y + r + 2) * stride]) {
+                *s += u32::from(v);
+            }
+        }
+        if y >= r {
+            for (s, &v) in sum.iter_mut().zip(&src[(y - r) * stride..(y - r + 1) * stride]) {
+                *s -= u32::from(v);
+            }
+        }
+    }
+}
+
+/// Premultiplied rgba → straight, in place: `c / (a / 255) + 0.5` truncated, exactly as tiny-skia
+/// rounds, through a per-alpha table; runs of one pixel (the graph ground) are converted once.
+fn demultiply(data: &mut [u8]) {
+    static TABLE: std::sync::LazyLock<Vec<[u8; 256]>> = std::sync::LazyLock::new(|| {
+        (0..=255u32)
+            .map(|a| {
+                std::array::from_fn(|c| {
+                    let a = f64::from(a) / 255.0;
+                    if a == 0.0 {
+                        0
+                    } else {
+                        ((c as f64 / a + 0.5) as u32).min(255) as u8
+                    }
+                })
+            })
+            .collect()
+    });
+    let table = &*TABLE;
+    let mut last = ([0u8; 4], [0u8; 4]);
+    for p in data.as_chunks_mut::<4>().0 {
+        if p[3] == 255 {
+            continue;
+        }
+        if *p == last.0 {
+            *p = last.1;
+            continue;
+        }
+        let t = &table[usize::from(p[3])];
+        let out = [t[usize::from(p[0])], t[usize::from(p[1])], t[usize::from(p[2])], p[3]];
+        last = (*p, out);
+        *p = out;
     }
 }
 
@@ -375,6 +434,17 @@ fn take_pixmap(buf: &mut RgbaImage, width: u32, height: u32) -> Option<Pixmap> {
     data.clear();
     data.resize(len, 0);
     Pixmap::from_vec(data, size)
+}
+
+/// The device px wholly inside a plot rect (rounded inward) and the image, so a clip to it never
+/// lets anything past the plot edge.
+fn device_rect(r: PlotRect, scale: f32, width: u32, height: u32) -> Option<IntRect> {
+    let s = f64::from(scale);
+    let x0 = (r.x * s).ceil().max(0.0);
+    let y0 = (r.y * s).ceil().max(0.0);
+    let x1 = ((r.x + r.w) * s).floor().min(f64::from(width));
+    let y1 = ((r.y + r.h) * s).floor().min(f64::from(height));
+    IntRect::from_ltrb(x0 as i32, y0 as i32, x1 as i32, y1 as i32)
 }
 
 // mask covering the plot rect in device px.
@@ -423,6 +493,10 @@ pub fn render_graph_into(
     if spec.show_grid && has_plot {
         draw_grid(&mut pm, &geo, over, palette, scale);
     }
+    // the plot clip in device px, as a rect for the glow and a mask for the strokes
+    let clip_rect = has_plot
+        .then(|| device_rect(drawn, scale, width_px, height_px))
+        .flatten();
     let clip = if has_plot {
         plot_mask(width_px, height_px, drawn, scale)
     } else {
@@ -445,7 +519,7 @@ pub fn render_graph_into(
         let glow_color = s.glow_color.unwrap_or(palette.series_glow[k]);
         // high contrast turns glow off.
         if !hc && let Some(glow) = glow_pass(s, spec.bloom, line_w) {
-            draw_glow(&mut pm, &path, glow_color, glow, scale, clip.as_ref());
+            draw_glow(&mut pm, &path, glow_color, glow, scale, clip_rect);
         }
         let mut stroke = Stroke {
             width: line_w,
@@ -568,20 +642,54 @@ fn glow_reach_px(g: GlowPass, scale: f32) -> f32 {
     reach + (g.dy * scale).abs() + 1.0
 }
 
-// blurred additive copy of the stroke on a layer cropped to the path bounds plus the blur reach
-fn draw_glow(pm: &mut Pixmap, path: &tiny_skia::Path, c: Rgba, g: GlowPass, scale: f32, clip: Option<&Mask>) {
+/// Factor the glow layer is reduced by per axis: the largest power of two (up to 4) that keeps the blur
+/// σ at least [`GLOW_MIN_SIGMA`] layer px, so the blurred glow upsamples smoothly.
+fn glow_reduction(sigma_px: f32) -> u32 {
+    [4, 2]
+        .into_iter()
+        .find(|&f| sigma_px / f as f32 >= GLOW_MIN_SIGMA)
+        .unwrap_or(1)
+}
+
+/// Smallest blur σ (layer px) of a reduced glow layer.
+const GLOW_MIN_SIGMA: f32 = 1.0;
+
+/// Blurred additive copy of the stroke.
+/// stroke width as given, composited with "plus" at the pass opacity.
+// the glow is low-frequency, so it is drawn on a layer reduced `glow_reduction` times per axis
+// (stroke width and σ scaled down alike, which matches a box-downsampled full-size stroke up to its
+// anti-aliasing) and composited back with a bilinear upscale: the same light within a few levels at a
+// fraction of the cost
+fn draw_glow(pm: &mut Pixmap, path: &tiny_skia::Path, c: Rgba, g: GlowPass, scale: f32, clip: Option<IntRect>) {
+    draw_glow_at(pm, path, c, g, scale, clip, glow_reduction(scale * g.sigma));
+}
+
+// the glow on a layer reduced `factor` times per axis, added inside `clip` (device px)
+fn draw_glow_at(
+    pm: &mut Pixmap,
+    path: &tiny_skia::Path,
+    c: Rgba,
+    g: GlowPass,
+    scale: f32,
+    clip: Option<IntRect>,
+    factor: u32,
+) {
     let sigma = scale * g.sigma;
+    let f = factor as f32;
     let b = path.bounds();
     let margin = scale * g.width / 2.0 + 3.0 * sigma + 1.0;
     let dy = g.dy * scale;
-    let left = (b.left() * scale - margin).floor().max(0.0);
-    let top = (b.top() * scale + dy - margin).floor().max(0.0);
-    let right = (b.right() * scale + margin).ceil().min(pm.width() as f32);
-    let bottom = (b.bottom() * scale + dy + margin).ceil().min(pm.height() as f32);
+    // the layer's corners on the reduced grid, so it lands on whole device px
+    let snap_down = |v: f32| ((v / f).floor() * f).max(0.0);
+    let snap_up = |v: f32, max: f32| ((v / f).ceil() * f).min((max / f).ceil() * f);
+    let left = snap_down(b.left() * scale - margin);
+    let top = snap_down(b.top() * scale + dy - margin);
+    let right = snap_up(b.right() * scale + margin, pm.width() as f32);
+    let bottom = snap_up(b.bottom() * scale + dy + margin, pm.height() as f32);
     if right <= left || bottom <= top {
         return;
     }
-    let Some(mut layer) = Pixmap::new((right - left) as u32, (bottom - top) as u32) else {
+    let Some(mut layer) = Pixmap::new(((right - left) / f) as u32, ((bottom - top) / f) as u32) else {
         return;
     };
     let stroke = Stroke {
@@ -590,22 +698,73 @@ fn draw_glow(pm: &mut Pixmap, path: &tiny_skia::Path, c: Rgba, g: GlowPass, scal
         line_join: LineJoin::Round,
         ..Stroke::default()
     };
-    let layer_ts = Transform::from_scale(scale, scale).post_translate(-left, dy - top);
+    let layer_ts = Transform::from_scale(scale / f, scale / f).post_translate(-left / f, (dy - top) / f);
     layer.stroke_path(path, &paint(c, BlendMode::SourceOver), &stroke, layer_ts, None);
-    blur(&mut layer, sigma);
-    let pp = PixmapPaint {
-        opacity: g.opacity,
-        blend_mode: BlendMode::Plus,
-        ..PixmapPaint::default()
+    blur(&mut layer, sigma / f);
+    add_upscaled(pm, &layer, (left as u32, top as u32), factor, g.opacity, clip);
+}
+
+/// Adds premultiplied `layer`, scaled up `factor` times bilinearly (pixel centres aligned) with its top
+/// left at `origin`, into `pm` at `opacity`, clamped ("plus" blend), inside `clip`.
+fn add_upscaled(pm: &mut Pixmap, layer: &Pixmap, origin: (u32, u32), factor: u32, opacity: f32, clip: Option<IntRect>) {
+    let (lw, lh) = (layer.width() as usize, layer.height() as usize);
+    if lw == 0 || lh == 0 {
+        return;
+    }
+    let f = factor.max(1) as usize;
+    let (pw, ph) = (pm.width() as usize, pm.height() as usize);
+    let (mut x0, mut y0) = (origin.0 as usize, origin.1 as usize);
+    let (mut x1, mut y1) = ((x0 + lw * f).min(pw), (y0 + lh * f).min(ph));
+    if let Some(c) = clip {
+        x0 = x0.max(c.x().max(0) as usize);
+        y0 = y0.max(c.y().max(0) as usize);
+        x1 = x1.min(c.right().max(0) as usize);
+        y1 = y1.min(c.bottom().max(0) as usize);
+    }
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let op = (opacity.clamp(0.0, 1.0) * 256.0).round() as u32;
+    // per destination column: the two layer columns and the weight of the right one (of 256)
+    let tap = |d: usize, n: usize| {
+        let s = (d as f32 + 0.5) / f as f32 - 0.5;
+        let i = s.floor().max(0.0) as usize;
+        let w = ((s - s.floor()) * 256.0).round() as u32;
+        let (a, b) = (i.min(n - 1), (i + 1).min(n - 1));
+        if s < 0.0 { (0, 0, 0) } else { (a, b, w) }
     };
-    pm.draw_pixmap(
-        left as i32,
-        top as i32,
-        layer.as_ref(),
-        &pp,
-        Transform::identity(),
-        clip,
-    );
+    let cols: Vec<(usize, usize, u32)> = (x0..x1).map(|x| tap(x - origin.0 as usize, lw)).collect();
+    let src: Vec<u32> = layer
+        .data()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|p| u32::from_le_bytes(*p))
+        .collect();
+    // layer rows that are all zero add nothing
+    let empty: Vec<bool> = src.chunks_exact(lw).map(|r| r.iter().all(|&p| p == 0)).collect();
+    let dst = pm.data_mut();
+    for y in y0..y1 {
+        let (ya, yb, wy) = tap(y - origin.1 as usize, lh);
+        if empty[ya] && empty[yb] {
+            continue;
+        }
+        let (ra, rb) = (&src[ya * lw..(ya + 1) * lw], &src[yb * lw..(yb + 1) * lw]);
+        let out = &mut dst[(y * pw + x0) * 4..(y * pw + x1) * 4];
+        for (d, &(a, b, wx)) in out.as_chunks_mut::<4>().0.iter_mut().zip(&cols) {
+            let (p00, p01, p10, p11) = (ra[a], ra[b], rb[a], rb[b]);
+            if p00 | p01 | p10 | p11 == 0 {
+                continue;
+            }
+            for (c, dc) in d.iter_mut().enumerate() {
+                let v = |p: u32| (p >> (8 * c)) & 0xff;
+                let top = v(p00) * (256 - wx) + v(p01) * wx;
+                let bot = v(p10) * (256 - wx) + v(p11) * wx;
+                let s = (top * (256 - wy) + bot * wy) >> 16;
+                *dc = (u32::from(*dc) + ((s * op + 128) >> 8)).min(255) as u8;
+            }
+        }
+    }
 }
 
 fn draw_marker(pm: &mut Pixmap, x: f32, y: f32, palette: &Palette, ts: Transform, clip: Option<&Mask>) {
@@ -708,24 +867,59 @@ fn draw_grid(pm: &mut Pixmap, geo: &GraphGeometry, overscan: f64, palette: &Pale
             } else {
                 (snap(x), palette.grid.with_alpha(alpha), &stroke)
             };
-            if let Some(p) = line_path(xs, top, xs, bottom) {
-                pm.stroke_path(&p, &paint(c, BlendMode::SourceOver), st, Transform::identity(), None);
-            }
+            fill_line(pm, (xs, top, xs, bottom), st.width, c);
         }
     }
     let mut y = plot.y;
     while y <= plot.y + plot.h {
         let ys = snap(y);
-        if let Some(p) = line_path(left, ys, right, ys) {
-            pm.stroke_path(
-                &p,
-                &paint(palette.grid, BlendMode::SourceOver),
-                &stroke,
-                Transform::identity(),
-                None,
-            );
-        }
+        fill_line(pm, (left, ys, right, ys), stroke.width, palette.grid);
         y += 18.0;
+    }
+}
+
+/// An axis-aligned butt-capped line `width` px wide, device px: the rectangle its stroke covers,
+/// blended directly (source over, one premultiplied colour), with partial coverage at its edges.
+fn fill_line(pm: &mut Pixmap, (x0, y0, x1, y1): (f32, f32, f32, f32), width: f32, c: Rgba) {
+    let h = width / 2.0;
+    let (l, t, r, b) = if x0 == x1 {
+        (x0 - h, y0.min(y1), x0 + h, y0.max(y1))
+    } else {
+        (x0.min(x1), y0 - h, x0.max(x1), y0 + h)
+    };
+    fill_rect_cov(pm, (l, t, r, b), c);
+}
+
+/// Source-over fill of the rect `[l, r) × [t, b)` (device px, fractional) in `c`, each pixel weighted
+/// by how much of it the rect covers.
+fn fill_rect_cov(pm: &mut Pixmap, (l, t, r, b): (f32, f32, f32, f32), c: Rgba) {
+    let (pw, ph) = (pm.width() as f32, pm.height() as f32);
+    let (l, t, r, b) = (l.max(0.0), t.max(0.0), r.min(pw), b.min(ph));
+    if !(l < r && t < b) {
+        return;
+    }
+    let [cr, cg, cb, ca] = c.to_rgba8();
+    let cover = |lo: f32, hi: f32, i: f32| (hi.min(i + 1.0) - lo.max(i)).clamp(0.0, 1.0);
+    let (xs, xe) = (l.floor() as usize, r.ceil() as usize);
+    let (ys, ye) = (t.floor() as usize, b.ceil() as usize);
+    let xcov: Vec<f32> = (xs..xe).map(|x| cover(l, r, x as f32)).collect();
+    let stride = pm.width() as usize * 4;
+    let data = pm.data_mut();
+    for y in ys..ye {
+        let yc = cover(t, b, y as f32);
+        for (k, &xc) in xcov.iter().enumerate() {
+            // premultiplied source at this coverage, over the premultiplied destination
+            let a = f32::from(ca) / 255.0 * xc * yc;
+            if a <= 0.0 {
+                continue;
+            }
+            let i = y * stride + (xs + k) * 4;
+            let inv = 1.0 - a;
+            let px = &mut data[i..i + 4];
+            for (d, s) in px.iter_mut().zip([cr, cg, cb, 255]) {
+                *d = (f32::from(s) * a + f32::from(*d) * inv + 0.5).min(255.0) as u8;
+            }
+        }
     }
 }
 
@@ -1031,6 +1225,161 @@ pub fn apply_scanlines(img: &mut RgbaImage, factor: f32, phase: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The glow of `path` composited over a black pixmap, through the real (reduced) path or at full
+    /// resolution (factor 1).
+    fn glow_only(path: &tiny_skia::Path, g: GlowPass, scale: f32, w: u32, h: u32, exact: bool) -> Pixmap {
+        let mut pm = Pixmap::new(w, h).unwrap();
+        pm.fill(tiny_skia::Color::BLACK);
+        let c = Palette::phosphor().series_glow[0];
+        if exact {
+            draw_glow_at(&mut pm, path, c, g, scale, None, 1);
+        } else {
+            draw_glow(&mut pm, path, c, g, scale, None);
+        }
+        pm
+    }
+
+    #[test]
+    fn demultiply_matches_tiny_skia() {
+        let mut pm = Pixmap::new(256, 256).unwrap();
+        for (i, p) in pm.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let (a, c) = ((i / 256) as u8, (i % 256) as u8);
+            let c = c.min(a);
+            *p = [c, c / 2, a - c, a];
+        }
+        let want = pm.clone().take_demultiplied();
+        let mut got = pm.take();
+        demultiply(&mut got);
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn reduced_glow_matches_the_full_resolution_glow() {
+        // the glow at the default bloom, across scales and a
+        // steep, a flat and a compressed line
+        let (points, shown) = big_graph_points();
+        for scale in [1.0f32, 1.5, 2.0] {
+            let (w, h) = ((400.0 * scale) as u32, (160.0 * scale) as u32);
+            let mut spec = big_spec(&points, shown);
+            spec.overscan = 0.0;
+            let geo = spec.geometry(w, h, scale);
+            let built = build_series_path(&points, AxisRange::PERCENT, &geo);
+            let path = to_skia_path(&built.cmds).unwrap();
+            for line_w in [1.0f32, 2.0] {
+                let g = glow_pass(&spec.series[0], spec.bloom, line_w).unwrap();
+                assert!(
+                    glow_reduction(scale * g.sigma) > 1,
+                    "scale {scale}: the glow is reduced"
+                );
+                let got = glow_only(&path, g, scale, w, h, false);
+                let want = glow_only(&path, g, scale, w, h, true);
+                let n = (w * h) as usize;
+                let bad = got
+                    .data()
+                    .chunks(4)
+                    .zip(want.data().chunks(4))
+                    .filter(|(a, b)| a.iter().zip(b.iter()).any(|(x, y)| x.abs_diff(*y) > 6))
+                    .count();
+                let worst = got
+                    .data()
+                    .iter()
+                    .zip(want.data())
+                    .map(|(a, b)| a.abs_diff(*b))
+                    .max()
+                    .unwrap();
+                assert!(
+                    bad * 100 <= n,
+                    "scale {scale} w {line_w}: {bad} of {n} px differ by > 6 (worst {worst})"
+                );
+            }
+        }
+    }
+
+    /// The Performance page's main CPU graph at a 1400×900 window: 1136×765 px plus a 20 px overscan,
+    /// m = 15, a sample every 16 px, glow at the default bloom.
+    fn big_graph_points() -> (VecDeque<HistPoint>, u64) {
+        let shown = 1000 * 500_000_000;
+        let points = (0..=shown / 500_000_000 + 1)
+            .map(|k| HistPoint::value(k * 500_000_000, 50.0 + 30.0 * (k as f64 * 0.7).sin()))
+            .collect();
+        (points, shown)
+    }
+
+    fn big_spec(points: &VecDeque<HistPoint>, shown: u64) -> GraphSpec<'_> {
+        let mut spec = GraphSpec::new(shown, 500_000_000 / 16);
+        spec.multiplier = 15;
+        spec.overscan = 20.0;
+        spec.series = vec![SeriesSpec::new(points, AxisRange::PERCENT)];
+        spec
+    }
+
+    #[test]
+    #[ignore = "timing; run with --release -- --ignored --nocapture --test-threads 1"]
+    fn time_big_graph_raster() {
+        const RUNS: usize = 40;
+        let pal = Palette::phosphor();
+        let (points, shown) = big_graph_points();
+        let spec = big_spec(&points, shown);
+        let (w, h, scale) = (1156u32, 765u32, 1.0f32);
+        let best = |f: &mut dyn FnMut()| {
+            (0..RUNS)
+                .map(|_| {
+                    let t = std::time::Instant::now();
+                    f();
+                    t.elapsed()
+                })
+                .min()
+                .unwrap()
+        };
+        let mut out = RgbaImage::default();
+        let total = best(&mut || render_graph_into(&mut out, &spec, &pal, w, h, scale));
+        let geo = spec.geometry(w, h, scale);
+        let line_geo = GraphGeometry {
+            plot: spec.line_rect(w, h, scale, false),
+            ..geo
+        };
+        let path_build = best(&mut || {
+            let built = build_series_path(&points, AxisRange::PERCENT, &line_geo);
+            std::hint::black_box(to_skia_path(&built.cmds));
+        });
+        let built = build_series_path(&points, AxisRange::PERCENT, &line_geo);
+        let path = to_skia_path(&built.cmds).unwrap();
+        let mut pm = Pixmap::new(w, h).unwrap();
+        let fill = best(&mut || pm.fill(color(pal.graph_bg.with_alpha(GROUND_ALPHA))));
+        let grid = best(&mut || draw_grid(&mut pm, &geo, 20.0, &pal, scale));
+        let drawn = PlotRect::new(geo.plot.x, geo.plot.y, geo.plot.w + 20.0, geo.plot.h);
+        let clip = plot_mask(w, h, drawn, scale);
+        let mask = best(&mut || {
+            std::hint::black_box(plot_mask(w, h, drawn, scale));
+        });
+        let g = glow_pass(&spec.series[0], spec.bloom, 1.0).unwrap();
+        let cr = device_rect(drawn, scale, w, h);
+        let glow = best(&mut || draw_glow(&mut pm, &path, pal.series_glow[0], g, scale, cr));
+        let stroke = Stroke {
+            width: 1.0,
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Stroke::default()
+        };
+        let line = best(&mut || {
+            pm.stroke_path(
+                &path,
+                &paint(pal.series[0], BlendMode::SourceOver),
+                &stroke,
+                Transform::identity(),
+                clip.as_ref(),
+            )
+        });
+        let store = best(&mut || {
+            let mut img = RgbaImage::default();
+            img.store(pm.clone());
+        });
+        eprintln!(
+            "RASTER total {total:?}: path build {path_build:?}, ground fill {fill:?}, grid {grid:?}, \
+             clip mask {mask:?}, glow {glow:?}, line stroke {line:?}, store (clone+demultiply) {store:?}"
+        );
+    }
 
     const NPP: u64 = 1_000_000;
 

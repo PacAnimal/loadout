@@ -465,6 +465,7 @@ pub fn source_columns(slot: &ImageSlot, img: &RgbaImage, scroll: Option<&Scroll>
 
 /// Pixel of `img` at fractional column `sx` of row `y`: the two neighbouring columns mixed linearly
 /// (in premultiplied alpha, so a transparent neighbour adds no colour). `None` outside the image.
+#[cfg(test)]
 pub fn sample_column(img: &RgbaImage, sx: f32, y: u32) -> Option<[u8; 4]> {
     if !(sx.is_finite() && sx >= 0.0) {
         return None;
@@ -489,11 +490,208 @@ pub fn sample_column(img: &RgbaImage, sx: f32, y: u32) -> Option<[u8; 4]> {
 struct Cached {
     hash: u64,
     image: RgbaImage,
+    /// `image` as packed pixels, what the warp reads
+    px: Vec<u32>,
     scroll: Option<Scroll>,
+    /// source columns of the image last shown, and their map
+    shown: Option<(Vec<f32>, ColumnMap)>,
 }
 
+/// Where each destination column of a warp reads: source column `x0` and the 8-bit weight of `x0 + 1`
+/// (0 = exactly `x0`). Built once per clock step from [`source_columns`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ColumnMap {
+    pub x0: Vec<u32>,
+    pub w1: Vec<u8>,
+    /// runs of destination columns `[start, end)` that read consecutive source columns at one weight
+    /// (the linear part of the time map): a whole-column run is a copy
+    pub runs: Vec<(u32, u32)>,
+}
+
+impl ColumnMap {
+    /// Columns past the image (or not finite) read as transparent: `x0 == u32::MAX`.
+    pub fn new(src: &[f32], width: u32) -> Self {
+        let mut x0 = Vec::with_capacity(src.len());
+        let mut w1 = Vec::with_capacity(src.len());
+        for &sx in src {
+            if !(sx.is_finite() && sx >= 0.0) || sx.floor() as u32 >= width {
+                x0.push(u32::MAX);
+                w1.push(0);
+                continue;
+            }
+            let i = sx.floor();
+            let mut w = ((sx - i) * 256.0).round() as u32;
+            let mut base = i as u32;
+            // a weight that rounds to a whole column reads that column
+            if w >= 256 {
+                w = 0;
+                base += 1;
+            }
+            if w > 0 && base + 1 >= width {
+                w = 0;
+            }
+            if base >= width {
+                x0.push(u32::MAX);
+                w1.push(0);
+                continue;
+            }
+            x0.push(base);
+            w1.push(w.min(255) as u8);
+        }
+        let runs = Self::find_runs(&x0, &w1);
+        Self { x0, w1, runs }
+    }
+
+    // stretches of at least 16 columns whose source steps by one column at a constant weight
+    fn find_runs(x0: &[u32], w1: &[u8]) -> Vec<(u32, u32)> {
+        let mut runs = Vec::new();
+        let mut start = 0;
+        for x in 1..=x0.len() {
+            let continues = x < x0.len()
+                && x0[x] != u32::MAX
+                && x0[x - 1] != u32::MAX
+                && x0[x] == x0[x - 1] + 1
+                && w1[x] == w1[x - 1];
+            if !continues {
+                if x - start >= 16 {
+                    runs.push((start as u32, x as u32));
+                }
+                start = x;
+            }
+        }
+        runs
+    }
+
+    pub fn width(&self) -> u32 {
+        self.x0.len() as u32
+    }
+}
+
+/// rgba bytes as packed little-endian pixels (`a << 24 | b << 16 | g << 8 | r`), what a warp reads.
+pub fn pack_pixels(img: &RgbaImage) -> Vec<u32> {
+    img.data
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|p| u32::from_le_bytes(*p))
+        .collect()
+}
+
+/// Packed pixel `a` blended toward `b` by `w`/256 in straight alpha, as [`sample_column`] does: where
+/// both alphas match (the whole graph ground) the colours mix directly, two channels per multiply;
+/// elsewhere (stroke edges) colours are weighted by alpha.
+#[inline]
+fn blend_packed(a: u32, b: u32, w: u32) -> u32 {
+    if w == 0 || a == b {
+        return a;
+    }
+    let (aa, ab) = (a >> 24, b >> 24);
+    if aa == ab {
+        let wa = 256 - w;
+        let rb = (((a & 0x00ff_00ff) * wa + (b & 0x00ff_00ff) * w + 0x0080_0080) >> 8) & 0x00ff_00ff;
+        let g = ((((a >> 8) & 0xff) * wa + ((b >> 8) & 0xff) * w + 128) >> 8) & 0xff;
+        return (aa << 24) | (g << 8) | rb;
+    }
+    let (wa, wb) = (aa * (256 - w), ab * w);
+    let sum = wa + wb;
+    if sum == 0 {
+        return 0;
+    }
+    let ch = |s: u32| (((a >> s) & 0xff) * wa + ((b >> s) & 0xff) * wb + sum / 2) / sum;
+    ch(0) | (ch(8) << 8) | (ch(16) << 16) | (((sum + 128) >> 8).min(255) << 24)
+}
+
+/// Packed pixels of a `width`-wide raster warped by `map` into rgba bytes `out` (resized), row-major.
+/// Returns whether every pixel is opaque (send as rgb).
+pub fn warp_packed_into(px: &[u32], width: u32, map: &ColumnMap, out: &mut Vec<u8>) -> bool {
+    let w = map.x0.len();
+    let rows = if width == 0 { 0 } else { px.len() / width as usize };
+    out.resize(w * rows * 4, 0);
+    let mut alpha = 0xffu32;
+    let mut prev: Option<&[u32]> = None;
+    for (y, row) in px.chunks_exact(width.max(1) as usize).enumerate() {
+        // most rows of a graph (ground, horizontal grid) repeat the one above: copy its warp
+        if prev == Some(row) {
+            out.copy_within((y - 1) * w * 4..y * w * 4, y * w * 4);
+            continue;
+        }
+        prev = Some(row);
+        let dst = &mut out[y * w * 4..(y + 1) * w * 4];
+        alpha &= warp_row(row, map, dst.as_chunks_mut::<4>().0);
+    }
+    alpha == 0xff
+}
+
+/// One row warped by `map` into `dst`; returns the AND of the alphas written.
+fn warp_row(row: &[u32], map: &ColumnMap, dst: &mut [[u8; 4]]) -> u32 {
+    let mut alpha = 0xffu32;
+    let mut x = 0usize;
+    let columns = |dst: &mut [[u8; 4]], from: usize, to: usize, alpha: &mut u32| {
+        for ((d, &x0), &w1) in dst[from..to].iter_mut().zip(&map.x0[from..to]).zip(&map.w1[from..to]) {
+            let p = match x0 {
+                u32::MAX => 0,
+                _ => {
+                    let i = x0 as usize;
+                    blend_packed(row[i], if w1 == 0 { 0 } else { row[i + 1] }, u32::from(w1))
+                }
+            };
+            *alpha &= p >> 24;
+            *d = p.to_le_bytes();
+        }
+    };
+    for &(start, end) in &map.runs {
+        let (start, end) = (start as usize, end as usize);
+        columns(dst, x, start, &mut alpha);
+        let s0 = map.x0[start] as usize;
+        let src = &row[s0..s0 + (end - start)];
+        let w1 = u32::from(map.w1[start]);
+        if w1 == 0 {
+            for (d, &p) in dst[start..end].iter_mut().zip(src) {
+                alpha &= p >> 24;
+                *d = p.to_le_bytes();
+            }
+        } else {
+            let next = &row[s0 + 1..s0 + 1 + (end - start)];
+            for ((d, &a), &b) in dst[start..end].iter_mut().zip(src).zip(next) {
+                let p = blend_packed(a, b, w1);
+                alpha &= p >> 24;
+                *d = p.to_le_bytes();
+            }
+        }
+        x = end;
+    }
+    columns(dst, x, dst.len(), &mut alpha);
+    alpha
+}
+
+/// The warp of a whole straight-rgba `img` by `map`, as an image.
+#[cfg(test)]
+pub fn warp_fast(img: &RgbaImage, map: &ColumnMap) -> RgbaImage {
+    let mut data = Vec::new();
+    warp_packed_into(&pack_pixels(img), img.width, map, &mut data);
+    RgbaImage {
+        width: map.width(),
+        height: img.height,
+        data,
+    }
+}
+
+/// Largest distance (px) any column's source moved between two warps of the same raster; infinite
+/// when they differ in width.
+pub fn max_source_move(a: &[f32], b: &[f32]) -> f32 {
+    if a.len() != b.len() {
+        return f32::INFINITY;
+    }
+    a.iter().zip(b).map(|(p, q)| (p - q).abs()).fold(0.0, f32::max)
+}
+
+/// A step whose sources all moved less than this since the last shown image is not shown: the
+/// difference is not visible (the clock may tick twice per pixel step
+pub const MIN_VISIBLE_MOVE_PX: f32 = 0.25;
+
 /// `img` resampled so column x shows source column `src[x]` ([`source_columns`]): what both front
-/// ends show of a graph between rasters.
+/// ends show of a graph between rasters. The float reference for [`warp_packed_into`].
+#[cfg(test)]
 pub fn warp_image(img: &RgbaImage, src: &[f32]) -> RgbaImage {
     let (w, h) = (src.len() as u32, img.height);
     let mut data = vec![0; w as usize * h as usize * 4];
@@ -512,19 +710,119 @@ pub fn warp_image(img: &RgbaImage, src: &[f32]) -> RgbaImage {
     }
 }
 
-/// One slot image ready to draw: the slot's cell rect, the raster and the source x of every
-/// destination column ([`source_columns`]).
+/// One slot image ready to draw: the slot's cell rect, the raster as packed pixels
+/// ([`pack_pixels`]) and where each destination column reads it ([`ColumnMap`]).
 #[derive(Clone, Copy, Debug)]
 pub struct SlotImage<'a> {
     pub area: Rect,
-    pub image: &'a RgbaImage,
-    pub src: &'a [f32],
+    /// raster width in px; `px.len() / width` rows
+    pub width: u32,
+    pub px: &'a [u32],
+    pub map: &'a ColumnMap,
 }
 
 impl SlotImage<'_> {
-    /// Pixel at device (x, y) from the slot's left top edge; `None` where nothing is shown.
+    pub fn height(&self) -> u32 {
+        if self.width == 0 {
+            0
+        } else {
+            (self.px.len() / self.width as usize) as u32
+        }
+    }
+
+    /// Straight rgba at device (x, y) from the slot's left top edge; `None` where nothing is shown.
     pub fn sample(&self, x: u32, y: u32) -> Option<[u8; 4]> {
-        sample_column(self.image, *self.src.get(x as usize)?, y)
+        let x0 = *self.map.x0.get(x as usize)?;
+        if x0 == u32::MAX || y >= self.height() {
+            return None;
+        }
+        let row = &self.px[y as usize * self.width as usize..(y as usize + 1) * self.width as usize];
+        let w1 = u32::from(self.map.w1[x as usize]);
+        let b = if w1 == 0 { 0 } else { row[x0 as usize + 1] };
+        Some(blend_packed(row[x0 as usize], b, w1).to_le_bytes())
+    }
+
+    /// Draws the image over `canvas` (`0x00RRGGBB`, `stride` px per row) with its top left at `origin`
+    /// device px, alpha over what is there; at most `cols` × `rows` px, clipped to the canvas.
+    pub fn draw_over(&self, canvas: &mut [u32], stride: usize, origin: (i64, i64), (cols, rows): (u32, u32)) {
+        let rows = rows.min(self.height()) as usize;
+        let width = self.width as usize;
+        let skip = (-origin.0).max(0) as usize;
+        let x_start = origin.0.max(0) as usize;
+        if x_start >= stride {
+            return;
+        }
+        let n = (cols as usize)
+            .min(self.map.x0.len())
+            .saturating_sub(skip)
+            .min(stride - x_start);
+        let mut prev: Option<&[u32]> = None;
+        let mut warped = vec![[0u8; 4]; self.map.x0.len()];
+        for y in 0..rows {
+            let cy = origin.1 + y as i64;
+            if cy < 0 {
+                continue;
+            }
+            let base = cy as usize * stride + x_start;
+            let Some(dst) = canvas.get_mut(base..base + n) else {
+                break;
+            };
+            let row = &self.px[y * width..(y + 1) * width];
+            // the warped row, reused while rows repeat (ground, horizontal grid)
+            if prev != Some(row) {
+                prev = Some(row);
+                warp_row(row, self.map, warped.as_mut_slice());
+            }
+            for (d, p) in dst.iter_mut().zip(&warped[skip..skip + n]) {
+                *d = over(*d, u32::from_le_bytes(*p));
+            }
+        }
+    }
+}
+
+/// Straight packed pixel `p` alpha over canvas pixel `d` (`0x00RRGGBB`), two channels per multiply,
+/// branch-free so it vectorises; exact for opaque and transparent `p`, within 1 elsewhere.
+#[inline]
+fn over(d: u32, p: u32) -> u32 {
+    let a = p >> 24;
+    // weights out of 256: a + (a >> 7) maps 255 to 256 so an opaque pixel replaces exactly
+    let wa = a + (a >> 7);
+    let wd = 256 - wa;
+    // canvas red/blue into the pixel's order (red low, blue at bit 16)
+    let d_rb = ((d >> 16) & 0xff) | ((d & 0xff) << 16);
+    let rb = (((p & 0x00ff_00ff) * wa + d_rb * wd + 0x0080_0080) >> 8) & 0x00ff_00ff;
+    let g = ((((p >> 8) & 0xff) * wa + ((d >> 8) & 0xff) * wd + 0x80) >> 8) & 0xff;
+    ((rb & 0xff) << 16) | (g << 8) | (rb >> 16)
+}
+
+/// A straight image and its source columns as an owned [`SlotImage`] source, for tests.
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub struct OwnedSlotImage {
+    pub area: Rect,
+    pub width: u32,
+    pub px: Vec<u32>,
+    pub map: ColumnMap,
+}
+
+#[cfg(test)]
+impl OwnedSlotImage {
+    pub fn new(area: Rect, image: &RgbaImage, src: &[f32]) -> Self {
+        Self {
+            area,
+            width: image.width,
+            px: pack_pixels(image),
+            map: ColumnMap::new(src, image.width),
+        }
+    }
+
+    pub fn as_slot(&self) -> SlotImage<'_> {
+        SlotImage {
+            area: self.area,
+            width: self.width,
+            px: &self.px,
+            map: &self.map,
+        }
     }
 }
 
@@ -533,7 +831,8 @@ impl SlotImage<'_> {
 #[derive(Debug, Default)]
 pub struct Rasters {
     cache: HashMap<String, Cached>,
-    columns: Vec<(Rect, String, Vec<f32>)>,
+    /// slots of the last sync, in order, and whether each showed a new image
+    order: Vec<(Rect, String, bool)>,
 }
 
 impl Rasters {
@@ -541,12 +840,14 @@ impl Rasters {
         Self::default()
     }
 
-    /// Brings the cache in line with `slots` at `cell` device px per cell.
-    pub fn sync(&mut self, slots: &Slots, theme: &Theme, cell: (u16, u16)) {
-        self.columns.clear();
+    /// Brings the cache in line with `slots` at `cell` device px per cell. A graph keeps the image it
+    /// showed until some column's source moved by [`MIN_VISIBLE_MOVE_PX`]; returns whether anything
+    /// shown changed (a new raster, a visible move, a slot added or gone).
+    pub fn sync(&mut self, slots: &Slots, theme: &Theme, cell: (u16, u16)) -> bool {
+        let before: Vec<(Rect, String)> = self.order.drain(..).map(|(a, k, _)| (a, k)).collect();
         if !slots.images {
             self.cache.clear();
-            return;
+            return !before.is_empty();
         }
         let th = theme_hash(theme);
         let scale = slots.scale();
@@ -561,24 +862,47 @@ impl Rasters {
                 .is_some_and(|c| c.hash == hash && scroll_covers(c.scroll.as_ref(), slot, scale));
             if !fresh {
                 let (image, scroll) = rasterize_slot(slot, theme, px, scale);
-                self.cache.insert(slot.key.clone(), Cached { hash, image, scroll });
+                let px = pack_pixels(&image);
+                self.cache.insert(
+                    slot.key.clone(),
+                    Cached {
+                        hash,
+                        image,
+                        px,
+                        scroll,
+                        shown: None,
+                    },
+                );
             }
-            if let Some(c) = self.cache.get(&slot.key) {
+            if let Some(c) = self.cache.get_mut(&slot.key) {
                 let src = source_columns(slot, &c.image, c.scroll.as_ref(), scale);
-                self.columns.push((slot.area, slot.key.clone(), src));
+                let moved = c
+                    .shown
+                    .as_ref()
+                    .is_none_or(|(old, _)| max_source_move(old, &src) >= MIN_VISIBLE_MOVE_PX);
+                if moved {
+                    let map = ColumnMap::new(&src, c.image.width);
+                    c.shown = Some((src, map));
+                }
+                self.order.push((slot.area, slot.key.clone(), moved));
             }
         }
+        let now: Vec<(Rect, String)> = self.order.iter().map(|(a, k, _)| (*a, k.clone())).collect();
+        now != before || self.order.iter().any(|(_, _, moved)| *moved)
     }
 
     /// Images of the last [`Rasters::sync`], in slot order.
     pub fn images(&self) -> Vec<SlotImage<'_>> {
-        self.columns
+        self.order
             .iter()
-            .filter_map(|(area, key, src)| {
-                self.cache.get(key).map(|c| SlotImage {
+            .filter_map(|(area, key, _)| {
+                let c = self.cache.get(key)?;
+                let (_, map) = c.shown.as_ref()?;
+                Some(SlotImage {
                     area: *area,
-                    image: &c.image,
-                    src,
+                    width: c.image.width,
+                    px: &c.px,
+                    map,
                 })
             })
             .collect()
@@ -587,10 +911,78 @@ impl Rasters {
 
 /// Most shared-memory objects of one image the terminal may have unread: warped uploads pause there.
 pub const MAX_SHM_BACKLOG: usize = 2;
+/// How long uploads of one image may stay paused on its backlog before the unread objects are given
+/// up and the current image is sent: an object the terminal refused without opening is never read, and
+/// nothing newer would arrive to prove it skipped.
+pub const SHM_STALL: Duration = Duration::from_millis(500);
 
-/// The warped image of a graph raster at the clock of `slot`.
-fn warped_image(slot: &ImageSlot, raster: &RgbaImage, sc: &Scroll, scale: f32) -> RgbaImage {
-    warp_image(raster, &source_columns(slot, raster, Some(sc), scale))
+/// The shared-memory backlog of one warped graph, as [`shm_backlog`] finds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Backlog {
+    /// room for another object
+    Free,
+    /// full for less than [`SHM_STALL`]: uploads wait
+    Wait,
+    /// full for [`SHM_STALL`]: every unread object was unlinked, the newest included, so the current
+    /// image must be sent now (whether or not the clock moved) or the graph would stay blank
+    Abandoned,
+}
+
+/// The backlog of graph `key` (image `id`) at `now`. Full since `stalled[key]` for [`SHM_STALL`], it is
+/// abandoned: the objects of one id never exceed the bound and a graph can never stall for good. Only
+/// for a graph that sends its current image right after an `Abandoned` answer.
+fn shm_backlog(
+    manager: &mut ImageManager,
+    stalled: &mut HashMap<String, Instant>,
+    key: &str,
+    id: u32,
+    now: Instant,
+) -> Backlog {
+    if manager.outstanding_shm(id) < MAX_SHM_BACKLOG {
+        stalled.remove(key);
+        return Backlog::Free;
+    }
+    let since = *stalled.entry(key.to_string()).or_insert(now);
+    if now.saturating_duration_since(since) < SHM_STALL {
+        return Backlog::Wait;
+    }
+    manager.abandon_shm(id);
+    stalled.remove(key);
+    Backlog::Abandoned
+}
+
+/// A graph raster kept to warp each clock step: packed pixels, the source columns of the image last
+/// sent (`None`: none yet) and a buffer the warp writes into.
+#[derive(Debug)]
+struct Warp {
+    width: u32,
+    px: Vec<u32>,
+    shown: Option<Vec<f32>>,
+    buf: Vec<u8>,
+}
+
+impl Warp {
+    fn new(raster: &RgbaImage) -> Self {
+        Self {
+            width: raster.width,
+            px: pack_pixels(raster),
+            shown: None,
+            buf: Vec::new(),
+        }
+    }
+
+    /// The image at source columns `src`, warped into the buffer; whether it is opaque.
+    fn warp(&mut self, src: &[f32]) -> bool {
+        warp_packed_into(&self.px, self.width, &ColumnMap::new(src, self.width), &mut self.buf)
+    }
+
+    fn height(&self) -> u32 {
+        if self.width == 0 {
+            0
+        } else {
+            (self.px.len() / self.width as usize) as u32
+        }
+    }
 }
 
 /// A direct upload per clock step waits this many times the last one's encode and write time.
@@ -630,26 +1022,31 @@ impl DirectBudget {
     }
 }
 
-/// Sends warped image `img` as image `id`: over shared memory when `shm`, else (or when that fails)
-/// direct if `direct_ok`. `None` when nothing went out.
+/// Warps `warp` to source columns `src` and sends it as image `id`: over shared memory when `shm`, else
+/// (or when that fails) direct if `direct_ok`. `None` when nothing went out; on success the columns
+/// are the ones shown.
 fn send_warped(
     manager: &mut ImageManager,
     budget: &mut DirectBudget,
     id: u32,
-    img: &RgbaImage,
-    shm: bool,
-    direct_ok: bool,
+    warp: &mut Warp,
+    src: Vec<f32>,
+    (shm, direct_ok): (bool, bool),
 ) -> Option<String> {
-    let format = if img.is_opaque() { Format::Rgb } else { Format::Rgba };
-    if shm && let Ok(esc) = manager.upload_shm(id, img.width, img.height, &img.data, format, None) {
-        return Some(esc);
-    }
-    if !direct_ok {
-        return None;
-    }
-    budget.sent = true;
-    budget.last = budget.now;
-    Some(manager.upload_direct(id, img.width, img.height, &img.data, format, None))
+    let opaque = warp.warp(&src);
+    let (w, h) = (src.len() as u32, warp.height());
+    let format = if opaque { Format::Rgb } else { Format::Rgba };
+    let esc = match shm.then(|| manager.upload_shm(id, w, h, &warp.buf, format, None)) {
+        Some(Ok(esc)) => esc,
+        _ if direct_ok => {
+            budget.sent = true;
+            budget.last = budget.now;
+            manager.upload_direct(id, w, h, &warp.buf, format, None)
+        }
+        _ => return None,
+    };
+    warp.shown = Some(src);
+    Some(esc)
 }
 
 /// Placement 1 of an image covering `area` exactly.
@@ -670,11 +1067,13 @@ pub struct Gfx {
     manager: ImageManager,
     placed: HashMap<String, Placed>,
     scroll: HashMap<String, Scroll>,
-    /// graph rasters kept to warp each clock step, with the steps last uploaded (`u32::MAX`: none yet)
-    warp: HashMap<String, (RgbaImage, u32)>,
+    /// graph rasters kept to warp each clock step
+    warp: HashMap<String, Warp>,
     /// warped graphs whose shown image trails the clock: uploads paused for a shared-memory backlog
     /// or the direct rate limit
     behind: HashSet<String>,
+    /// when each graph's shared-memory backlog filled ([`SHM_STALL`])
+    stalled: HashMap<String, Instant>,
     direct: DirectBudget,
     replace_all: bool,
     theme_hash: u64,
@@ -688,6 +1087,7 @@ impl Gfx {
             scroll: HashMap::new(),
             warp: HashMap::new(),
             behind: HashSet::new(),
+            stalled: HashMap::new(),
             direct: DirectBudget::default(),
             replace_all: false,
             theme_hash: 0,
@@ -699,11 +1099,24 @@ impl Gfx {
         self.replace_all = true;
     }
 
-    /// The image last uploaded for a warped graph, rebuilt from its raster.
+    /// Clock steps of the image last shown for a graph: the source shift of its rightmost (1:1) column.
     #[cfg(test)]
-    fn warped(&self, key: &str, slot: &ImageSlot, scale: f32) -> Option<RgbaImage> {
-        let (raster, _) = self.warp.get(key)?;
-        Some(warped_image(slot, raster, self.scroll.get(key)?, scale))
+    fn shown_steps(&self, key: &str) -> Option<f32> {
+        let src = self.warp.get(key)?.shown.as_ref()?;
+        let x = src.len().checked_sub(1)?;
+        Some((src[x] - x as f32).round())
+    }
+
+    /// The image last uploaded for a warped graph.
+    #[cfg(test)]
+    fn warped(&self, key: &str, _slot: &ImageSlot, _scale: f32) -> Option<RgbaImage> {
+        let w = self.warp.get(key)?;
+        let width = w.shown.as_ref()?.len() as u32;
+        Some(RgbaImage {
+            width,
+            height: w.height(),
+            data: w.buf.clone(),
+        })
     }
 
     /// Some warped graph trails the clock because its uploads paused (shared-memory backlog, direct
@@ -736,10 +1149,12 @@ impl Gfx {
     /// A graph is rasterised once per content change (a new sample, size, theme or view settings),
     /// with an overscan right of the plot reaching the newest point. Each graph is one placement of
     /// one image the size of its plot: the raster warped to the graph clock with the same column
-    /// resample as the GUI ([`warp_image`]), so compressed history
-    /// drifts slower than the 1:1 quarter without seams. Between rasters a new warped image goes out
-    /// under the same id when the clock moved: over shared memory every step (while the terminal keeps
-    /// up, [`MAX_SHM_BACKLOG`]), direct at most every [`direct_interval`]; the placement stays.
+    /// resample as the GUI ([`ColumnMap`], [`warp_packed_into`]), so compressed history
+    ///  drifts slower than the 1:1 quarter without seams. Between
+    /// rasters a new warped image goes out under the same id when the clock visibly moved: over shared
+    /// memory every step (while the terminal keeps up, [`MAX_SHM_BACKLOG`], [`SHM_STALL`]), direct at
+    /// most every [`direct_interval`]. Re-sent data deletes the image's placement in kitty, so every
+    /// upload is placed again.
     pub fn sync_at(&mut self, slots: &Slots, theme: &Theme, now: Instant) -> String {
         let mut out = String::new();
         self.direct.begin(now);
@@ -770,6 +1185,7 @@ impl Gfx {
             self.scroll.remove(key);
             self.warp.remove(key);
             self.behind.remove(key);
+            self.stalled.remove(key);
         }
         let mut upload: HashSet<&str> = plan.upload.iter().map(String::as_str).collect();
         let mut place: HashSet<&str> = plan.place.iter().map(String::as_str).collect();
@@ -788,28 +1204,28 @@ impl Gfx {
                 None => self.manager.alloc(),
             };
             match (&slot.render, &scroll) {
-                (Render::Graph(g), Some(sc)) => {
+                (Render::Graph(_), Some(sc)) => {
                     // a terminal that stopped reading gets no new object: the raster is kept and a
                     // later sync uploads it. Otherwise a new raster always goes out
-                    let backlog = shm && self.manager.outstanding_shm(id) >= MAX_SHM_BACKLOG;
+                    let backlog =
+                        shm && shm_backlog(&mut self.manager, &mut self.stalled, key, id, now) == Backlog::Wait;
+                    let mut warp = Warp::new(&raster);
                     let sent = (!backlog)
                         .then(|| {
-                            let img = warped_image(slot, &raster, sc, scale);
-                            send_warped(&mut self.manager, &mut self.direct, id, &img, shm, true)
+                            let src = source_columns(slot, &raster, Some(sc), scale);
+                            send_warped(&mut self.manager, &mut self.direct, id, &mut warp, src, (shm, true))
                         })
                         .flatten();
-                    let steps = match sent {
+                    match sent {
                         Some(esc) => {
                             out.push_str(&esc);
                             self.behind.remove(key);
-                            scroll_steps(sc, g, scale)
                         }
                         None => {
                             self.behind.insert(key.clone());
-                            u32::MAX
                         }
-                    };
-                    self.warp.insert(key.clone(), (raster, steps));
+                    }
+                    self.warp.insert(key.clone(), warp);
                 }
                 _ => {
                     self.behind.remove(key);
@@ -840,37 +1256,52 @@ impl Gfx {
             let Some(p) = self.placed.get_mut(key) else {
                 continue;
             };
-            let all = place.contains(key.as_str());
+            let mut all = place.contains(key.as_str());
             if all {
                 p.area = *area;
             }
             let id = p.id;
-            if let (Render::Graph(g), Some(sc), Some((raster, last))) =
+            if let (Render::Graph(_), Some(sc), Some(warp)) =
                 (&slot.render, self.scroll.get(key), self.warp.get_mut(key))
             {
-                let steps = scroll_steps(sc, g, scale);
-                if *last != steps {
-                    // same id: the terminal swaps the image data under the placement. A terminal that
-                    // falls behind (shared memory) or a direct upload too soon after the last one waits;
-                    // a later sync catches up
-                    let backlog = shm && self.manager.outstanding_shm(id) >= MAX_SHM_BACKLOG;
-                    let due = self.direct.due;
-                    let sent = (!backlog && (shm || due))
-                        .then(|| {
-                            let img = warped_image(slot, raster, sc, scale);
-                            send_warped(&mut self.manager, &mut self.direct, id, &img, shm, due)
-                        })
+                let src = source_columns(slot, &RgbaImage::default(), Some(sc), scale);
+                // only a visible change goes out: some column's source moved by a quarter pixel
+                let moved = warp
+                    .shown
+                    .as_ref()
+                    .is_none_or(|old| max_source_move(old, &src) >= MIN_VISIBLE_MOVE_PX);
+                // the backlog is checked only where an upload follows: an abandoned backlog (its newest
+                // object unlinked too) is answered by sending the current image at once, past the
+                // direct rate limit should shared memory fail. A graph that did not move keeps its
+                // objects, and a meter's backlog is never abandoned: neither has a newer image to send
+                let backlog = if shm && moved {
+                    shm_backlog(&mut self.manager, &mut self.stalled, key, id, now)
+                } else {
+                    Backlog::Free
+                };
+                if moved {
+                    // same id, new data. A terminal that falls behind (shared memory) or a direct upload
+                    // too soon after the last one waits; a later sync catches up
+                    let due = self.direct.due || backlog == Backlog::Abandoned;
+                    let sent = (backlog != Backlog::Wait && (shm || due))
+                        .then(|| send_warped(&mut self.manager, &mut self.direct, id, warp, src, (shm, due)))
                         .flatten();
                     match sent {
                         Some(esc) => {
-                            *last = steps;
                             out.push_str(&esc);
                             self.behind.remove(key);
+                            // kitty deletes an image's placements when data is re-sent under its id
+                            // (graphics protocol § Display images on screen: "re-transmitting image
+                            // data for a specific id ... all its placements must be deleted"): place
+                            // it again
+                            all = true;
                         }
                         None => {
                             self.behind.insert(key.clone());
                         }
                     }
+                } else {
+                    self.behind.remove(key);
                 }
             }
             if all {
@@ -885,6 +1316,7 @@ impl Gfx {
     pub fn clear(&mut self) -> String {
         self.warp.clear();
         self.behind.clear();
+        self.stalled.clear();
         self.placed.clear();
         self.scroll.clear();
         self.manager.clear()
@@ -1772,9 +2204,10 @@ mod tests {
         for step in 1..=16u64 {
             let out = gfx.sync_at(&frame(graph((1584 + step) * NPP, 1600 * NPP)), &theme, at(step));
             assert_eq!(uploads(&out), 2, "step {step}");
-            assert_eq!(out.matches("a=p,").count(), 0, "step {step}: the placement stays");
+            assert_eq!(out.matches("a=p,").count(), 2, "step {step}: each upload placed again");
+            assert!(!out.contains(",x="), "step {step}: whole images, no source rectangles");
             assert_eq!(gfx.scroll("a").unwrap().shown0, shown0, "step {step}: no new raster");
-            assert_eq!(gfx.warp["a"].1, step as u32);
+            assert_eq!(gfx.shown_steps("a"), Some(step as f32));
         }
         // the clock not moving costs nothing
         assert_eq!(gfx.sync_at(&frame(graph(1600 * NPP, 1600 * NPP)), &theme, at(17)), "");
@@ -1782,7 +2215,7 @@ mod tests {
         let out = gfx.sync_at(&frame(graph(1601 * NPP, 1616 * NPP)), &theme, at(18));
         assert_eq!(uploads(&out), 2);
         assert_ne!(gfx.scroll("b").unwrap().shown0, shown0);
-        assert_eq!(gfx.warp["b"].1, 0);
+        assert_eq!(gfx.shown_steps("b"), Some(0.0));
     }
 
     #[test]
@@ -2100,7 +2533,12 @@ mod tests {
             let g = make(at(steps), newest, m);
             let out = gfx.sync_at(&slots(g.clone()), &theme, wall(steps));
             assert_eq!(uploads(&out), 1, "{}: one warped image per step", what(steps));
-            assert_eq!(out.matches("a=p,").count(), 0, "{}: the placement stays", what(steps));
+            assert_eq!(
+                out.matches("a=p,").count(),
+                1,
+                "{}: the new data placed again",
+                what(steps)
+            );
             assert_eq!(
                 gfx.scroll("g").unwrap().shown0,
                 shown0,
@@ -2203,7 +2641,7 @@ mod tests {
 
     /// What the GUI shows for slot image `si`: each destination column sampled from the raster.
     fn compose(si: &SlotImage<'_>, w: u32) -> RgbaImage {
-        let h = si.image.height;
+        let h = si.height();
         let mut out = RgbaImage {
             width: w,
             height: h,
@@ -2491,7 +2929,7 @@ mod tests {
                     out.contains(",t=d,") && out.contains(",o=z,"),
                     "m={m} k={k}: direct, compressed"
                 );
-                assert_eq!(out.matches("a=p,").count(), 0, "m={m} k={k}: never a placement");
+                assert_eq!(out.matches("a=p,").count(), 1, "m={m} k={k}: one whole-plot placement");
                 assert!(!out.contains(",x="), "m={m} k={k}: no source rectangles");
                 if [3, 7, 12, 16].contains(&k) {
                     let got = gfx.warped("g", &s.items[0], 1.0).unwrap();
@@ -2505,6 +2943,123 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A raster with every kind of pixel the graph has: translucent ground, opaque line, transparent.
+    fn mixed_raster(w: u32, h: u32) -> RgbaImage {
+        let mut data = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let p = match (x * 7 + y * 3) % 11 {
+                    0 => [0, 0, 0, 0],
+                    1..=3 => [255, 200 - (x % 50) as u8, 40, 255],
+                    4 => [(x % 256) as u8, (y % 256) as u8, 90, (40 + x % 200) as u8],
+                    _ => [28, 8, 3, 128],
+                };
+                data.extend_from_slice(&p);
+            }
+        }
+        RgbaImage {
+            width: w,
+            height: h,
+            data,
+        }
+    }
+
+    #[test]
+    fn fixed_point_warp_matches_the_float_warp() {
+        let img = mixed_raster(300, 40);
+        let map = TimeMap::new(15);
+        for k in [0.0, 0.3, 1.0, 2.75, 7.5, 16.0] {
+            let src: Vec<f32> = (0..280)
+                .map(|x| (f64::from(x) + map.source_shift(f64::from(x) + 0.5, 280.0, k)) as f32)
+                .collect();
+            let want = warp_image(&img, &src);
+            let got = warp_fast(&img, &ColumnMap::new(&src, img.width));
+            assert_eq!((got.width, got.height), (want.width, want.height));
+            for (i, (a, b)) in got.data.chunks(4).zip(want.data.chunks(4)).enumerate() {
+                // colour under zero alpha is invisible and may differ
+                if a[3] == 0 && b[3] == 0 {
+                    continue;
+                }
+                let d = a.iter().zip(b).map(|(p, q)| p.abs_diff(*q)).max().unwrap();
+                assert!(d <= 1, "k={k} px {i}: {a:?} vs float {b:?}");
+            }
+        }
+        // a whole-column map is an exact copy, including the linear runs
+        let src: Vec<f32> = (0..280).map(|x| x as f32 + 3.0).collect();
+        let m = ColumnMap::new(&src, img.width);
+        assert_eq!(m.runs, vec![(0, 280)]);
+        assert_eq!(warp_fast(&img, &m), warp_image(&img, &src));
+        // past the image: transparent
+        let m = ColumnMap::new(&[f32::NAN, -1.0, 299.5, 400.0], img.width);
+        assert_eq!(m.x0, vec![u32::MAX, u32::MAX, 299, u32::MAX]);
+    }
+
+    #[test]
+    fn draw_over_matches_straight_alpha_blending() {
+        let img = mixed_raster(64, 8);
+        let src: Vec<f32> = (0..60).map(|x| x as f32 + 0.25 * (x % 4) as f32).collect();
+        let owned = OwnedSlotImage::new(Rect::new(0, 0, 8, 1), &img, &src);
+        let si = owned.as_slot();
+        let base = 0x0012_3456u32;
+        let mut canvas = vec![base; 70 * 8];
+        si.draw_over(&mut canvas, 70, (2, 0), (60, 8));
+        for y in 0..8u32 {
+            for x in 0..60u32 {
+                let p = si.sample(x, y).unwrap();
+                let a = u32::from(p[3]);
+                let mix = |s: u8, sh: u32| (u32::from(s) * a + ((base >> sh) & 0xff) * (255 - a) + 127) / 255;
+                let want = [mix(p[0], 16), mix(p[1], 8), mix(p[2], 0)];
+                let d = canvas[(y * 70 + x + 2) as usize];
+                let got = [(d >> 16) & 0xff, (d >> 8) & 0xff, d & 0xff];
+                for c in 0..3 {
+                    assert!(got[c].abs_diff(want[c]) <= 1, "({x},{y}) {got:?} vs {want:?}");
+                }
+            }
+        }
+        assert_eq!(canvas[0], base, "left of the origin untouched");
+    }
+
+    #[test]
+    fn steps_without_a_visible_move_are_skipped() {
+        // the warp follows the clock in whole device-pixel steps (`Scroll::offset` rounds to the
+        // nearest), and the clock ticks up to twice per step: a tick
+        // that lands on the step already shown moves no column by a quarter pixel and sends nothing
+        let theme = Theme::default();
+        let shown0 = 1000 * P * NPP;
+        let t0 = Instant::now();
+        let mut gfx = Gfx::new(ImageManager::new(Medium::Direct));
+        gfx.sync_at(&scrolling(shown0), &theme, t0);
+        let at = |tenths: u64| shown0 + tenths * NPP / 10;
+        let sec = |i: u64| t0 + Duration::from_secs(i);
+        assert_eq!(
+            gfx.sync_at(&scrolling(at(4)), &theme, sec(1)),
+            "",
+            "0.4 px rounds to the step shown: nothing"
+        );
+        assert!(!gfx.needs_sync(), "nothing visible is pending");
+        let out = gfx.sync_at(&scrolling(at(6)), &theme, sec(2));
+        assert_eq!(out.matches("a=t,").count(), 1, "0.6 px rounds to the next step: sent");
+        assert_eq!(gfx.shown_steps("g"), Some(1.0));
+        assert_eq!(
+            gfx.sync_at(&scrolling(at(14)), &theme, sec(3)),
+            "",
+            "1.4 px: still step 1"
+        );
+        let out = gfx.sync_at(&scrolling(at(16)), &theme, sec(4));
+        assert_eq!(out.matches("a=t,").count(), 1, "1.6 px: step 2, sent");
+        // the same for the gui: an unchanged sync reports no change, so the window does not repaint
+        let mut rasters = Rasters::new();
+        assert!(rasters.sync(&scrolling(shown0), &theme, (8, 16)), "first sync shows");
+        assert!(!rasters.sync(&scrolling(at(4)), &theme, (8, 16)), "0.4 px: no repaint");
+        assert!(rasters.sync(&scrolling(at(6)), &theme, (8, 16)), "0.6 px: repaint");
+        assert!(
+            !rasters.sync(&scrolling(at(6)), &theme, (8, 16)),
+            "the same clock: nothing"
+        );
+        assert_eq!(max_source_move(&[1.0, 2.0], &[1.25, 2.5]), 0.5);
+        assert!(max_source_move(&[1.0], &[1.0, 2.0]).is_infinite());
     }
 
     #[test]
@@ -2551,8 +3106,8 @@ mod tests {
             let out = gfx.sync_at(&scrolling(shown0 + step * NPP), &theme, ms(10 * step));
             assert_eq!(
                 out.matches("a=p,").count(),
-                0,
-                "step {step}: no strips, no re-placement"
+                uploads(&out),
+                "step {step}: no strips; an upload is placed again"
             );
             if uploads(&out) == 1 {
                 sent_at.push(10 * step);
@@ -2603,7 +3158,7 @@ mod tests {
             release_shm(&mut gfx);
             assert_eq!(uploads(&out), 1, "step {step}: the warped image under the same id");
             assert!(out.contains("t=s,"), "step {step}: via shared memory");
-            assert_eq!(placements(&out), 0, "step {step}: the placement stays");
+            assert_eq!(placements(&out), 1, "step {step}: placed again after the new data");
         }
         // the same instant again: nothing to send
         assert_eq!(gfx.sync_at(&scrolling(shown0 + P * NPP), &theme, t0), "");
@@ -2641,8 +3196,215 @@ mod tests {
         release_shm(&mut gfx);
         let out = gfx.sync(&scrolling(shown0 + 7 * NPP), &theme);
         assert_eq!(uploads(&out), 1);
-        assert_eq!(gfx.warp["g"].1, 7, "the upload carries the latest step");
+        assert_eq!(gfx.shown_steps("g"), Some(7.0), "the upload carries the latest step");
         assert!(!gfx.needs_sync());
+        gfx.clear();
+    }
+
+    /// A refusal reply for `id`, as kitty sends for an object it could not open.
+    #[cfg(unix)]
+    fn refuse(gfx: &mut Gfx, id: u32) {
+        gfx.on_reply(&insider_kitty::input::GraphicsReply {
+            id: Some(id),
+            number: None,
+            placement: None,
+            ok: false,
+            message: "ENOENT:refused".into(),
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_full_backlog_with_nothing_new_to_send_is_kept() {
+        // a terminal busy past SHM_STALL leaves a graph and a meter with full backlogs, then the clock
+        // pauses: neither has a newer image, so their objects (the newest is the one to show) must
+        // stay, not be abandoned with nothing sent in their place
+        let theme = Theme::default();
+        let shown0 = 1000 * P * NPP;
+        let t0 = Instant::now();
+        let frame = |shown: u64, v: f64| {
+            let mut s = scrolling(shown);
+            s.push(ImageSlot {
+                key: "m".into(),
+                area: Rect::new(0, 7, 10, 1),
+                render: Render::Meter(MeterData {
+                    value_pct: Some(v),
+                    bloom: 0.6,
+                }),
+            });
+            s
+        };
+        let mut gfx = shm_gfx();
+        gfx.sync_at(&frame(shown0, 10.0), &theme, t0);
+        gfx.sync_at(&frame(shown0 + NPP, 60.0), &theme, t0 + Duration::from_millis(33));
+        let (g, m) = (gfx.placed["g"].id, gfx.placed["m"].id);
+        assert_eq!(gfx.manager.outstanding_shm(g), MAX_SHM_BACKLOG);
+        assert_eq!(gfx.manager.outstanding_shm(m), MAX_SHM_BACKLOG);
+        let newest = |gfx: &Gfx, id| gfx.pending_shm(id).map(str::to_owned);
+        let (ng, nm) = (newest(&gfx, g), newest(&gfx, m));
+        for i in 1..=4u64 {
+            let out = gfx.sync_at(&frame(shown0 + NPP, 60.0), &theme, t0 + SHM_STALL * 2 * i as u32);
+            for (id, n) in [(g, &ng), (m, &nm)] {
+                let kept = gfx.manager.outstanding_shm(id) > 0 && newest(&gfx, id) == *n;
+                let resent = out.contains(&format!("i={id},")) && every_upload_is_placed(&out);
+                assert!(
+                    kept || resent,
+                    "paused {i}: image {id} neither kept nor re-sent and placed"
+                );
+            }
+        }
+        gfx.clear();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refused_before_open_twice_recovers() {
+        // the terminal refuses the first two objects without opening them (they stay in /dev/shm,
+        // never read), then reads normally: the graph must get an image through, not stall forever
+        let theme = Theme::default();
+        let shown0 = 1000 * P * NPP;
+        let t0 = Instant::now();
+        let ms = |i: u64| t0 + Duration::from_millis(i);
+        let mut gfx = shm_gfx();
+        let first = gfx.sync_at(&scrolling(shown0), &theme, ms(0));
+        assert_eq!(first.matches("a=t,").count(), 1);
+        let id = gfx.placed["g"].id;
+        refuse(&mut gfx, id);
+        let out = gfx.sync_at(&scrolling(shown0 + NPP), &theme, ms(33));
+        assert_eq!(out.matches("a=t,").count(), 1, "the second step goes out");
+        refuse(&mut gfx, id);
+        // from here the terminal reads what it gets; within a bounded number of frames an image is read
+        let mut read_one = false;
+        for i in 2..=40u64 {
+            let out = gfx.sync_at(&scrolling(shown0 + i * NPP), &theme, ms(33 * i));
+            if out.contains("a=t,") {
+                read_one = true;
+                break;
+            }
+        }
+        assert!(read_one, "after two refusals a new image must be sent");
+        assert!(gfx.manager.outstanding_shm(id) <= MAX_SHM_BACKLOG);
+        gfx.clear();
+    }
+
+    /// Every image transmission in `out` (`a=t`, any medium) is followed, in the same output, by a
+    /// placement of that id: kitty deletes an image's placements when its data is re-sent.
+    fn every_upload_is_placed(out: &str) -> bool {
+        let mut pending: Vec<String> = Vec::new();
+        for seg in out.split("\x1b_G").skip(1) {
+            let keys = seg.split(';').next().unwrap_or("");
+            let id = keys
+                .split(',')
+                .find_map(|kv| kv.strip_prefix("i="))
+                .unwrap_or("")
+                .to_string();
+            if keys.starts_with("a=t,") {
+                pending.push(id);
+            } else if keys.starts_with("a=p,") {
+                pending.retain(|p| *p != id);
+            }
+        }
+        pending.is_empty()
+    }
+
+    #[test]
+    fn re_sent_graph_data_is_placed_again() {
+        // the cause of graphs vanishing in kitty: re-sending image data under an id deletes its
+        // placements (graphics protocol § Display images on screen), so a re-sent graph that is not
+        // placed again stays invisible until something else re-places it
+        let theme = Theme::default();
+        let shown0 = 1000 * P * NPP;
+        let t0 = Instant::now();
+        for medium in [Medium::Direct, Medium::SharedMemory] {
+            if cfg!(not(unix)) && medium == Medium::SharedMemory {
+                continue;
+            }
+            let mut gfx = Gfx::new(ImageManager::new(medium));
+            let mut uploads = 0;
+            for i in 0..=40u64 {
+                let at = t0 + Duration::from_secs(i);
+                let mut s = scrolling(shown0 + i * NPP);
+                // a new sample now and then: re-rasters too
+                if i % 13 == 12
+                    && let Render::Graph(g) = &mut s.items[0].render
+                {
+                    g.series[0]
+                        .points
+                        .push_back(Point::value(shown0 + 2 * P * NPP + i, 70.0));
+                }
+                let out = gfx.sync_at(&s, &theme, at);
+                uploads += out.matches("a=t,").count();
+                assert!(
+                    every_upload_is_placed(&out),
+                    "{medium:?} frame {i}: an upload without a placement"
+                );
+                for id in gfx.placed.values().map(|p| p.id).collect::<Vec<_>>() {
+                    gfx.manager.simulate_terminal_read(id);
+                }
+            }
+            assert!(uploads > 20, "{medium:?}: scrolled ({uploads} uploads)");
+            gfx.clear();
+        }
+        assert!(!every_upload_is_placed("\x1b_Ga=t,f=32,t=s,i=3,q=1;x\x1b\\"));
+        assert!(every_upload_is_placed(
+            "\x1b_Ga=t,f=32,t=s,i=3,q=1;x\x1b\\\x1b_Ga=p,i=3,p=1;\x1b\\"
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_terminal_that_never_reads_gets_bounded_retries() {
+        // 10 s of frames at 33 ms, steps and new samples, to a terminal that reads nothing: the graph's
+        // objects never exceed the bound, and after the backlog fills new images go out only once per
+        // SHM_STALL (the unread ones abandoned first), so it neither stalls for good nor piles objects
+        let theme = Theme::default();
+        let start = 1000 * P * NPP;
+        let t0 = Instant::now();
+        let slots = |shown: u64| {
+            let newest = (shown / (P * NPP) + 1) * P * NPP;
+            let mut s = Slots::new(true, Some((8, 16)));
+            s.push(ImageSlot {
+                key: "g".into(),
+                area: Rect::new(0, 0, 40, 6),
+                render: Render::Graph(wave(shown, newest, 15)),
+            });
+            s
+        };
+        let mut gfx = shm_gfx();
+        gfx.sync_at(&slots(start), &theme, t0);
+        let id = gfx.placed["g"].id;
+        let mut sent_at = Vec::new();
+        for i in 1..=300u64 {
+            let at = t0 + Duration::from_millis(33 * i);
+            let out = gfx.sync_at(&slots(start + i * NPP), &theme, at);
+            if out.contains("a=t,") {
+                sent_at.push(33 * i);
+            }
+            let n = gfx.manager.outstanding_shm(id);
+            assert!(n <= MAX_SHM_BACKLOG, "frame {i}: {n} objects outstanding");
+        }
+        // uploads come in bursts that refill the backlog (at most MAX_SHM_BACKLOG objects), one burst
+        // per stall period: frames closer than the stall belong to one burst
+        let stall = SHM_STALL.as_millis() as u64;
+        let mut bursts: Vec<Vec<u64>> = Vec::new();
+        for &t in &sent_at {
+            match bursts.last_mut() {
+                Some(b) if t - b[0] < stall => b.push(t),
+                _ => bursts.push(vec![t]),
+            }
+        }
+        assert!(bursts.len() >= 10, "keeps trying: {sent_at:?}");
+        assert!(
+            bursts.iter().all(|b| b.len() <= MAX_SHM_BACKLOG),
+            "bounded bursts: {sent_at:?}"
+        );
+        for w in bursts.windows(2) {
+            assert!(
+                w[1][0] - w[0][0] >= stall,
+                "bursts at least {stall} ms apart: {sent_at:?}"
+            );
+        }
+        assert!(gfx.needs_sync(), "still trailing while the terminal reads nothing");
         gfx.clear();
     }
 
@@ -2669,9 +3431,9 @@ mod tests {
         for sample in 0..4 {
             let newest = start + (sample + 1) * P * NPP;
             for step in 0..P {
-                let before = gfx.warp.get("g").map(|w| w.0.clone());
+                let before = gfx.warp.get("g").map(|w| w.px.clone());
                 gfx.sync(&slots(start + sample * P * NPP + step * NPP, newest), &theme);
-                rasters += usize::from(before.as_ref() != gfx.warp.get("g").map(|w| &w.0));
+                rasters += usize::from(before.as_ref() != gfx.warp.get("g").map(|w| &w.px));
                 let n = gfx.manager.outstanding_shm(id);
                 assert!(
                     n <= MAX_SHM_BACKLOG,
@@ -2713,8 +3475,157 @@ mod tests {
         );
         let out = gfx.sync_at(&scrolling(shown0 + 2 * NPP), &theme, t0 + Duration::from_millis(80));
         assert!(out.contains(",t=d,") && out.matches("a=t,").count() == 1, "{out:.80}");
-        assert_eq!(out.matches("a=p,").count(), 0);
+        assert_eq!(out.matches("a=p,").count(), 1, "placed again after the new data");
         gfx.clear();
+    }
+
+    /// Two simulated seconds of the Performance page's main CPU graph at a 1400×900 window: a
+    /// 142×45-cell slot at 8×17 px, 1136×765 device px, at the default speed (500 ms samples, 16 px
+    /// per sample, a graph-clock tick every 16 ms) with history compressed (m = 15). The first second
+    /// warms up; the budget is the second (two samples, so two re-rasters, and every tick between).
+    fn budget_frames() -> Vec<(u64, u64, Instant)> {
+        let start = 1000 * 500_000_000;
+        let t0 = Instant::now();
+        (0..2 * BUDGET_TICKS)
+            .map(|i| {
+                let now = start + i * 16_000_000;
+                let newest = (now / 500_000_000 + 1) * 500_000_000;
+                (now, newest, t0 + Duration::from_millis(i * 16))
+            })
+            .collect()
+    }
+
+    /// Graph-clock ticks in one simulated second.
+    const BUDGET_TICKS: u64 = 63;
+
+    fn budget_slots(shown: u64, newest: u64) -> Slots {
+        let points = (0..=newest / 500_000_000)
+            .map(|k| Point::value(k * 500_000_000, 50.0 + 30.0 * (k as f64 * 0.7).sin()))
+            .collect();
+        let mut s = Slots::new(true, Some((8, 17)));
+        s.push(ImageSlot {
+            key: "performance.cpu".into(),
+            area: Rect::new(0, 0, 142, 45),
+            render: Render::Graph(GraphData {
+                series: vec![SeriesData {
+                    label: "cpu".into(),
+                    points,
+                    range: AxisRange::PERCENT,
+                    dashed: false,
+                }],
+                view: GraphView {
+                    shown_ns: shown,
+                    ns_per_pixel: 500_000_000 / 16,
+                    multiplier: 15,
+                    ..GraphView::default()
+                },
+            }),
+        });
+        s
+    }
+
+    /// Per frame of one GUI run: (sync, draw, drew). The window repaints only when something shown
+    /// changed.
+    fn budget_gui(theme: &Theme, frames: &[(u64, u64, Instant)]) -> Vec<(Duration, Duration, bool)> {
+        let mut rasters = Rasters::new();
+        let mut canvas = vec![0u32; 1136 * 765];
+        frames
+            .iter()
+            .map(|&(shown, newest, _)| {
+                let slots = budget_slots(shown, newest);
+                let t = Instant::now();
+                let changed = rasters.sync(&slots, theme, (8, 17));
+                let sync = t.elapsed();
+                let t = Instant::now();
+                if changed {
+                    for si in rasters.images() {
+                        si.draw_over(&mut canvas, 1136, (0, 0), (1136, 765));
+                    }
+                }
+                (sync, t.elapsed(), changed)
+            })
+            .collect()
+    }
+
+    /// Per frame of one kitty run with `medium` and a terminal that keeps up: (time, re-rasterised,
+    /// images sent).
+    fn budget_kitty(theme: &Theme, frames: &[(u64, u64, Instant)], medium: Medium) -> Vec<(Duration, bool, usize)> {
+        let mut gfx = Gfx::new(ImageManager::new(medium));
+        let out = frames
+            .iter()
+            .map(|&(shown, newest, wall)| {
+                let slots = budget_slots(shown, newest);
+                let before = gfx.scroll("performance.cpu").map(|s| s.shown0);
+                let t = Instant::now();
+                let out = gfx.sync_at(&slots, theme, wall);
+                let cost = t.elapsed();
+                gfx.after_write(cost);
+                for id in gfx.placed.values().map(|p| p.id).collect::<Vec<_>>() {
+                    gfx.manager.simulate_terminal_read(id);
+                }
+                let raster = gfx.scroll("performance.cpu").map(|s| s.shown0) != before;
+                (cost, raster, out.matches("a=t,").count())
+            })
+            .collect();
+        gfx.clear();
+        out
+    }
+
+    /// Per frame, the fastest of several runs: the work is deterministic, so this is the run least
+    /// disturbed by other load on the machine.
+    fn fastest<T: Copy>(runs: &[Vec<T>], key: impl Fn(&T) -> Duration) -> Vec<T> {
+        (0..runs[0].len())
+            .map(|i| *runs.iter().map(|r| &r[i]).min_by_key(|t| key(t)).unwrap())
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "timing; run with --release -- --ignored --nocapture --test-threads 1"]
+    fn time_scrolling_budget() {
+        const RUNS: usize = 9;
+        let theme = Theme::default();
+        let frames = budget_frames();
+        let second = BUDGET_TICKS as usize..frames.len();
+        let report = |name: &str, total: Duration, images: usize| {
+            eprintln!(
+                "BUDGET {name}: {:.1} ms CPU per simulated second ({:.1} % of a core), {images} images",
+                total.as_secs_f64() * 1e3,
+                total.as_secs_f64() * 100.0
+            );
+        };
+        let slots = budget_slots(frames[0].0, frames[0].1);
+        let raster = (0..RUNS)
+            .map(|_| {
+                let t = Instant::now();
+                let _ = rasterize_slot(&slots.items[0], &theme, (1136, 765), slots.scale());
+                t.elapsed()
+            })
+            .min()
+            .unwrap();
+        eprintln!("BUDGET one redraw (rasterize_slot, 1136×765 + overscan): {raster:?}");
+        let runs: Vec<_> = (0..RUNS).map(|_| budget_gui(&theme, &frames)).collect();
+        let times = fastest(&runs, |t| t.0 + t.1);
+        let measured = &times[second.clone()];
+        let sync: Duration = measured.iter().map(|t| t.0).sum();
+        let draw: Duration = measured.iter().map(|t| t.1).sum();
+        let drawn = measured.iter().filter(|t| t.2).count();
+        report("gui", sync + draw, drawn);
+        report("  gui sync (rasters, columns)", sync, 0);
+        report("  gui draw", draw, drawn);
+        for medium in [Medium::SharedMemory, Medium::Direct] {
+            if cfg!(not(unix)) && medium == Medium::SharedMemory {
+                continue;
+            }
+            let runs: Vec<_> = (0..RUNS).map(|_| budget_kitty(&theme, &frames, medium)).collect();
+            let times = fastest(&runs, |t| t.0);
+            let measured = &times[second.clone()];
+            let total: Duration = measured.iter().map(|t| t.0).sum();
+            let raster: Duration = measured.iter().filter(|t| t.1).map(|t| t.0).sum();
+            let sent = measured.iter().map(|t| t.2).sum();
+            report(&format!("kitty {medium:?}"), total, sent);
+            report(&format!("  kitty {medium:?} syncs that re-rasterised"), raster, 0);
+            report(&format!("  kitty {medium:?} scrolling steps"), total - raster, 0);
+        }
     }
 
     #[test]
