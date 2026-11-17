@@ -41,10 +41,29 @@ fn ready(path: &Path) -> Option<String> {
 
 #[test]
 fn gui_opens_draws_and_exits_on_sigterm() {
-    let home = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("gui-home-{}", std::process::id()));
+    run_gui(None, "renderer: gpu Metal ");
+}
+
+#[test]
+fn forced_cpu_renderer_still_draws() {
+    run_gui(Some("cpu"), "renderer: cpu");
+}
+
+/// Runs the GUI (with `INSIDER_GUI_RENDERER=renderer` when given) until its dump is ready, checks
+/// the renderer line starts with `want`, then stops it with SIGTERM.
+fn run_gui(renderer: Option<&str>, want: &str) {
+    let home = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "gui-home-{}-{}",
+        std::process::id(),
+        renderer.unwrap_or("auto")
+    ));
     std::fs::create_dir_all(&home).expect("create temp home");
     let dump = home.join("dump.txt");
-    let child = Command::new(env!("CARGO_BIN_EXE_insider"))
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_insider"));
+    if let Some(r) = renderer {
+        cmd.env("INSIDER_GUI_RENDERER", r);
+    }
+    let child = cmd
         .arg("--gui")
         .env("INSIDER_GUI_DUMP", &dump)
         .env("HOME", &home)
@@ -72,7 +91,10 @@ fn gui_opens_draws_and_exits_on_sigterm() {
         );
         std::thread::sleep(POLL);
     };
-    let size = text.lines().nth(1).unwrap_or_default();
+    // graphics-accelerated on the Mac by default: wgpu on Metal
+    let line = text.lines().nth(1).unwrap_or_default();
+    assert!(line.starts_with(want), "{line}");
+    let size = text.lines().nth(2).unwrap_or_default();
     assert!(size.starts_with("size: ") && size.contains(" scale "), "{size}");
 
     let killed = Command::new("kill")

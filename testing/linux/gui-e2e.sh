@@ -7,6 +7,7 @@
 #   testing/linux/gui-e2e.sh hyprland — the same on Hyprland on a KMS device (testing/vm/hyprland.sh's machine)
 # The GUI's test seam: INSIDER_GUI_DUMP=<file> is atomically rewritten after every presented frame with
 #   display: <wayland|x11|...>
+#   renderer: <gpu <backend> <adapter>|cpu>
 #   size: <cols>x<rows> <pxw>x<pxh> scale <f>
 #   frame: <n>
 #   <the screen's text rows, trailing spaces trimmed>
@@ -37,6 +38,8 @@ screen() { [ -s "$DUMP" ] && awk 'h && /^[a-z]+: / { next } { h = 0; print }' h=
 frame() { header frame | grep -xE '[0-9]+'; }
 frame_above() { local f; f="$(frame)" && [ "$f" -gt "$1" ]; }
 display_is() { [ "$(header display)" = "$1" ]; }
+# graphics-accelerated: wgpu on whatever adapter the desktop offers (lavapipe/llvmpipe in a VM or container)
+renderer_is_gpu() { [[ "$(header renderer)" == gpu\ * ]]; }
 # SIZE_COLS SIZE_ROWS SIZE_W SIZE_H SIZE_SCALE from the size line
 size() {
 	local s
@@ -130,6 +133,8 @@ start_gui "$WORK/insider.err"
 wait_for "dump says 'display: $WANT_DISPLAY'" 30 display_is "$WANT_DISPLAY"
 wait_for "dump has a 'size:' line" 15 size
 echo "   size: $(header size)"
+check "dump says 'renderer: gpu …' (the GPU renderer, not the CPU fallback)" renderer_is_gpu
+echo "   renderer: $(header renderer)"
 wait_for "insider's window is mapped and focused" 20 gui_window
 if [ "$DESKTOP" = x11 ]; then
 	# the window's first size is the toolkit's choice; start from a known large one (sway tiles it full-output)

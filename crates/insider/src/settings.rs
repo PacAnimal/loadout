@@ -92,6 +92,47 @@ impl ThroughputUnit {
     }
 }
 
+/// How often a scrolling graph's shown image may change between samples.
+/// `graphScrollMode` bounds what the CPU spends on scrolling: Kitty
+/// uploads and the GUI's CPU painter. The GUI's GPU renderer warps on the GPU and shows every
+/// visible step whatever this says.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GraphScroll {
+    /// at most [`GraphScroll::EFFICIENT_PER_SEC`] new images per second
+    #[default]
+    Efficient,
+    /// every visible clock step
+    Smooth,
+}
+
+impl GraphScroll {
+    /// Cap of [`GraphScroll::Efficient`]: new graph images per second.
+    pub const EFFICIENT_PER_SEC: u32 = 20;
+
+    pub fn token(self) -> &'static str {
+        match self {
+            Self::Efficient => "efficient",
+            Self::Smooth => "smooth",
+        }
+    }
+
+    fn from_token(s: &str) -> Option<Self> {
+        match s {
+            "efficient" => Some(Self::Efficient),
+            "smooth" => Some(Self::Smooth),
+            _ => None,
+        }
+    }
+
+    /// Shortest time between two shown images of a scrolling graph; `None` = no cap.
+    pub fn step_interval(self) -> Option<std::time::Duration> {
+        match self {
+            Self::Efficient => Some(std::time::Duration::from_secs(1) / Self::EFFICIENT_PER_SEC),
+            Self::Smooth => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SortDirection {
     Ascending,
@@ -124,6 +165,8 @@ pub struct Settings {
     pub compressed_graph_time: bool,
     pub graph_history_multiplier: u32,
     pub smooth_graph_curves: bool,
+    /// key `graphScrollMode`
+    pub graph_scroll: GraphScroll,
     pub visual_bloom_level: u32,
     pub color_keyed_graphs: bool,
     pub dashed_summary_graph_lines: bool,
@@ -162,6 +205,7 @@ impl Default for Settings {
             compressed_graph_time: true,
             graph_history_multiplier: 15,
             smooth_graph_curves: true,
+            graph_scroll: GraphScroll::Efficient,
             visual_bloom_level: 7,
             color_keyed_graphs: false,
             dashed_summary_graph_lines: false,
@@ -196,7 +240,7 @@ pub struct Loaded {
     pub errors: Vec<String>,
 }
 
-const KNOWN_KEYS: [&str; 31] = [
+const KNOWN_KEYS: [&str; 32] = [
     "schemaVersion",
     "updateSpeed",
     "visualFrameRate",
@@ -205,6 +249,7 @@ const KNOWN_KEYS: [&str; 31] = [
     "compressedGraphTime",
     "graphHistoryMultiplier",
     "smoothGraphCurves",
+    "graphScrollMode",
     "visualBloomLevel",
     "visualBloom",
     "colorKeyedGraphs",
@@ -335,6 +380,7 @@ impl Settings {
         r.bool("compressedGraphTime", &mut s.compressed_graph_time);
         r.uint("graphHistoryMultiplier", 4..=63, &mut s.graph_history_multiplier);
         r.bool("smoothGraphCurves", &mut s.smooth_graph_curves);
+        r.token("graphScrollMode", GraphScroll::from_token, &mut s.graph_scroll);
         if r.get("visualBloomLevel").is_some() {
             r.uint("visualBloomLevel", 1..=11, &mut s.visual_bloom_level);
         } else if r.get("visualBloom").is_some() {
@@ -483,6 +529,7 @@ impl Settings {
         put("compressedGraphTime", self.compressed_graph_time.into());
         put("graphHistoryMultiplier", self.graph_history_multiplier.into());
         put("smoothGraphCurves", self.smooth_graph_curves.into());
+        put("graphScrollMode", self.graph_scroll.token().into());
         put("visualBloomLevel", self.visual_bloom_level.into());
         put("visualBloom", (self.visual_bloom_level > 1).into());
         put("colorKeyedGraphs", self.color_keyed_graphs.into());
@@ -563,6 +610,7 @@ pub enum Item {
     GraphHistoryMultiplier,
     GraphPixelsPerUpdate,
     VisualFrameRate,
+    GraphScroll,
     HighlightProcessUpdates,
     UpdateSpeed,
     DefaultPage,
@@ -595,6 +643,7 @@ pub const GROUPS: [(&str, &[Item]); 4] = [
             Item::GraphHistoryMultiplier,
             Item::GraphPixelsPerUpdate,
             Item::VisualFrameRate,
+            Item::GraphScroll,
             Item::HighlightProcessUpdates,
         ],
     ),
@@ -661,6 +710,7 @@ impl Item {
             Item::GraphHistoryMultiplier => "History multiplier",
             Item::GraphPixelsPerUpdate => "Pixels per update",
             Item::VisualFrameRate => "Visual frame rate",
+            Item::GraphScroll => "Graph scrolling",
             Item::HighlightProcessUpdates => "Highlight process updates",
             Item::UpdateSpeed => "Real-time update speed",
             Item::DefaultPage => "Default start page",
@@ -695,6 +745,10 @@ impl Item {
             Item::VisualFrameRate => match s.visual_frame_rate {
                 0 => "Off".into(),
                 n => insider_render::format::frame_rate(n),
+            },
+            Item::GraphScroll => match s.graph_scroll {
+                GraphScroll::Efficient => format!("Efficient — {}/sec", GraphScroll::EFFICIENT_PER_SEC),
+                GraphScroll::Smooth => "Smooth".into(),
             },
             Item::HighlightProcessUpdates => on_off(s.highlight_process_updates),
             Item::UpdateSpeed => speed_label(s.update_speed),
@@ -743,6 +797,9 @@ impl Item {
                 s.graph_pixels_per_update = step_clamped(s.graph_pixels_per_update, delta, 1, 32)
             }
             Item::VisualFrameRate => s.visual_frame_rate = step_in(&FRAME_RATES, s.visual_frame_rate, delta),
+            Item::GraphScroll => {
+                s.graph_scroll = step_in(&[GraphScroll::Efficient, GraphScroll::Smooth], s.graph_scroll, delta)
+            }
             Item::HighlightProcessUpdates => flip(&mut s.highlight_process_updates),
             Item::UpdateSpeed => s.update_speed = step_in(&UpdateSpeed::ALL, s.update_speed, delta),
             Item::DefaultPage => {
@@ -852,6 +909,32 @@ mod tests {
         assert_eq!(s.process_table_sort_direction, SortDirection::Descending);
         assert_eq!(s.display_mode, "color");
         assert!(s.combined_disks && s.combined_network);
+        assert_eq!(s.graph_scroll, GraphScroll::Efficient);
+    }
+
+    #[test]
+    fn graph_scroll_mode_key() {
+        assert_eq!(
+            load_text(r#"{"schemaVersion":12,"graphScrollMode":"smooth"}"#)
+                .settings
+                .graph_scroll,
+            GraphScroll::Smooth
+        );
+        // unknown token: the default; a non-string is a type error
+        assert_eq!(
+            load_text(r#"{"schemaVersion":12,"graphScrollMode":"fast"}"#)
+                .settings
+                .graph_scroll,
+            GraphScroll::Efficient
+        );
+        let l = load_text(r#"{"schemaVersion":12,"graphScrollMode":1}"#);
+        assert_eq!(l.errors, vec!["graphScrollMode must be a string"]);
+        assert!(!l.settings.extra.contains_key("graphScrollMode"), "a known key");
+        assert_eq!(
+            GraphScroll::Efficient.step_interval(),
+            Some(std::time::Duration::from_millis(50))
+        );
+        assert_eq!(GraphScroll::Smooth.step_interval(), None);
     }
 
     #[test]
@@ -1056,6 +1139,7 @@ mod tests {
         let path = d.0.join("sub").join("settings.json");
         let mut s = Settings {
             update_speed: UpdateSpeed::Slow,
+            graph_scroll: GraphScroll::Smooth,
             visual_frame_rate: 0,
             visual_bloom_level: 1,
             display_mode: "green".into(),
@@ -1069,6 +1153,7 @@ mod tests {
         assert_eq!(written["visualBloom"], Json::Bool(false));
         assert_eq!(written["schemaVersion"], Json::from(12));
         assert_eq!(written["hostKey"], Json::from("kept"));
+        assert_eq!(written["graphScrollMode"], Json::from("smooth"));
         let l = Settings::load(&path);
         assert!(l.errors.is_empty(), "{:?}", l.errors);
         assert_eq!(l.settings, s);
@@ -1111,6 +1196,11 @@ mod tests {
         assert!(!s.smooth_graph_curves);
         Item::DefaultPage.adjust(&mut s, 1);
         assert_eq!(s.default_page, "performance");
-        assert_eq!(Item::all().count(), 21);
+        Item::GraphScroll.adjust(&mut s, 1);
+        assert_eq!(s.graph_scroll, GraphScroll::Smooth);
+        assert_eq!(Item::GraphScroll.value(&s), "Smooth");
+        Item::GraphScroll.adjust(&mut s, 1);
+        assert_eq!(Item::GraphScroll.value(&s), "Efficient — 20/sec");
+        assert_eq!(Item::all().count(), 22);
     }
 }

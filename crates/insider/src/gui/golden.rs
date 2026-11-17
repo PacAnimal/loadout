@@ -89,6 +89,15 @@ fn world() -> (EngineFrame, History) {
 
 /// The app on `page` drawn and painted at 110×34 cells, scale 1.
 fn render(page: &str, world: &(EngineFrame, History)) -> (Canvas, Vec<String>) {
+    render_with(page, world, None)
+}
+
+/// [`render`] on the GPU with `renderer` when given (the frame read back from it).
+fn render_with(
+    page: &str,
+    world: &(EngineFrame, History),
+    renderer: Option<super::gpu::Renderer>,
+) -> (Canvas, Vec<String>) {
     let fonts = Fonts::load().unwrap();
     let m = fonts.metrics(1.0);
     let px = (
@@ -96,6 +105,9 @@ fn render(page: &str, world: &(EngineFrame, History)) -> (Canvas, Vec<String>) {
         u32::from(ROWS) * u32::from(m.height),
     );
     let mut screen = Screen::new(fonts, 1.0, px);
+    if let Some(r) = renderer {
+        screen.use_gpu(r);
+    }
     assert_eq!(screen.grid(), (COLS, ROWS));
     let settings = Settings::default();
     let bg = crate::theme::Theme::new(settings.tint()).bg_rgb();
@@ -111,7 +123,158 @@ fn render(page: &str, world: &(EngineFrame, History)) -> (Canvas, Vec<String>) {
     blank_after(&mut screen, SETTINGS_HINT);
     screen.paint(&app);
     let rows = screen.text_rows();
-    (screen.canvas.clone(), rows)
+    (screen.frame().expect("the frame"), rows)
+}
+
+/// The headless GPU renderer: an adapter is required, so its absence fails the test with what
+/// the machine offers instead.
+pub fn test_renderer() -> super::gpu::Renderer {
+    super::gpu::headless().unwrap_or_else(|e| panic!("GPU renderer unavailable: {e}"))
+}
+
+/// Fails unless `gpu` matches `cpu` within the golden tolerance; writes both on failure.
+fn assert_same(what: &str, gpu: &Canvas, cpu: &Canvas) {
+    assert_eq!((gpu.width, gpu.height), (cpu.width, cpu.height), "{what}: size");
+    let (bad, worst, bbox) = compare(&gpu.to_rgba(), &cpu.to_rgba(), cpu.width);
+    let total = (cpu.width * cpu.height) as usize;
+    if bad as f64 > total as f64 * PIXEL_TOLERANCE {
+        let dir = std::env::temp_dir();
+        let (g, c) = (
+            dir.join(format!("insider-gpu-{what}.png")),
+            dir.join(format!("insider-cpu-{what}.png")),
+        );
+        write_png(&g, gpu);
+        write_png(&c, cpu);
+        panic!(
+            "{what}: {bad} of {total} pixels ({:.2} %) differ by more than {CHANNEL_TOLERANCE} (worst {worst}, \
+             box {bbox:?}); gpu {}, cpu {}",
+            bad as f64 * 100.0 / total as f64,
+            g.display(),
+            c.display()
+        );
+    }
+}
+
+#[test]
+fn gpu_matches_cpu_on_every_page() {
+    let world = world();
+    let r = test_renderer();
+    eprintln!("renderer: {}", super::gpu::describe(r.info()));
+    let mut renderer = Some(r);
+    for page in ["summary", "performance", "processes", "settings"] {
+        let (cpu, _) = render(page, &world);
+        let (gpu, _) = render_with(page, &world, renderer.take());
+        assert_same(page, &gpu, &cpu);
+        renderer = Some(test_renderer());
+    }
+}
+
+#[test]
+fn a_lost_gpu_device_falls_back_to_the_cpu_painter() {
+    let world = world();
+    let fonts = Fonts::load().unwrap();
+    let m = fonts.metrics(1.0);
+    let px = (
+        u32::from(COLS) * u32::from(m.width),
+        u32::from(ROWS) * u32::from(m.height),
+    );
+    let mut screen = Screen::new(fonts, 1.0, px);
+    screen.use_gpu(test_renderer());
+    let settings = Settings::default();
+    let bg = crate::theme::Theme::new(settings.tint()).bg_rgb();
+    let mut app = App::new(settings, caps(&screen.metrics, px, bg), Some("summary"));
+    app.resize(COLS);
+    app.on_frame(world.0.clone());
+    app.now_ns = world.0.snapshot.timestamp_ns;
+    screen.draw(&mut app, &world.1);
+    assert!(screen.fall_back_if_failed().is_none(), "a working GPU stays");
+    // the driver resets: the device is gone, and drawing on it must not panic
+    screen.gpu().expect("on the GPU").lose_device();
+    screen.paint(&app);
+    let reason = screen.fall_back_if_failed().expect("the loss is noticed");
+    assert!(reason.contains("lost") || reason.contains("error"), "{reason}");
+    assert!(screen.gpu().is_none());
+    assert!(screen.fall_back_if_failed().is_none(), "reported once");
+    // the CPU painter takes over with the whole frame
+    screen.draw(&mut app, &world.1);
+    let (cpu, _) = render("summary", &world);
+    assert_same("after-device-loss", &screen.frame().unwrap(), &cpu);
+}
+
+#[test]
+fn gpu_scrolls_graphs_as_the_cpu_does() {
+    // the Performance page while the graph clock runs toward the newest sample: the rasters stay,
+    // each frame warps them to the clock, and the shader's warp must show what the CPU warp shows
+    let frames = testkit::frames((1..=SAMPLES).map(sample).collect(), 10 * SEC, STEP_NS);
+    let (prev, newest) = (&frames[frames.len() - 2], &frames[frames.len() - 1]);
+    let fonts = || Fonts::load().unwrap();
+    let m = fonts().metrics(1.0);
+    let px = (
+        u32::from(COLS) * u32::from(m.width),
+        u32::from(ROWS) * u32::from(m.height),
+    );
+    let make = |gpu: bool| {
+        let mut screen = Screen::new(fonts(), 1.0, px);
+        if gpu {
+            screen.use_gpu(test_renderer());
+        }
+        let settings = Settings {
+            graph_scroll: crate::settings::GraphScroll::Smooth,
+            ..Settings::default()
+        };
+        let bg = crate::theme::Theme::new(settings.tint()).bg_rgb();
+        let mut app = App::new(settings, caps(&screen.metrics, px, bg), Some("performance"));
+        app.resize(COLS);
+        let t0 = prev.0.snapshot.timestamp_ns;
+        app.on_frame(prev.0.clone());
+        app.clock.on_sample_at(t0, t0);
+        // the newest sample arrives; the clock then runs toward it
+        app.on_frame(newest.0.clone());
+        app.clock.on_sample_at(newest.0.snapshot.timestamp_ns, t0);
+        (screen, app, t0)
+    };
+    let (mut cpu, mut app_c, t0) = make(false);
+    let (mut gpu, mut app_g, _) = make(true);
+    let mut shown = Vec::new();
+    let mut last: Option<Canvas> = None;
+    let mut moved = 0;
+    for step_ms in [0u64, 16, 33, 50, 100, 170, 260, 380, 499] {
+        for (screen, app) in [(&mut cpu, &mut app_c), (&mut gpu, &mut app_g)] {
+            app.clock.tick(t0 + step_ms * 1_000_000);
+            app.now_ns = t0 + step_ms * 1_000_000;
+            screen.draw(app, &newest.1);
+            screen.paint(app);
+        }
+        assert_eq!(app_c.clock.shown(), app_g.clock.shown());
+        shown.push(app_c.clock.shown());
+        let c = cpu.frame().unwrap();
+        let g = gpu.frame().unwrap();
+        assert_same(&format!("performance-{step_ms}ms"), &g, &c);
+        // inside the graphs the warp alone decides: every pixel within 2 levels
+        for slot in &app_c.slots.items {
+            let (x0, y0) = (
+                u32::from(slot.area.x) * u32::from(m.width),
+                u32::from(slot.area.y) * u32::from(m.height),
+            );
+            let (w, h) = (
+                u32::from(slot.area.width) * u32::from(m.width),
+                u32::from(slot.area.height) * u32::from(m.height),
+            );
+            for y in y0..(y0 + h).min(c.height) {
+                for x in x0..(x0 + w).min(c.width) {
+                    let (a, b) = (c.get(x, y).unwrap(), g.get(x, y).unwrap());
+                    let d = a.iter().zip(&b).map(|(p, q)| p.abs_diff(*q)).max().unwrap();
+                    assert!(d <= 2, "{step_ms} ms, {} at ({x},{y}): cpu {a:?} gpu {b:?}", slot.key);
+                }
+            }
+        }
+        moved += usize::from(last.as_ref().is_some_and(|l| l.pixels != c.pixels));
+        last = Some(c);
+    }
+    assert!(
+        moved >= 6,
+        "the graphs scrolled between the steps ({moved} changed frames, clock {shown:?})"
+    );
 }
 
 /// The settings page's hint, followed by the settings file path.

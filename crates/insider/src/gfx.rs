@@ -164,6 +164,9 @@ pub struct Slots {
     pub items: Vec<ImageSlot>,
     /// eased value axes; the app moves its persistent set in for a draw and back out after
     pub scales: GraphScales,
+    /// shortest time between two shown images of a scrolling graph ([`scroll_step_due`]); `None`:
+    /// every visible step (settings `graphScrollMode`)
+    pub step_interval: Option<Duration>,
 }
 
 /// Time constant of the value-axis ease.
@@ -269,6 +272,7 @@ impl Slots {
             cell_px,
             items: Vec::new(),
             scales: GraphScales::default(),
+            step_interval: None,
         }
     }
 
@@ -488,6 +492,8 @@ pub fn sample_column(img: &RgbaImage, sx: f32, y: u32) -> Option<[u8; 4]> {
 
 #[derive(Debug)]
 struct Cached {
+    /// identity of this raster among the cache's ([`SlotImage::raster`])
+    id: u64,
     hash: u64,
     image: RgbaImage,
     /// `image` as packed pixels, what the warp reads
@@ -495,6 +501,8 @@ struct Cached {
     scroll: Option<Scroll>,
     /// source columns of the image last shown, and their map
     shown: Option<(Vec<f32>, ColumnMap)>,
+    /// when that image was first shown ([`scroll_step_due`])
+    shown_at: Option<Instant>,
 }
 
 /// Where each destination column of a warp reads: source column `x0` and the 8-bit weight of `x0 + 1`
@@ -715,6 +723,9 @@ pub fn warp_image(img: &RgbaImage, src: &[f32]) -> RgbaImage {
 #[derive(Clone, Copy, Debug)]
 pub struct SlotImage<'a> {
     pub area: Rect,
+    /// identity of the raster `px` holds: a new raster gets a new one, so a renderer that keeps the
+    /// raster in a texture knows when to upload it again
+    pub raster: u64,
     /// raster width in px; `px.len() / width` rows
     pub width: u32,
     pub px: &'a [u32],
@@ -819,6 +830,7 @@ impl OwnedSlotImage {
     pub fn as_slot(&self) -> SlotImage<'_> {
         SlotImage {
             area: self.area,
+            raster: self.px.as_ptr() as u64 ^ self.px.len() as u64,
             width: self.width,
             px: &self.px,
             map: &self.map,
@@ -833,6 +845,12 @@ pub struct Rasters {
     cache: HashMap<String, Cached>,
     /// slots of the last sync, in order, and whether each showed a new image
     order: Vec<(Rect, String, bool)>,
+    /// some graph holds a visible step for the scroll cap: paint again soon
+    behind: bool,
+    /// ignore [`Slots::step_interval`]: a renderer that warps on the GPU shows every visible step
+    uncapped: bool,
+    /// the last raster id handed out
+    next_id: u64,
 }
 
 impl Rasters {
@@ -840,10 +858,23 @@ impl Rasters {
         Self::default()
     }
 
-    /// Brings the cache in line with `slots` at `cell` device px per cell. A graph keeps the image it
-    /// showed until some column's source moved by [`MIN_VISIBLE_MOVE_PX`]; returns whether anything
-    /// shown changed (a new raster, a visible move, a slot added or gone).
+    /// Shows every visible step, whatever the scroll cap ([`Slots::step_interval`]): for the GPU
+    /// renderer, whose per-frame warp costs almost no CPU.
+    pub fn set_uncapped(&mut self, uncapped: bool) {
+        self.uncapped = uncapped;
+    }
+
+    /// [`Rasters::sync_at`] now.
     pub fn sync(&mut self, slots: &Slots, theme: &Theme, cell: (u16, u16)) -> bool {
+        self.sync_at(slots, theme, cell, Instant::now())
+    }
+
+    /// Brings the cache in line with `slots` at `cell` device px per cell at time `now`. A graph keeps
+    /// the image it showed until some column's source moved by [`MIN_VISIBLE_MOVE_PX`], and while
+    /// [`Slots::step_interval`] has not passed since it was shown ([`scroll_step_due`]); returns
+    /// whether anything shown changed (a new raster, a visible move, a slot added or gone).
+    pub fn sync_at(&mut self, slots: &Slots, theme: &Theme, cell: (u16, u16), now: Instant) -> bool {
+        self.behind = false;
         let before: Vec<(Rect, String)> = self.order.drain(..).map(|(a, k, _)| (a, k)).collect();
         if !slots.images {
             self.cache.clear();
@@ -863,14 +894,17 @@ impl Rasters {
             if !fresh {
                 let (image, scroll) = rasterize_slot(slot, theme, px, scale);
                 let px = pack_pixels(&image);
+                self.next_id += 1;
                 self.cache.insert(
                     slot.key.clone(),
                     Cached {
+                        id: self.next_id,
                         hash,
                         image,
                         px,
                         scroll,
                         shown: None,
+                        shown_at: None,
                     },
                 );
             }
@@ -880,15 +914,26 @@ impl Rasters {
                     .shown
                     .as_ref()
                     .is_none_or(|(old, _)| max_source_move(old, &src) >= MIN_VISIBLE_MOVE_PX);
+                let cap = if self.uncapped { None } else { slots.step_interval };
+                let held = moved && c.shown.is_some() && !scroll_step_due(now, c.shown_at, cap);
+                self.behind |= held;
+                let moved = moved && !held;
                 if moved {
                     let map = ColumnMap::new(&src, c.image.width);
                     c.shown = Some((src, map));
+                    c.shown_at = Some(now);
                 }
                 self.order.push((slot.area, slot.key.clone(), moved));
             }
         }
         let now: Vec<(Rect, String)> = self.order.iter().map(|(a, k, _)| (*a, k.clone())).collect();
         now != before || self.order.iter().any(|(_, _, moved)| *moved)
+    }
+
+    /// Some graph trails the clock because the scroll cap held its last visible step: paint again at
+    /// the animation frame even if nothing else changed, so the step shows once the cap allows.
+    pub fn needs_sync(&self) -> bool {
+        self.behind
     }
 
     /// Images of the last [`Rasters::sync`], in slot order.
@@ -900,6 +945,7 @@ impl Rasters {
                 let (_, map) = c.shown.as_ref()?;
                 Some(SlotImage {
                     area: *area,
+                    raster: c.id,
                     width: c.image.width,
                     px: &c.px,
                     map,
@@ -958,6 +1004,8 @@ struct Warp {
     width: u32,
     px: Vec<u32>,
     shown: Option<Vec<f32>>,
+    /// when the shown image went out ([`scroll_step_due`])
+    shown_at: Option<Instant>,
     buf: Vec<u8>,
 }
 
@@ -967,6 +1015,7 @@ impl Warp {
             width: raster.width,
             px: pack_pixels(raster),
             shown: None,
+            shown_at: None,
             buf: Vec::new(),
         }
     }
@@ -995,6 +1044,17 @@ pub const DIRECT_MAX_INTERVAL: Duration = Duration::from_millis(250);
 /// [`DIRECT_MAX_INTERVAL`], so a slow link or encode can't swamp the terminal.
 pub fn direct_interval(cost: Duration) -> Duration {
     (cost * DIRECT_COST_FACTOR).clamp(crate::app::ANIMATION_FRAME, DIRECT_MAX_INTERVAL)
+}
+
+/// A scrolling graph whose image was last shown at `last` may show a new clock step at `now`: always
+/// without a cap (`interval` `None`) or a shown image, else once `interval` has passed. A held step is
+/// not lost: the graph trails the clock and the latest step goes out at the next sync past the
+/// interval, still an exact warp. A new raster (a new sample) is not held.
+pub fn scroll_step_due(now: Instant, last: Option<Instant>, interval: Option<Duration>) -> bool {
+    match (last, interval) {
+        (Some(t), Some(i)) => now.saturating_duration_since(t) >= i,
+        _ => true,
+    }
 }
 
 /// A direct per-step upload may go out at `now` after the last one at `last` that cost `cost`.
@@ -1220,6 +1280,7 @@ impl Gfx {
                         Some(esc) => {
                             out.push_str(&esc);
                             self.behind.remove(key);
+                            warp.shown_at = Some(now);
                         }
                         None => {
                             self.behind.insert(key.clone());
@@ -1270,6 +1331,10 @@ impl Gfx {
                     .shown
                     .as_ref()
                     .is_none_or(|old| max_source_move(old, &src) >= MIN_VISIBLE_MOVE_PX);
+                // a visible step too soon after the last shown image waits ([`scroll_step_due`]); it
+                // trails the clock, so a later sync sends the step current then
+                let held = moved && !scroll_step_due(now, warp.shown_at, slots.step_interval);
+                let moved = moved && !held;
                 // the backlog is checked only where an upload follows: an abandoned backlog (its newest
                 // object unlinked too) is answered by sending the current image at once, past the
                 // direct rate limit should shared memory fail. A graph that did not move keeps its
@@ -1290,6 +1355,7 @@ impl Gfx {
                         Some(esc) => {
                             out.push_str(&esc);
                             self.behind.remove(key);
+                            warp.shown_at = Some(now);
                             // kitty deletes an image's placements when data is re-sent under its id
                             // (graphics protocol § Display images on screen: "re-transmitting image
                             // data for a specific id ... all its placements must be deleted"): place
@@ -1300,6 +1366,8 @@ impl Gfx {
                             self.behind.insert(key.clone());
                         }
                     }
+                } else if held {
+                    self.behind.insert(key.clone());
                 } else {
                     self.behind.remove(key);
                 }
@@ -3499,10 +3567,15 @@ mod tests {
     const BUDGET_TICKS: u64 = 63;
 
     fn budget_slots(shown: u64, newest: u64) -> Slots {
+        budget_slots_capped(shown, newest, None)
+    }
+
+    fn budget_slots_capped(shown: u64, newest: u64, cap: Option<Duration>) -> Slots {
         let points = (0..=newest / 500_000_000)
             .map(|k| Point::value(k * 500_000_000, 50.0 + 30.0 * (k as f64 * 0.7).sin()))
             .collect();
         let mut s = Slots::new(true, Some((8, 17)));
+        s.step_interval = cap;
         s.push(ImageSlot {
             key: "performance.cpu".into(),
             area: Rect::new(0, 0, 142, 45),
@@ -3526,15 +3599,19 @@ mod tests {
 
     /// Per frame of one GUI run: (sync, draw, drew). The window repaints only when something shown
     /// changed.
-    fn budget_gui(theme: &Theme, frames: &[(u64, u64, Instant)]) -> Vec<(Duration, Duration, bool)> {
+    fn budget_gui(
+        theme: &Theme,
+        frames: &[(u64, u64, Instant)],
+        cap: Option<Duration>,
+    ) -> Vec<(Duration, Duration, bool)> {
         let mut rasters = Rasters::new();
         let mut canvas = vec![0u32; 1136 * 765];
         frames
             .iter()
-            .map(|&(shown, newest, _)| {
-                let slots = budget_slots(shown, newest);
+            .map(|&(shown, newest, wall)| {
+                let slots = budget_slots_capped(shown, newest, cap);
                 let t = Instant::now();
-                let changed = rasters.sync(&slots, theme, (8, 17));
+                let changed = rasters.sync_at(&slots, theme, (8, 17), wall);
                 let sync = t.elapsed();
                 let t = Instant::now();
                 if changed {
@@ -3547,14 +3624,48 @@ mod tests {
             .collect()
     }
 
+    /// Per frame of one GUI run on the GPU renderer (uncapped, as it runs): (sync, draw, drew), the
+    /// draw being the CPU's part of a frame (column table, quads, command submission). Each frame
+    /// waits for the GPU before the next starts; that wait is not counted.
+    fn budget_gpu(
+        theme: &Theme,
+        frames: &[(u64, u64, Instant)],
+        renderer: &mut crate::gui::gpu::Renderer,
+    ) -> Vec<(Duration, Duration, bool)> {
+        let mut rasters = Rasters::new();
+        rasters.set_uncapped(true);
+        let m = crate::gui::font::Fonts::load().unwrap().metrics(1.0);
+        frames
+            .iter()
+            .map(|&(shown, newest, wall)| {
+                let slots = budget_slots(shown, newest);
+                let t = Instant::now();
+                let changed = rasters.sync_at(&slots, theme, (8, 17), wall);
+                let sync = t.elapsed();
+                let t = Instant::now();
+                if changed {
+                    renderer.render((1136, 765), theme.bg_rgb(), &rasters.images(), &[], &m);
+                }
+                let draw = t.elapsed();
+                renderer.wait_idle();
+                (sync, draw, changed)
+            })
+            .collect()
+    }
+
     /// Per frame of one kitty run with `medium` and a terminal that keeps up: (time, re-rasterised,
     /// images sent).
-    fn budget_kitty(theme: &Theme, frames: &[(u64, u64, Instant)], medium: Medium) -> Vec<(Duration, bool, usize)> {
+    fn budget_kitty(
+        theme: &Theme,
+        frames: &[(u64, u64, Instant)],
+        medium: Medium,
+        cap: Option<Duration>,
+    ) -> Vec<(Duration, bool, usize)> {
         let mut gfx = Gfx::new(ImageManager::new(medium));
         let out = frames
             .iter()
             .map(|&(shown, newest, wall)| {
-                let slots = budget_slots(shown, newest);
+                let slots = budget_slots_capped(shown, newest, cap);
                 let before = gfx.scroll("performance.cpu").map(|s| s.shown0);
                 let t = Instant::now();
                 let out = gfx.sync_at(&slots, theme, wall);
@@ -3585,7 +3696,6 @@ mod tests {
         const RUNS: usize = 9;
         let theme = Theme::default();
         let frames = budget_frames();
-        let second = BUDGET_TICKS as usize..frames.len();
         let report = |name: &str, total: Duration, images: usize| {
             eprintln!(
                 "BUDGET {name}: {:.1} ms CPU per simulated second ({:.1} % of a core), {images} images",
@@ -3603,7 +3713,37 @@ mod tests {
             .min()
             .unwrap();
         eprintln!("BUDGET one redraw (rasterize_slot, 1136×765 + overscan): {raster:?}");
-        let runs: Vec<_> = (0..RUNS).map(|_| budget_gui(&theme, &frames)).collect();
+        for mode in [
+            crate::settings::GraphScroll::Efficient,
+            crate::settings::GraphScroll::Smooth,
+        ] {
+            let cap = mode.step_interval();
+            eprintln!("BUDGET mode {mode:?}");
+            budget_report(&theme, &frames, cap, &report);
+        }
+        // the GUI on the GPU: every visible step, the warp on the GPU
+        let mut renderer = crate::gui::golden::test_renderer();
+        eprintln!("BUDGET gui on the GPU ({})", crate::gui::gpu::describe(renderer.info()));
+        let runs: Vec<_> = (0..9).map(|_| budget_gpu(&theme, &frames, &mut renderer)).collect();
+        let times = fastest(&runs, |t| t.0 + t.1);
+        let measured = &times[BUDGET_TICKS as usize..];
+        let sync: Duration = measured.iter().map(|t| t.0).sum();
+        let draw: Duration = measured.iter().map(|t| t.1).sum();
+        let drawn = measured.iter().filter(|t| t.2).count();
+        report("gui gpu", sync + draw, drawn);
+        report("  gui gpu sync (rasters, columns)", sync, 0);
+        report("  gui gpu frames (CPU side)", draw, drawn);
+    }
+
+    fn budget_report(
+        theme: &Theme,
+        frames: &[(u64, u64, Instant)],
+        cap: Option<Duration>,
+        report: &dyn Fn(&str, Duration, usize),
+    ) {
+        const RUNS: usize = 9;
+        let second = BUDGET_TICKS as usize..frames.len();
+        let runs: Vec<_> = (0..RUNS).map(|_| budget_gui(theme, frames, cap)).collect();
         let times = fastest(&runs, |t| t.0 + t.1);
         let measured = &times[second.clone()];
         let sync: Duration = measured.iter().map(|t| t.0).sum();
@@ -3616,7 +3756,7 @@ mod tests {
             if cfg!(not(unix)) && medium == Medium::SharedMemory {
                 continue;
             }
-            let runs: Vec<_> = (0..RUNS).map(|_| budget_kitty(&theme, &frames, medium)).collect();
+            let runs: Vec<_> = (0..RUNS).map(|_| budget_kitty(theme, frames, medium, cap)).collect();
             let times = fastest(&runs, |t| t.0);
             let measured = &times[second.clone()];
             let total: Duration = measured.iter().map(|t| t.0).sum();
@@ -3626,6 +3766,144 @@ mod tests {
             report(&format!("  kitty {medium:?} syncs that re-rasterised"), raster, 0);
             report(&format!("  kitty {medium:?} scrolling steps"), total - raster, 0);
         }
+    }
+
+    #[test]
+    fn scroll_step_due_rule() {
+        let t0 = Instant::now();
+        let cap = Some(Duration::from_millis(50));
+        assert!(scroll_step_due(t0, None, cap), "nothing shown yet");
+        assert!(scroll_step_due(t0, Some(t0), None), "no cap");
+        assert!(!scroll_step_due(t0 + Duration::from_millis(49), Some(t0), cap));
+        assert!(scroll_step_due(t0 + Duration::from_millis(50), Some(t0), cap));
+        // a clock that went backwards never holds for good
+        assert!(!scroll_step_due(t0, Some(t0 + Duration::from_secs(1)), cap));
+    }
+
+    /// Shown images per frame of [`budget_frames`] (two simulated seconds, a tick every 16 ms) with
+    /// the scroll cap `cap`: kitty over shared memory (uploads) and the GUI (new images).
+    fn shown_per_frame(cap: Option<Duration>) -> (Vec<usize>, Vec<usize>) {
+        let theme = Theme::default();
+        let frames = budget_frames();
+        let mut kitty = Vec::new();
+        let mut gfx = Gfx::new(ImageManager::new(Medium::SharedMemory));
+        if cfg!(unix) {
+            for &(shown, newest, wall) in &frames {
+                let out = gfx.sync_at(&budget_slots_capped(shown, newest, cap), &theme, wall);
+                assert!(every_upload_is_placed(&out));
+                kitty.push(out.matches("a=t,").count());
+                for id in gfx.placed.values().map(|p| p.id).collect::<Vec<_>>() {
+                    gfx.manager.simulate_terminal_read(id);
+                }
+            }
+            gfx.clear();
+        }
+        let mut rasters = Rasters::new();
+        let gui = frames
+            .iter()
+            .map(|&(shown, newest, wall)| {
+                usize::from(rasters.sync_at(&budget_slots_capped(shown, newest, cap), &theme, (8, 17), wall))
+            })
+            .collect();
+        (kitty, gui)
+    }
+
+    #[test]
+    fn efficient_scrolling_caps_shown_images() {
+        let cap = crate::settings::GraphScroll::Efficient.step_interval();
+        let (kitty_eff, gui_eff) = shown_per_frame(cap);
+        let (kitty_smooth, gui_smooth) = shown_per_frame(None);
+        let second = BUDGET_TICKS as usize..;
+        let per_sec = |v: &[usize]| v[second.clone()].iter().sum::<usize>();
+        let limit = crate::settings::GraphScroll::EFFICIENT_PER_SEC as usize;
+        for (what, eff, smooth) in [("gui", &gui_eff, &gui_smooth), ("kitty", &kitty_eff, &kitty_smooth)] {
+            if what == "kitty" && cfg!(not(unix)) {
+                continue;
+            }
+            let (e, s) = (per_sec(eff), per_sec(smooth));
+            // the 1:1 quarter moves a px each 31 ms tick pair: smooth shows ~every other 16 ms tick
+            assert!(
+                e <= limit,
+                "{what}: efficient shows {e} images in a second, cap {limit}"
+            );
+            assert!(e >= limit * 3 / 4, "{what}: efficient still scrolls ({e}/s)");
+            assert!(s > limit, "{what}: smooth is uncapped ({s}/s)");
+            // never two shown images closer than the cap (16 ms frames: at least 4 frames apart)
+            let at: Vec<usize> = eff
+                .iter()
+                .enumerate()
+                .filter(|(_, n)| **n > 0)
+                .map(|(i, _)| i)
+                .collect();
+            for w in at.windows(2) {
+                assert!(
+                    (w[1] - w[0]) * 16 >= 50 || at_new_sample(w[1]),
+                    "{what}: frames {} and {} closer than the cap",
+                    w[0],
+                    w[1]
+                );
+            }
+        }
+    }
+
+    /// Whether frame `i` of [`budget_frames`] brings a new sample (a re-raster, never held).
+    fn at_new_sample(i: usize) -> bool {
+        let f = budget_frames();
+        i > 0 && f[i].1 != f[i - 1].1
+    }
+
+    #[test]
+    fn a_held_step_catches_up() {
+        // the clock moves one visible step, then stops: the held step still goes out once the cap
+        // passes, and the graph asks to be synced again meanwhile so it doesn't stall
+        let theme = Theme::default();
+        let cap = Some(Duration::from_millis(50));
+        let t0 = Instant::now();
+        let ms = |i: u64| t0 + Duration::from_millis(i);
+        let slots = |shown: u64| {
+            let mut s = scrolling(shown);
+            s.step_interval = cap;
+            s
+        };
+        let shown0 = 1000 * P * NPP;
+        for medium in [Medium::Direct, Medium::SharedMemory] {
+            if cfg!(not(unix)) && medium == Medium::SharedMemory {
+                continue;
+            }
+            let mut gfx = Gfx::new(ImageManager::new(medium));
+            assert_eq!(gfx.sync_at(&slots(shown0), &theme, ms(0)).matches("a=t,").count(), 1);
+            gfx.after_write(Duration::ZERO);
+            gfx.manager.simulate_terminal_read(gfx.placed["g"].id);
+            // one step at 20 ms: inside the cap, held
+            let out = gfx.sync_at(&slots(shown0 + NPP), &theme, ms(20));
+            assert_eq!(out.matches("a=t,").count(), 0, "{medium:?}: held by the cap");
+            assert!(gfx.needs_sync(), "{medium:?}: trails the clock, sync again");
+            // the clock stops; at 40 ms still held, at 60 ms the latest step goes out
+            assert_eq!(
+                gfx.sync_at(&slots(shown0 + NPP), &theme, ms(40))
+                    .matches("a=t,")
+                    .count(),
+                0
+            );
+            let out = gfx.sync_at(&slots(shown0 + NPP), &theme, ms(60));
+            assert_eq!(out.matches("a=t,").count(), 1, "{medium:?}: caught up");
+            assert!(every_upload_is_placed(&out));
+            assert_eq!(gfx.shown_steps("g"), Some(1.0));
+            assert!(!gfx.needs_sync(), "{medium:?}: caught up, no more syncs");
+            gfx.manager.simulate_terminal_read(gfx.placed["g"].id);
+            gfx.clear();
+        }
+        // the GUI likewise
+        let mut r = Rasters::new();
+        assert!(r.sync_at(&slots(shown0), &theme, (8, 16), ms(0)));
+        assert!(!r.sync_at(&slots(shown0 + NPP), &theme, (8, 16), ms(20)), "held");
+        assert!(r.needs_sync());
+        assert!(!r.sync_at(&slots(shown0 + NPP), &theme, (8, 16), ms(40)));
+        assert!(r.sync_at(&slots(shown0 + NPP), &theme, (8, 16), ms(60)), "caught up");
+        assert!(!r.needs_sync());
+        let (src, _) = r.cache["g"].shown.as_ref().unwrap();
+        let x = src.len() - 1;
+        assert_eq!((src[x] - x as f32).round(), 1.0, "the latest step");
     }
 
     #[test]

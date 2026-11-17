@@ -1,19 +1,20 @@
-//! The native window front end: winit for the window and input, softbuffer for presenting, the
-//! same [`App`] and [`Session`] as the Kitty TUI. Drawing goes through a ratatui grid that
-//! [`paint::paint`] turns into pixels the way kitty composes cells, images and sized text.
+//! The native window front end: winit for the window and input, the same [`App`] and [`Session`]
+//! as the Kitty TUI. Drawing goes through a ratatui grid composed the way kitty composes cells,
+//! images and sized text: on the GPU ([`gpu`], wgpu) when an adapter works, else by
+//! [`paint::paint`] into pixels presented with softbuffer (`INSIDER_GUI_RENDERER` forces either).
 
 pub mod font;
+pub mod gpu;
 pub mod input;
 pub mod paint;
 pub mod screen;
 
 #[cfg(test)]
-mod golden;
+pub(crate) mod golden;
 
 use std::io::{self, Write};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -118,10 +119,29 @@ pub fn cursor_icon(shape: PointerShape) -> CursorIcon {
     }
 }
 
+/// What the dump header reports about the window: its display, renderer, size and frame count.
+pub struct DumpHeader<'a> {
+    pub display: &'a str,
+    /// `gpu <backend> <adapter>` or `cpu`
+    pub renderer: &'a str,
+    pub grid: (u16, u16),
+    pub px: (u32, u32),
+    pub scale: f64,
+    pub frame: u64,
+}
+
 /// The dump file text: header lines, then the grid rows.
-pub fn dump_text(display: &str, grid: (u16, u16), px: (u32, u32), scale: f64, frame: u64, rows: &[String]) -> String {
+pub fn dump_text(h: &DumpHeader<'_>, rows: &[String]) -> String {
+    let DumpHeader {
+        display,
+        renderer,
+        grid,
+        px,
+        scale,
+        frame,
+    } = h;
     let mut s = format!(
-        "display: {display}\nsize: {}x{} {}x{} scale {scale}\nframe: {frame}\n",
+        "display: {display}\nrenderer: {renderer}\nsize: {}x{} {}x{} scale {scale}\nframe: {frame}\n",
         grid.0, grid.1, px.0, px.1
     );
     for r in rows {
@@ -155,14 +175,51 @@ fn gui_error(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
 }
 
-type Surface = softbuffer::Surface<Rc<Window>, Rc<Window>>;
+type Surface = softbuffer::Surface<Arc<Window>, Arc<Window>>;
+
+/// Where frames go: a softbuffer surface the CPU painter's canvas is copied to, or the GPU's.
+enum Output {
+    Cpu {
+        surface: Surface,
+        /// size the surface was last resized to
+        px: (u32, u32),
+    },
+    Gpu(gpu::Presenter),
+}
+
+/// The output for `window` and the renderer it needs: the GPU when it starts (always when forced),
+/// else the CPU painter. Returns the dump's renderer line.
+fn output(window: &Arc<Window>, screen: &mut Screen) -> io::Result<(Output, String)> {
+    let choice = gpu::choice()?;
+    if choice != gpu::Choice::Cpu {
+        match gpu::for_window(window.clone()) {
+            Ok((renderer, presenter)) => {
+                // the dump reports it; stderr stays the display line alone, as the e2e checks
+                let what = gpu::describe(renderer.info());
+                screen.use_gpu(renderer);
+                return Ok((Output::Gpu(presenter), what));
+            }
+            Err(e) if choice == gpu::Choice::Gpu => {
+                return Err(io::Error::other(format!("{}=gpu: {e}", gpu::RENDERER_ENV)));
+            }
+            Err(e) => eprintln!("insider: gui renderer cpu (no GPU: {e})"),
+        }
+    }
+    Ok((cpu_output(window)?, "cpu".into()))
+}
+
+fn cpu_output(window: &Arc<Window>) -> io::Result<Output> {
+    let context = softbuffer::Context::new(window.clone()).map_err(gui_error)?;
+    let surface = Surface::new(&context, window.clone()).map_err(gui_error)?;
+    Ok(Output::Cpu { surface, px: (0, 0) })
+}
 
 /// A live window with its app and engine.
 struct Running {
-    window: Rc<Window>,
-    surface: Surface,
-    /// size the surface was last resized to
-    surface_px: (u32, u32),
+    window: Arc<Window>,
+    output: Output,
+    /// the dump's renderer line
+    renderer: String,
     screen: Screen,
     app: App,
     session: Session,
@@ -174,6 +231,8 @@ struct Running {
     /// the window system showed (part of) the window afresh since the last present ([`exposes`]):
     /// the next redraw presents even when nothing changed
     exposed: bool,
+    /// the last present found no surface texture: retry at the animation frame ([`redraw_due`])
+    retry: bool,
     frames: u64,
     last_draw: Option<Instant>,
 }
@@ -185,6 +244,14 @@ fn exposes(event: &WindowEvent) -> bool {
         event,
         WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Occluded(false)
     )
+}
+
+/// Whether a frame that animates (a running animation, a held graph step, a present to retry) is
+/// due at `now`: at most once per [`ANIMATION_FRAME`] since the last draw. A retried present waits
+/// here rather than asking for a redraw from inside one, which would spin while a surface keeps
+/// answering occluded or timeout; an expose (`Occluded(false)`) still redraws at once.
+fn redraw_due(animating: bool, last_draw: Option<Instant>, now: Instant) -> bool {
+    animating && last_draw.is_none_or(|t| now.saturating_duration_since(t) >= ANIMATION_FRAME)
 }
 
 /// Whether a redraw may skip presenting: the app asked for it (`asked`), nothing visible changed, no
@@ -268,7 +335,19 @@ impl Running {
         }
     }
 
+    /// Switches to the CPU painter and softbuffer when the GPU renderer failed; logged once.
+    fn fall_back_if_gpu_failed(&mut self) -> io::Result<()> {
+        if let Some(reason) = self.screen.fall_back_if_failed() {
+            eprintln!("insider: gui renderer cpu ({reason})");
+            self.output = cpu_output(&self.window)?;
+            self.renderer = "cpu".into();
+            self.exposed = true;
+        }
+        Ok(())
+    }
+
     fn redraw(&mut self, dump: Option<&Path>, shot: Option<&Path>) -> io::Result<()> {
+        self.fall_back_if_gpu_failed()?;
         self.app.now_ns = self.session.now_ns();
         let changed = {
             let history = self.session.history();
@@ -280,40 +359,71 @@ impl Running {
         let asked = std::mem::take(&mut self.dirty);
         self.last_draw = Some(Instant::now());
         if skip_present(self.display, asked, changed, self.exposed, self.frames) {
-            // the canvas still holds the frame on screen: a screenshot request is served from it
+            // the frame on screen is still the last one drawn: a screenshot request is served from it
             if let Some(path) = shot {
-                serve_shot(path, || self.screen.canvas.to_png())?;
+                serve_shot(path, || self.screen.frame()?.to_png())?;
             }
             return Ok(());
         }
-        self.exposed = false;
-        let (w, h) = (self.screen.canvas.width, self.screen.canvas.height);
+        let (w, h) = self.screen.px();
         let (Some(nw), Some(nh)) = (NonZeroU32::new(w), NonZeroU32::new(h)) else {
             return Ok(());
         };
-        if self.surface_px != (w, h) {
-            self.surface.resize(nw, nh).map_err(gui_error)?;
-            self.surface_px = (w, h);
+        match &mut self.output {
+            Output::Cpu { surface, px } => {
+                if *px != (w, h) {
+                    surface.resize(nw, nh).map_err(gui_error)?;
+                    *px = (w, h);
+                }
+                let mut buf = surface.buffer_mut().map_err(gui_error)?;
+                let n = buf.len().min(self.screen.canvas.pixels.len());
+                buf[..n].copy_from_slice(&self.screen.canvas.pixels[..n]);
+                buf.present().map_err(gui_error)?;
+            }
+            Output::Gpu(presenter) => {
+                let Some(renderer) = self.screen.gpu() else {
+                    return Ok(());
+                };
+                let presented = match presenter.present(renderer, (w, h)) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        // a surface that errors is the GPU failing: paint on the CPU from the next frame
+                        renderer.fail(e.to_string());
+                        self.exposed = true;
+                        self.retry = true;
+                        return Ok(());
+                    }
+                };
+                if !presented {
+                    // no surface texture this time (occluded, timeout, reconfigured): the frame stays
+                    // due and about_to_wait retries it at the animation frame, never at once, so a
+                    // surface that keeps refusing does not spin a core
+                    self.exposed = true;
+                    self.retry = true;
+                    return Ok(());
+                }
+            }
         }
-        let mut buf = self.surface.buffer_mut().map_err(gui_error)?;
-        let n = buf.len().min(self.screen.canvas.pixels.len());
-        buf[..n].copy_from_slice(&self.screen.canvas.pixels[..n]);
-        buf.present().map_err(gui_error)?;
+        self.exposed = false;
+        self.retry = false;
         self.frames += 1;
         if let Some(path) = dump {
             let text = dump_text(
-                self.display,
-                self.screen.grid(),
-                (w, h),
-                self.window.scale_factor(),
-                self.frames,
+                &DumpHeader {
+                    display: self.display,
+                    renderer: &self.renderer,
+                    grid: self.screen.grid(),
+                    px: (w, h),
+                    scale: self.window.scale_factor(),
+                    frame: self.frames,
+                },
                 &self.screen.screen_rows(&self.app.overlays()),
             );
             write_atomic(path, &text)?;
         }
         if let Some(path) = shot {
-            // the presented pixels: the canvas at the surface's physical size
-            serve_shot(path, || self.screen.canvas.to_png())?;
+            // the presented pixels, at the surface's physical size (read back from the GPU there)
+            serve_shot(path, || self.screen.frame()?.to_png())?;
         }
         Ok(())
     }
@@ -336,15 +446,14 @@ impl Gui {
             .with_title("insider")
             .with_inner_size(LogicalSize::new(1280.0, 800.0))
             .with_min_inner_size(LogicalSize::new(480.0, 300.0));
-        let window = Rc::new(event_loop.create_window(attrs).map_err(gui_error)?);
+        let window = Arc::new(event_loop.create_window(attrs).map_err(gui_error)?);
         let display = window.window_handle().map_or("other", |h| display_name(&h.as_raw()));
         eprintln!("insider: gui display {display}");
-        let context = softbuffer::Context::new(window.clone()).map_err(gui_error)?;
-        let surface = Surface::new(&context, window.clone()).map_err(gui_error)?;
         let fonts = Fonts::load()?;
         let size = window.inner_size();
         let px = (size.width, size.height);
-        let screen = Screen::new(fonts, window.scale_factor(), px);
+        let mut screen = Screen::new(fonts, window.scale_factor(), px);
+        let (output, renderer) = output(&window, &mut screen)?;
         let loaded = self.loaded.take().unwrap_or_default();
         let bg = crate::theme::Theme::new(loaded.settings.tint()).bg_rgb();
         let caps = screen::caps(&screen.metrics, px, bg);
@@ -363,8 +472,8 @@ impl Gui {
         app.resize(screen.grid().0);
         Ok(Running {
             window,
-            surface,
-            surface_px: (0, 0),
+            output,
+            renderer,
             screen,
             app,
             session,
@@ -374,6 +483,7 @@ impl Gui {
             display,
             dirty: true,
             exposed: true,
+            retry: false,
             frames: 0,
             last_draw: None,
         })
@@ -468,7 +578,9 @@ impl ApplicationHandler<UserEvent> for Gui {
             return;
         }
         let now = Instant::now();
-        if r.app.animating && r.last_draw.is_none_or(|t| now.duration_since(t) >= ANIMATION_FRAME) {
+        // a graph step held by the scroll cap shows at a later frame, as an animation does
+        let animating = r.app.animating || r.screen.needs_sync() || r.retry;
+        if redraw_due(animating, r.last_draw, now) {
             r.dirty = true;
         }
         if r.dirty {
@@ -477,7 +589,7 @@ impl ApplicationHandler<UserEvent> for Gui {
         let wait = next_wait(&Waits {
             now,
             tick: r.session.tick_deadline(&r.app),
-            animating: r.app.animating,
+            animating,
         });
         event_loop.set_control_flow(ControlFlow::WaitUntil(now + wait));
     }
@@ -522,6 +634,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_refused_present_retries_at_the_animation_frame() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + std::time::Duration::from_millis(ms);
+        // just drawn and refused: not before the animation frame
+        assert!(!redraw_due(true, Some(t0), at(0)));
+        assert!(!redraw_due(true, Some(t0), at(32)));
+        assert!(redraw_due(true, Some(t0), at(33)));
+        assert!(redraw_due(true, None, t0), "nothing drawn yet");
+        assert!(!redraw_due(false, Some(t0), at(1000)), "nothing to retry");
+        // a surface answering occluded every frame: at most one redraw per animation frame
+        let mut last = Some(t0);
+        let mut draws = 0;
+        for ms in 0..1000 {
+            if redraw_due(true, last, at(ms)) {
+                draws += 1;
+                last = Some(at(ms));
+            }
+        }
+        assert!(draws <= 1000 / 33 + 1, "{draws} redraws in a second");
+    }
+
+    #[test]
     fn exposes_force_a_present() {
         assert!(exposes(&WindowEvent::Resized(PhysicalSize::new(10, 10))));
         assert!(exposes(&WindowEvent::Occluded(false)));
@@ -547,10 +681,20 @@ mod tests {
     #[test]
     fn dump_format() {
         let rows = vec!["INSIDER".to_string(), String::new(), "x".to_string()];
-        let t = dump_text("appkit", (110, 34), (1280, 800), 2.0, 3, &rows);
+        let t = dump_text(
+            &DumpHeader {
+                display: "appkit",
+                renderer: "gpu Metal Apple M1",
+                grid: (110, 34),
+                px: (1280, 800),
+                scale: 2.0,
+                frame: 3,
+            },
+            &rows,
+        );
         assert_eq!(
             t,
-            "display: appkit\nsize: 110x34 1280x800 scale 2\nframe: 3\nINSIDER\n\nx\n"
+            "display: appkit\nrenderer: gpu Metal Apple M1\nsize: 110x34 1280x800 scale 2\nframe: 3\nINSIDER\n\nx\n"
         );
         let dir = std::env::temp_dir().join(format!("insider-dump-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

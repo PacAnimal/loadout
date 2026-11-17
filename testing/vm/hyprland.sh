@@ -25,7 +25,7 @@ url=https://cloud-images.ubuntu.com/releases/26.04/release-$release/ubuntu-26.04
 sha256=cf3b8472b84e7de37cdc2d2e9a9bf82b3edf0ab97113a1422eff048f26688e2f
 # the archive as it was on the image's release day, so the package layer is the same whoever builds it
 snapshot=${release}T000000Z
-packages=(hyprland seatd grim wtype wlrctl jq stress-ng libgl1-mesa-dri libegl-mesa0 libgbm1)
+packages=(hyprland seatd grim wtype wlrctl jq stress-ng libgl1-mesa-dri libegl-mesa0 libgbm1 mesa-vulkan-drivers libvulkan1)
 cache="${XDG_CACHE_HOME:-$HOME/.cache}/insider-vm"
 stamp="$(date -u +%Y%m%dT%H%M%SZ)"
 out="$src/test-output/$stamp-hyprland"

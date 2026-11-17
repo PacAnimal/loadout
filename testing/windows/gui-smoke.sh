@@ -102,6 +102,12 @@ wait_for 90 "dump showing display win32, frame >= 2 and PAGES" up_and shows_page
 first="$(frame)"
 wait_for 30 "frame after $first (the window stopped redrawing)" up_and later_frame
 echo "   frames $first -> $(frame)"
+# graphics-accelerated: wgpu on the hardware adapter, or WARP in a session without one
+renderer="$(sed -n 's/^renderer: \(.*\)\r*$/\1/p' "$dir/dump.txt" | head -n 1 | tr -d '\r')"
+case "$renderer" in
+	gpu\ *) echo "   renderer: $renderer" ;;
+	*) fail "dump says 'renderer: ${renderer:-<none>}', expected 'renderer: gpu …'" ;;
+esac
 
 # evidence that pixels reached the window, not just text: insider writes its presented canvas on request
 # (INSIDER_GUI_SHOT), which needs no visible desktop, unlike a screen copy in a disconnected RDP session

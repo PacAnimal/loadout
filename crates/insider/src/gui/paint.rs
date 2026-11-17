@@ -2,6 +2,9 @@
 //! order kitty composes them (base → images at `IMAGE_Z` → explicit cell backgrounds → glyphs →
 //! sized text and links).
 
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
+
 use ratatui::buffer::{Buffer, CellDiffOption};
 use ratatui::style::{Color, Modifier, Style};
 
@@ -214,8 +217,55 @@ pub fn underline_y(m: &CellMetrics) -> u32 {
     (u32::from(m.baseline) + m.stroke()).min(u32::from(m.height).saturating_sub(m.stroke()))
 }
 
-fn underline(canvas: &mut Canvas, x: i64, y: i64, w: u32, m: &CellMetrics, rgb: [u8; 3]) {
-    canvas.fill(x, y + i64::from(underline_y(m)), w, m.stroke(), rgb);
+/// One drawing step after the images, in paint order: what both renderers execute.
+#[derive(Clone, Debug)]
+pub enum Op {
+    /// an opaque rectangle (replaces what is there)
+    Fill {
+        x: i64,
+        y: i64,
+        w: u32,
+        h: u32,
+        rgb: [u8; 3],
+    },
+    /// a coverage mask in `rgb`, its top left at (x, y)
+    Mask {
+        x: i64,
+        y: i64,
+        mask: Rc<Mask>,
+        rgb: [u8; 3],
+        key: MaskKey,
+    },
+}
+
+/// Identity of a mask's contents, for a renderer that caches them (the GPU glyph atlas).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MaskKey {
+    /// a font-cache glyph: the allocation's address, valid while a clone of the `Rc` is held
+    Shared(usize),
+    /// sized text: a hash of what it was made from
+    Sized(u64),
+}
+
+fn glyph_op(x: i64, y: i64, g: Rc<Mask>, rgb: [u8; 3]) -> Op {
+    let key = MaskKey::Shared(Rc::as_ptr(&g) as usize);
+    Op::Mask {
+        x: x + i64::from(g.x),
+        y: y + i64::from(g.y),
+        mask: g,
+        rgb,
+        key,
+    }
+}
+
+fn underline(ops: &mut Vec<Op>, x: i64, y: i64, w: u32, m: &CellMetrics, rgb: [u8; 3]) {
+    ops.push(Op::Fill {
+        x,
+        y: y + i64::from(underline_y(m)),
+        w,
+        h: m.stroke(),
+        rgb,
+    });
 }
 
 /// What text drawing needs besides the canvas.
@@ -227,7 +277,7 @@ struct Pen<'a> {
 }
 
 /// Grid text of `style` at cell (col, row), one char per cell; for link overlays.
-fn grid_text(canvas: &mut Canvas, (col, row): (u16, u16), text: &str, style: &Style, pen: Pen<'_>) {
+fn grid_text(ops: &mut Vec<Op>, (col, row): (u16, u16), text: &str, style: &Style, pen: Pen<'_>) {
     let Pen { fonts, m, theme } = pen;
     let (cw, ch) = (i64::from(m.width), i64::from(m.height));
     let modifier = style.add_modifier;
@@ -241,18 +291,24 @@ fn grid_text(canvas: &mut Canvas, (col, row): (u16, u16), text: &str, style: &St
         let x = (i64::from(col) + i as i64) * cw;
         let y = i64::from(row) * ch;
         if explicit {
-            canvas.fill(x, y, u32::from(m.width), u32::from(m.height), bg);
+            ops.push(Op::Fill {
+                x,
+                y,
+                w: u32::from(m.width),
+                h: u32::from(m.height),
+                rgb: bg,
+            });
         }
         if let Some(g) = fonts.cell_glyph(c, modifier.contains(Modifier::BOLD), m) {
-            canvas.mask(x + i64::from(g.x), y + i64::from(g.y), &g, fg);
+            ops.push(glyph_op(x, y, g, fg));
         }
-        underline(canvas, x, y, u32::from(m.width), m, fg);
+        underline(ops, x, y, u32::from(m.width), m, fg);
     }
 }
 
 /// Sized text: `text` fills `scale` rows and `scale` columns per char from (col, row), like OSC 66
 /// `s=`. The display face is sized so its line box is the block height, shrunk to fit the width.
-fn sized_text(canvas: &mut Canvas, (col, row, scale): (u16, u16, u8), text: &str, style: &Style, pen: Pen<'_>) {
+fn sized_text(ops: &mut Vec<Op>, (col, row, scale): (u16, u16, u8), text: &str, style: &Style, pen: Pen<'_>) {
     let Pen { fonts, m, theme } = pen;
     let scale = u32::from(scale.max(1));
     let n = text.chars().count() as u32;
@@ -262,14 +318,31 @@ fn sized_text(canvas: &mut Canvas, (col, row, scale): (u16, u16, u8), text: &str
     let y0 = i64::from(row) * i64::from(m.height);
     let fg = rgb(style.fg.unwrap_or(Color::Reset), default_fg(theme));
     if let Some(bg) = style.bg {
-        canvas.fill(x0, y0, block_w, block_h, rgb(bg, theme.bg_rgb()));
+        ops.push(Op::Fill {
+            x: x0,
+            y: y0,
+            w: block_w,
+            h: block_h,
+            rgb: rgb(bg, theme.bg_rgb()),
+        });
     }
     let probe = 100.0;
     let (a, d) = fonts.display_line(probe);
     let px = sized_px(block_h, a, d, probe);
-    let line = fonts.display_line(px);
-    let mask = squeeze(&text_mask(fonts, text, px, block_h, line), block_w);
-    canvas.mask(x0, y0, &mask, fg);
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (text, px.to_bits(), block_w, block_h).hash(&mut h);
+    let key = h.finish();
+    let mask = fonts.sized_mask(key, || {
+        let line = fonts.display_line(px);
+        squeeze(&text_mask(fonts, text, px, block_h, line), block_w)
+    });
+    ops.push(Op::Mask {
+        x: x0,
+        y: y0,
+        mask,
+        rgb: fg,
+        key: MaskKey::Sized(key),
+    });
 }
 
 /// Display font size whose line box (ascent − descent) is `block_h`, from metrics measured at `probe`.
@@ -343,19 +416,10 @@ fn squeeze(m: &Mask, max_w: u32) -> Mask {
     }
 }
 
-/// Paints one frame. `canvas` keeps its size; pixels outside the grid get the base background.
-pub fn paint(
-    canvas: &mut Canvas,
-    buf: &Buffer,
-    overlays: &[Overlay],
-    images: &[SlotImage<'_>],
-    fonts: &Fonts,
-    m: &CellMetrics,
-    theme: &Theme,
-) {
-    let base = theme.bg_rgb();
-    canvas.pixels.fill(pack(base));
-    blit_images(canvas, images, m);
+/// The drawing steps of one frame after the base fill and the images, in order: explicit cell
+/// backgrounds, then glyphs with their underline and strike, then sized text and links.
+pub fn frame_ops(buf: &Buffer, overlays: &[Overlay], fonts: &Fonts, m: &CellMetrics, theme: &Theme) -> Vec<Op> {
+    let mut ops = Vec::new();
     let (cw, ch) = (i64::from(m.width), i64::from(m.height));
     let area = buf.area;
     for y in area.top()..area.bottom() {
@@ -363,13 +427,13 @@ pub fn paint(
             let c = &buf[(x, y)];
             let (_, bg, explicit) = cell_colors(c.fg, c.bg, c.modifier, theme);
             if explicit {
-                canvas.fill(
-                    i64::from(x) * cw,
-                    i64::from(y) * ch,
-                    u32::from(m.width),
-                    u32::from(m.height),
-                    bg,
-                );
+                ops.push(Op::Fill {
+                    x: i64::from(x) * cw,
+                    y: i64::from(y) * ch,
+                    w: u32::from(m.width),
+                    h: u32::from(m.height),
+                    rgb: bg,
+                });
             }
         }
     }
@@ -386,14 +450,19 @@ pub fn paint(
             if let Some(first) = chars.next()
                 && let Some(g) = fonts.cell_glyph(first, c.modifier.contains(Modifier::BOLD), m)
             {
-                canvas.mask(px + i64::from(g.x), py + i64::from(g.y), &g, fg);
+                ops.push(glyph_op(px, py, g, fg));
             }
             if c.modifier.contains(Modifier::UNDERLINED) {
-                underline(canvas, px, py, u32::from(m.width), m, fg);
+                underline(&mut ops, px, py, u32::from(m.width), m, fg);
             }
             if c.modifier.contains(Modifier::CROSSED_OUT) {
-                let t = m.stroke();
-                canvas.fill(px, py + i64::from(m.height / 2), u32::from(m.width), t, fg);
+                ops.push(Op::Fill {
+                    x: px,
+                    y: py + i64::from(m.height / 2),
+                    w: u32::from(m.width),
+                    h: m.stroke(),
+                    rgb: fg,
+                });
             }
         }
     }
@@ -406,10 +475,50 @@ pub fn paint(
                 scale,
                 text,
                 style,
-            } => sized_text(canvas, (*col, *row, *scale), text, style, pen),
+            } => sized_text(&mut ops, (*col, *row, *scale), text, style, pen),
             Overlay::Link {
                 col, row, text, style, ..
-            } => grid_text(canvas, (*col, *row), text, style, pen),
+            } => grid_text(&mut ops, (*col, *row), text, style, pen),
+        }
+    }
+    ops
+}
+
+/// Pixel rectangles the slot images cover: (image, origin, size in device px), clipped as
+/// [`SlotImage::draw_over`] clips them.
+pub fn image_rects<'a>(images: &'a [SlotImage<'a>], m: &CellMetrics, canvas: (u32, u32)) -> Vec<(i64, i64, u32, u32)> {
+    let (cw, ch) = (i64::from(m.width), i64::from(m.height));
+    images
+        .iter()
+        .map(|si| {
+            let origin = (i64::from(si.area.x) * cw, i64::from(si.area.y) * ch);
+            let rows_left = (i64::from(canvas.1) - origin.1).max(0) as u32;
+            let rows = (u32::from(si.area.height) * u32::from(m.height))
+                .min(rows_left)
+                .min(si.height());
+            let cols = (u32::from(si.area.width) * u32::from(m.width)).min(si.map.width());
+            (origin.0, origin.1, cols, rows)
+        })
+        .collect()
+}
+
+/// Paints one frame. `canvas` keeps its size; pixels outside the grid get the base background.
+pub fn paint(
+    canvas: &mut Canvas,
+    buf: &Buffer,
+    overlays: &[Overlay],
+    images: &[SlotImage<'_>],
+    fonts: &Fonts,
+    m: &CellMetrics,
+    theme: &Theme,
+) {
+    let base = theme.bg_rgb();
+    canvas.pixels.fill(pack(base));
+    blit_images(canvas, images, m);
+    for op in frame_ops(buf, overlays, fonts, m, theme) {
+        match op {
+            Op::Fill { x, y, w, h, rgb } => canvas.fill(x, y, w, h, rgb),
+            Op::Mask { x, y, mask, rgb, .. } => canvas.mask(x, y, &mask, rgb),
         }
     }
 }

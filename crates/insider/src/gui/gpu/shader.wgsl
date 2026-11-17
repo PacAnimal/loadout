@@ -1,0 +1,133 @@
+// The GUI's GPU renderer: the same layers as gui/paint.rs, in the same order. Every colour is a
+// byte value / 255 in a non-sRGB target, so blending matches the CPU canvas to within rounding.
+
+struct View {
+    size: vec2<f32>,
+    pad: vec2<f32>,
+};
+
+@group(0) @binding(0) var<uniform> view: View;
+@group(0) @binding(1) var atlas: texture_2d<f32>;
+
+// one of the two triangles of a quad
+fn corner(i: u32) -> vec2<f32> {
+    var c = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(0.0, 1.0),
+        vec2<f32>(0.0, 1.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+    );
+    return c[i];
+}
+
+// device px (top left origin) to clip space
+fn to_clip(p: vec2<f32>) -> vec4<f32> {
+    return vec4<f32>(p.x / view.size.x * 2.0 - 1.0, 1.0 - p.y / view.size.y * 2.0, 0.0, 1.0);
+}
+
+// --- fills and coverage masks (cell backgrounds, glyphs, underlines, sized text) -------------
+
+struct QuadIn {
+    // x, y, w, h in device px
+    @location(0) rect: vec4<f32>,
+    // the mask's top left in the atlas
+    @location(1) uv: vec2<f32>,
+    // 0: an opaque fill; 1: a mask
+    @location(2) kind: f32,
+    @location(3) color: vec4<f32>,
+};
+
+struct QuadOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) @interpolate(flat) rect: vec4<f32>,
+    @location(1) @interpolate(flat) uv: vec2<f32>,
+    @location(2) @interpolate(flat) kind: f32,
+    @location(3) @interpolate(flat) color: vec4<f32>,
+};
+
+@vertex
+fn vs_quad(@builtin(vertex_index) vi: u32, q: QuadIn) -> QuadOut {
+    var o: QuadOut;
+    o.pos = to_clip(q.rect.xy + corner(vi) * q.rect.zw);
+    o.rect = q.rect;
+    o.uv = q.uv;
+    o.kind = q.kind;
+    o.color = q.color;
+    return o;
+}
+
+@fragment
+fn fs_quad(o: QuadOut) -> @location(0) vec4<f32> {
+    if o.kind < 0.5 {
+        return vec4<f32>(o.color.rgb, 1.0);
+    }
+    // the exact texel under this pixel: masks are drawn 1:1 at whole-pixel origins
+    let t = vec2<i32>(o.uv + floor(o.pos.xy - o.rect.xy));
+    let a = textureLoad(atlas, t, 0).r;
+    return vec4<f32>(o.color.rgb, a);
+}
+
+// --- slot images: the raster warped per column (gfx.rs ColumnMap / blend_packed) ------------
+
+@group(1) @binding(0) var raster: texture_2d<u32>;
+// per destination column: (source column << 8) | weight of the next column, or 0xffffffff for
+// nothing; COLUMN_ROW columns per texture row
+@group(1) @binding(1) var columns: texture_2d<u32>;
+
+const COLUMN_ROW: u32 = 1024u;
+const NONE: u32 = 0xffffffffu;
+
+struct ImageOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) @interpolate(flat) rect: vec4<f32>,
+};
+
+@vertex
+fn vs_image(@builtin(vertex_index) vi: u32, @location(0) rect: vec4<f32>) -> ImageOut {
+    var o: ImageOut;
+    o.pos = to_clip(rect.xy + corner(vi) * rect.zw);
+    o.rect = rect;
+    return o;
+}
+
+// gfx.rs `blend_packed`, channel by channel in the same integer arithmetic: straight-alpha pixel
+// `a` toward `b` by w/256, colours weighted by alpha where the alphas differ
+fn blend(a: vec4<u32>, b: vec4<u32>, w: u32) -> vec4<u32> {
+    if w == 0u || all(a == b) {
+        return a;
+    }
+    if a.a == b.a {
+        let wa = 256u - w;
+        let c = (a.rgb * wa + b.rgb * w + vec3<u32>(128u)) >> vec3<u32>(8u);
+        return vec4<u32>(c, a.a);
+    }
+    let wa = a.a * (256u - w);
+    let wb = b.a * w;
+    let sum = wa + wb;
+    if sum == 0u {
+        return vec4<u32>(0u);
+    }
+    let c = (a.rgb * wa + b.rgb * wb + vec3<u32>(sum / 2u)) / vec3<u32>(sum);
+    return vec4<u32>(c, min((sum + 128u) >> 8u, 255u));
+}
+
+@fragment
+fn fs_image(o: ImageOut) -> @location(0) vec4<f32> {
+    let d = vec2<u32>(o.pos.xy - o.rect.xy);
+    let code = textureLoad(columns, vec2<i32>(i32(d.x % COLUMN_ROW), i32(d.x / COLUMN_ROW)), 0).r;
+    if code == NONE {
+        discard;
+    }
+    let x0 = i32(code >> 8u);
+    let w = code & 255u;
+    let y = i32(d.y);
+    let a = textureLoad(raster, vec2<i32>(x0, y), 0);
+    var b = vec4<u32>(0u);
+    if w != 0u {
+        b = textureLoad(raster, vec2<i32>(x0 + 1, y), 0);
+    }
+    let p = blend(a, b, w);
+    return vec4<f32>(vec3<f32>(p.rgb) / 255.0, f32(p.a) / 255.0);
+}

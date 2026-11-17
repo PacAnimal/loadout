@@ -85,6 +85,8 @@ pub struct Fonts {
     bold: Font,
     display: Font,
     cache: RefCell<HashMap<Key, Rc<Mask>>>,
+    /// sized-text masks by what they were made from, so a static title is not laid out every frame
+    sized: RefCell<HashMap<u64, Rc<Mask>>>,
 }
 
 impl std::fmt::Debug for Fonts {
@@ -104,7 +106,22 @@ impl Fonts {
             bold: parse(BOLD)?,
             display: parse(DISPLAY)?,
             cache: RefCell::new(HashMap::new()),
+            sized: RefCell::new(HashMap::new()),
         })
+    }
+
+    /// The sized-text mask under `key`, made by `make` the first time.
+    pub fn sized_mask(&self, key: u64, make: impl FnOnce() -> Mask) -> Rc<Mask> {
+        if let Some(m) = self.sized.borrow().get(&key) {
+            return m.clone();
+        }
+        let mask = Rc::new(make());
+        let mut cache = self.sized.borrow_mut();
+        if cache.len() >= CACHE_MAX {
+            cache.clear();
+        }
+        cache.insert(key, mask.clone());
+        mask
     }
 
     fn font(&self, face: Face) -> &Font {

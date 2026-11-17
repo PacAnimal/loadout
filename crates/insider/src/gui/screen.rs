@@ -11,7 +11,8 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 
 use super::font::{CellMetrics, Fonts};
-use super::paint::{Canvas, paint};
+use super::gpu::Renderer;
+use super::paint::{Canvas, frame_ops, paint};
 use crate::app::App;
 use crate::frontend::Overlay;
 use crate::gfx::Rasters;
@@ -45,7 +46,12 @@ fn never<T>(e: Infallible) -> T {
 pub struct Screen {
     pub fonts: Fonts,
     pub metrics: CellMetrics,
+    /// the CPU painter's frame; on the GPU path it stays empty (the frame lives on the GPU)
     pub canvas: Canvas,
+    /// draws on the GPU instead of into `canvas`
+    gpu: Option<Renderer>,
+    /// size in device px
+    px: (u32, u32),
     terminal: Terminal<TestBackend>,
     rasters: Rasters,
     /// the last drawn grid
@@ -65,6 +71,8 @@ impl Screen {
             fonts,
             metrics,
             canvas: Canvas::new(px.0, px.1),
+            gpu: None,
+            px,
             terminal,
             rasters: Rasters::new(),
             buffer: Buffer::empty(Rect::new(0, 0, cols, rows)),
@@ -77,11 +85,51 @@ impl Screen {
     pub fn set_size(&mut self, scale: f64, px: (u32, u32)) -> (u16, u16) {
         self.metrics = self.fonts.metrics(scale);
         let (cols, rows) = grid(&self.metrics, px);
-        self.canvas.resize(px.0, px.1);
+        self.px = px;
+        if self.gpu.is_none() {
+            self.canvas.resize(px.0, px.1);
+        }
         self.terminal.backend_mut().resize(cols, rows);
         self.terminal.resize(Rect::new(0, 0, cols, rows)).unwrap_or_else(never);
         self.stale = true;
         (cols, rows)
+    }
+
+    /// Draws on the GPU with `renderer` from now on: graphs show every visible step (the scroll cap
+    /// is for terminals and the CPU painter), and [`Screen::canvas`] is no longer painted.
+    pub fn use_gpu(&mut self, renderer: Renderer) {
+        self.rasters.set_uncapped(true);
+        self.canvas = Canvas::new(0, 0);
+        self.gpu = Some(renderer);
+        self.stale = true;
+    }
+
+    pub fn gpu(&mut self) -> Option<&mut Renderer> {
+        self.gpu.as_mut()
+    }
+
+    /// Back to the CPU painter when the GPU renderer failed (an uncaptured error, a lost device):
+    /// returns the reason once, at the switch. The next draw paints the whole frame on the CPU.
+    pub fn fall_back_if_failed(&mut self) -> Option<String> {
+        let reason = self.gpu.as_ref()?.failure()?;
+        self.gpu = None;
+        self.rasters.set_uncapped(false);
+        self.canvas = Canvas::new(self.px.0, self.px.1);
+        self.stale = true;
+        Some(reason)
+    }
+
+    /// Size in device px.
+    pub fn px(&self) -> (u32, u32) {
+        self.px
+    }
+
+    /// The frame on screen: the canvas, or the GPU's frame read back.
+    pub fn frame(&self) -> std::io::Result<Canvas> {
+        match &self.gpu {
+            Some(r) => r.read_back(),
+            None => Ok(self.canvas.clone()),
+        }
     }
 
     pub fn grid(&self) -> (u16, u16) {
@@ -108,6 +156,11 @@ impl Screen {
         changed
     }
 
+    /// A graph holds a visible step for the scroll cap: draw again at the animation frame.
+    pub fn needs_sync(&self) -> bool {
+        self.rasters.needs_sync()
+    }
+
     /// Paints the last grid again with the app's current slots and overlays.
     pub fn paint(&mut self, app: &App) {
         self.rasters.sync(&app.slots, &app.theme, self.metrics.cell());
@@ -117,6 +170,11 @@ impl Screen {
 
     fn paint_now(&mut self, app: &App) {
         let images = self.rasters.images();
+        if let Some(gpu) = &mut self.gpu {
+            let ops = frame_ops(&self.buffer, &self.overlays, &self.fonts, &self.metrics, &app.theme);
+            gpu.render(self.px, app.theme.bg_rgb(), &images, &ops, &self.metrics);
+            return;
+        }
         paint(
             &mut self.canvas,
             &self.buffer,

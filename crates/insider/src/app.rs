@@ -649,6 +649,7 @@ impl App {
             .max(self.frame.as_ref().map_or(0, |fr| fr.snapshot.timestamp_ns));
         self.gauges.begin_frame(now_ns);
         slots.scales = std::mem::take(&mut self.scales);
+        slots.step_interval = self.settings.graph_scroll.step_interval();
         slots.scales.begin_frame(now_ns);
         {
             let mut ctx = Ctx {
@@ -944,6 +945,27 @@ mod tests {
         assert!(s.contains("Waiting for first sample"));
         assert!(s.contains("High"));
         assert!(s.contains("[ SUMMARY ]"));
+    }
+
+    #[test]
+    fn settings_page_shows_graph_scrolling() {
+        let mut a = app();
+        a.go_page(3);
+        let s = render(&mut a, 120, 50);
+        let row = s
+            .lines()
+            .find(|l| l.contains("Graph scrolling"))
+            .expect("a Graph scrolling row");
+        assert!(row.contains("Efficient — 20/sec"), "{row}");
+        a.settings.graph_scroll = crate::settings::GraphScroll::Smooth;
+        let s = render(&mut a, 120, 50);
+        let row = s.lines().find(|l| l.contains("Graph scrolling")).unwrap();
+        assert!(row.contains("Smooth"), "{row}");
+        // the cap reaches the image slots of the next draw
+        assert_eq!(a.slots.step_interval, None);
+        a.settings.graph_scroll = crate::settings::GraphScroll::Efficient;
+        render(&mut a, 120, 50);
+        assert_eq!(a.slots.step_interval, Some(Duration::from_millis(50)));
     }
 
     #[test]
