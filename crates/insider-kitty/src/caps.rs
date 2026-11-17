@@ -43,6 +43,8 @@ pub struct Caps {
     /// text area size in pixels `(w, h)`
     pub window_px: Option<(u16, u16)>,
     pub is_kitty: bool,
+    /// OSC 11 default background; `None` when the terminal did not answer the query
+    pub default_bg: Option<[u8; 3]>,
     /// XTVERSION reply, e.g. `kitty(0.40.1)`
     pub version: Option<String>,
     /// the DA1 sentinel arrived, so the replies are complete
@@ -133,6 +135,7 @@ impl Caps {
                     c.notifications_osc99 |= data.contains(&format!("i={NOTIFY_PROBE_ID}")) && data.contains("p=?")
                 }
                 Reply::Version(v) => c.version = Some(v.clone()),
+                Reply::DefaultBg(rgb) => c.default_bg = Some(*rgb),
                 _ => {}
             }
         }
@@ -201,6 +204,7 @@ pub fn queries(shm_name: Option<&str>) -> String {
     q.push_str("\x1b[?2026$p\x1b[?1016$p");
     q.push_str(&term::pointer_query(&[PointerShape::Default]));
     q.push_str(&term::notify_query(NOTIFY_PROBE_ID));
+    q.push_str(term::DEFAULT_BG_QUERY);
     q.push_str("\x1b[>q");
     q.push_str("\x1b[c");
     q
@@ -335,6 +339,7 @@ mod tests {
                 code: 99,
                 data: "i=insider-probe:p=?;a=focus,report:o=always:u=0,1,2:p=title,body".into(),
             },
+            Reply::DefaultBg([0x1e, 0x1e, 0x2e]),
             Reply::Version("kitty(0.42.0)".into()),
             Reply::PrimaryAttributes(vec![62, 22]),
         ]
@@ -361,6 +366,7 @@ mod tests {
                 cell_px: Some((10, 21)),
                 window_px: Some((1200, 840)),
                 is_kitty: true,
+                default_bg: Some([0x1e, 0x1e, 0x2e]),
                 version: Some("kitty(0.42.0)".into()),
                 answered: true,
             }
@@ -485,7 +491,7 @@ mod tests {
 
     #[test]
     fn replies_parse_into_caps() {
-        let bytes = b"\x1b[10;3R\x1b[10;3R\x1b[?15u\x1b_Gi=31;OK\x1b\\\x1b_Gi=32;OK\x1b\\\x1b[6;20;10t\x1b[?2026;2$y\x1b[?1016;2$y\x1b]22;1\x1b\\\x1bP>|kitty(0.42.0)\x1b\\\x1b[?62;22c";
+        let bytes = b"\x1b[10;3R\x1b[10;3R\x1b[?15u\x1b_Gi=31;OK\x1b\\\x1b_Gi=32;OK\x1b\\\x1b[6;20;10t\x1b[?2026;2$y\x1b[?1016;2$y\x1b]22;1\x1b\\\x1b]11;rgb:1e1e/1e1e/2e2e\x07\x1bP>|kitty(0.42.0)\x1b\\\x1b[?62;22c";
         let mut parser = Parser::new();
         parser.expect_cpr();
         parser.expect_cpr();
@@ -501,6 +507,7 @@ mod tests {
         assert!(c.answered && c.is_kitty && c.kitty_graphics && c.graphics_shm && c.text_sizing);
         assert_eq!(c.kitty_keyboard, Some(15));
         assert_eq!(c.cell_px, Some((10, 20)));
+        assert_eq!(c.default_bg, Some([0x1e, 0x1e, 0x2e]));
     }
 
     #[test]
@@ -512,6 +519,8 @@ mod tests {
         assert!(q.contains("\x1b[16t\x1b[14t"));
         assert!(q.contains("\x1b[?2026$p\x1b[?1016$p"));
         assert!(!q.contains("t=s"));
+        let bg = q.find("\x1b]11;?\x1b\\").expect("osc 11 query");
+        assert!(bg < q.rfind("\x1b[c").unwrap());
         assert!(queries(Some("/x")).contains("\x1b_Gi=32,s=1,v=1,a=q,t=s,f=24;L3g=\x1b\\"));
     }
 

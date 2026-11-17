@@ -100,6 +100,11 @@ pub fn derive_options(s: &Settings) -> DeriveOptions {
     }
 }
 
+/// the app theme; paints its base bg explicitly when the terminal can't take it via osc 11
+fn theme_for(settings: &Settings, caps: &Caps) -> Theme {
+    Theme::new(settings.tint()).with_explicit_bg(caps.default_bg.is_none())
+}
+
 impl App {
     pub fn new(settings: Settings, caps: Caps, start_page: Option<&str>) -> Self {
         let pages = crate::pages::all();
@@ -124,7 +129,7 @@ impl App {
             pages,
             current,
             bindings,
-            theme: Theme::new(settings.tint()),
+            theme: theme_for(&settings, &caps),
             slots: Slots::new(caps.kitty_graphics, caps.cell_px),
             caps,
             settings,
@@ -236,7 +241,7 @@ impl App {
             return;
         }
         if s.display_mode != old.display_mode {
-            self.theme = Theme::new(s.tint());
+            self.theme = theme_for(s, &self.caps);
         }
         if s.update_speed != old.update_speed {
             self.commands.push(Command::SetSpeed(s.update_speed));
@@ -866,12 +871,11 @@ pub fn dispatch(app: &mut App, gfx: &mut crate::gfx::Gfx, ev: Event) -> bool {
 
 fn write_wordmark(out: &mut String, area: Rect, theme: &Theme) {
     use insider_kitty::term::{TextSize, sized_text};
-    let [r, g, b, _] = theme.palette.title_top.to_rgba8();
-    // default background, like the header cells around it
     out.push_str(&format!(
-        "\x1b[{};{}H\x1b[0;1;38;2;{r};{g};{b}m",
+        "\x1b[{};{}H{}",
         area.y + 1,
-        area.x + 1
+        area.x + 1,
+        theme.bold_sgr(theme.palette.title_top)
     ));
     out.push_str(&sized_text(&TextSize::scaled(2), chrome::WORDMARK));
     out.push_str("\x1b[0m");

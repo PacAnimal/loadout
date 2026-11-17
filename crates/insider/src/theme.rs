@@ -7,6 +7,8 @@ use ratatui::style::{Color, Modifier, Style};
 pub struct Theme {
     pub palette: Palette,
     pub tint: DisplayTint,
+    /// paint the base background as [`Theme::bg_rgb`] instead of the terminal default
+    pub explicit_bg: bool,
 }
 
 pub fn color(c: Rgba) -> Color {
@@ -26,13 +28,37 @@ impl Theme {
         Self {
             palette: Palette::phosphor().tinted(tint, None),
             tint,
+            explicit_bg: false,
         }
     }
 
+    /// `explicit`: the terminal's default background can't be set (no OSC 11 reply)
+    pub fn with_explicit_bg(mut self, explicit: bool) -> Self {
+        self.explicit_bg = explicit;
+        self
+    }
+
     /// the base background: the terminal default, so kitty's `background_opacity` applies to it
-    /// like to the window padding. setup sets the default to [`Theme::bg_rgb`] via OSC 11.
+    /// like to the window padding (setup sets the default to [`Theme::bg_rgb`] via OSC 11); the
+    /// opaque colour itself where OSC 11 isn't available
     pub fn bg(&self) -> Color {
-        Color::Reset
+        self.bg_explicit().map_or(Color::Reset, |[r, g, b]| Color::Rgb(r, g, b))
+    }
+
+    /// the base background when it is painted explicitly, `None` when it is the terminal default
+    pub fn bg_explicit(&self) -> Option<[u8; 3]> {
+        self.explicit_bg.then(|| self.bg_rgb())
+    }
+
+    /// raw sgr for bold `fg` text on the base background, for escapes written outside ratatui
+    pub fn bold_sgr(&self, fg: Rgba) -> String {
+        let [r, g, b, _] = fg.to_rgba8();
+        let mut s = format!("\x1b[0;1;38;2;{r};{g};{b}");
+        if let Some([r, g, b]) = self.bg_explicit() {
+            s.push_str(&format!(";48;2;{r};{g};{b}"));
+        }
+        s.push('m');
+        s
     }
 
     /// the panel colour the terminal default background is set to
@@ -142,6 +168,21 @@ mod tests {
         assert_eq!(t.panel().bg, Some(Color::Reset));
         // deliberately different backgrounds stay explicit
         assert!(matches!(t.selection().bg, Some(Color::Rgb(..))));
+    }
+
+    #[test]
+    fn explicit_background_without_osc11() {
+        let t = Theme::default().with_explicit_bg(true);
+        assert_eq!(t.bg(), Color::Rgb(0x1c, 0x08, 0x03));
+        assert_eq!(t.panel().bg, Some(Color::Rgb(0x1c, 0x08, 0x03)));
+        assert_eq!(t.selection().bg, Theme::default().selection().bg);
+        assert_eq!(t.bg_explicit(), Some([0x1c, 0x08, 0x03]));
+        let fg = t.palette.title_top;
+        assert_eq!(t.bold_sgr(fg), "\x1b[0;1;38;2;255;224;184;48;2;28;8;3m");
+        let t = t.with_explicit_bg(false);
+        assert_eq!(t.bg(), Color::Reset);
+        assert_eq!(t.bg_explicit(), None);
+        assert_eq!(t.bold_sgr(fg), "\x1b[0;1;38;2;255;224;184m");
     }
 
     #[test]

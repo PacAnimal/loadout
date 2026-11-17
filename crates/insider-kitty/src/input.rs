@@ -293,6 +293,8 @@ pub enum Reply {
     CursorPosition { row: u16, col: u16 },
     /// XTVERSION `DCS > | text ST`
     Version(String),
+    /// OSC 11 default background reply `rgb:RRRR/GGGG/BBBB`, scaled to 8 bit
+    DefaultBg([u8; 3]),
     /// any OSC reply, e.g. 99 (notifications) or 22 (pointer shape)
     Osc { code: u32, data: String },
 }
@@ -792,14 +794,34 @@ fn dispatch_csi(body: &[u8], f: u8, ctx: &Ctx) -> Option<Parsed> {
     }
 }
 
+/// `rgb:R/G/B` with 1–4 hex digits per channel (XParseColor), scaled to 8 bit
+fn xparse_color(s: &str) -> Option<[u8; 3]> {
+    let mut parts = s.strip_prefix("rgb:")?.split('/');
+    let mut out = [0u8; 3];
+    for c in &mut out {
+        let h = parts.next()?;
+        if !(1..=4).contains(&h.len()) || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let max = (1u32 << (4 * h.len())) - 1;
+        let v = u32::from_str_radix(h, 16).ok()?;
+        *c = ((v * 255 + max / 2) / max) as u8;
+    }
+    parts.next().is_none().then_some(out)
+}
+
 fn dispatch_string(kind: u8, data: &[u8]) -> Option<Parsed> {
     let text = String::from_utf8_lossy(data);
     let reply = match kind {
         b']' => {
             let (code, rest) = text.split_once(';').unwrap_or((&text, ""));
-            Reply::Osc {
-                code: code.parse().ok()?,
-                data: rest.to_owned(),
+            let code = code.parse().ok()?;
+            match (code, xparse_color(rest)) {
+                (11, Some(rgb)) => Reply::DefaultBg(rgb),
+                _ => Reply::Osc {
+                    code,
+                    data: rest.to_owned(),
+                },
             }
         }
         b'P' => Reply::Version(text.strip_prefix(">|")?.to_owned()),
@@ -1737,6 +1759,36 @@ mod tests {
                 data: "default".into()
             }
         );
+    }
+
+    #[test]
+    fn reply_default_bg() {
+        assert_eq!(
+            reply(b"\x1b]11;rgb:2828/0d0d/0505\x1b\\"),
+            Reply::DefaultBg([0x28, 0x0d, 0x05])
+        );
+        assert_eq!(reply(b"\x1b]11;rgb:ff/80/00\x07"), Reply::DefaultBg([0xff, 0x80, 0x00]));
+        assert_eq!(reply(b"\x1b]11;rgb:f/0/8\x07"), Reply::DefaultBg([0xff, 0x00, 0x88]));
+        assert_eq!(
+            reply(b"\x1b]11;rgb:fff/000/800\x1b\\"),
+            Reply::DefaultBg([0xff, 0x00, 0x80])
+        );
+        for bad in [
+            &b"\x1b]11;rgb:zz/00/00\x07"[..],
+            b"\x1b]11;rgb:00/00\x07",
+            b"\x1b]11;rgb:00/00/00/00\x07",
+            b"\x1b]11;rgb:00000/00/00\x07",
+            b"\x1b]11;rgb://\x07",
+            b"\x1b]11;#000000\x07",
+            b"\x1b]11;?\x07",
+        ] {
+            assert!(!matches!(reply(bad), Reply::DefaultBg(_)), "{bad:?}");
+        }
+        // other osc codes with a colour payload stay generic
+        assert!(matches!(
+            reply(b"\x1b]10;rgb:ff/ff/ff\x07"),
+            Reply::Osc { code: 10, .. }
+        ));
     }
 
     #[test]

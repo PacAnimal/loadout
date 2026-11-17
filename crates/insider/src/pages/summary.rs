@@ -72,7 +72,8 @@ struct SizedReadout {
     row: u16,
     scale: u8,
     text: String,
-    fg: [u8; 3],
+    /// colours from [`Theme::bold_sgr`]
+    sgr: String,
 }
 
 #[derive(Debug, Default)]
@@ -238,13 +239,12 @@ impl Summary {
                 };
                 if sized {
                     leave_to_terminal(f, area);
-                    let [fr, fg, fb, _] = t.palette.title_top.to_rgba8();
                     self.readout = Some(SizedReadout {
                         col: area.x,
                         row: area.y,
                         scale: rh as u8,
                         text,
-                        fg: [fr, fg, fb],
+                        sgr: t.bold_sgr(t.palette.title_top),
                     });
                 } else {
                     let lit = t.highlight().fg.unwrap_or(Color::Reset);
@@ -688,13 +688,7 @@ impl Page for Summary {
         let Some(r) = &self.readout else {
             return;
         };
-        let [fr, fg, fb] = r.fg;
-        // default background, like the panel cells around it
-        out.push_str(&format!(
-            "\x1b[{};{}H\x1b[0;1;38;2;{fr};{fg};{fb}m",
-            r.row + 1,
-            r.col + 1
-        ));
+        out.push_str(&format!("\x1b[{};{}H{}", r.row + 1, r.col + 1, r.sgr));
         out.push_str(&sized_text(&TextSize::scaled(r.scale), &r.text));
         out.push_str("\x1b[0m");
     }
@@ -1140,9 +1134,12 @@ mod tests {
     }
 
     fn page_with_frame(w: u16, h: u16, caps: &Caps) -> (Summary, EngineFrame, Terminal<TestBackend>) {
+        page_with_theme(w, h, caps, &Theme::default())
+    }
+
+    fn page_with_theme(w: u16, h: u16, caps: &Caps, theme: &Theme) -> (Summary, EngineFrame, Terminal<TestBackend>) {
         let (fr, hist) = frame();
         let mut page = Summary::default();
-        let theme = Theme::default();
         let settings = Settings::default();
         let mut slots = Slots::new(false, None);
         let mut gauges = crate::odometer::Gauges::new();
@@ -1151,7 +1148,7 @@ mod tests {
             let mut ctx = Ctx {
                 frame: Some(&fr),
                 history: &hist,
-                theme: &theme,
+                theme,
                 slots: &mut slots,
                 settings: &settings,
                 caps,
@@ -1437,6 +1434,12 @@ mod tests {
         p.write_overlay(&mut out);
         assert!(out.contains("\x1b]66;s=5; 42%"), "{out:?}");
         assert!(!screen(&t).contains('█'));
+        // default bg on the translucent path, the explicit panel bg without osc 11
+        assert!(!out.contains(";48;2;"), "{out:?}");
+        let (p, _, _) = page_with_theme(120, 40, &caps, &Theme::default().with_explicit_bg(true));
+        let mut out = String::new();
+        p.write_overlay(&mut out);
+        assert!(out.contains(";48;2;28;8;3m\x1b]66;s=5; 42%"), "{out:?}");
         let (p, _, _) = page_with_frame(120, 40, &Caps::default());
         let mut out = String::new();
         p.write_overlay(&mut out);

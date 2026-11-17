@@ -46,14 +46,22 @@ fn restore_sequence(caps: &Caps) -> String {
     if caps.kitty_keyboard.is_some() {
         s.push_str(&keyboard::pop(1));
     }
-    s.push_str(DEFAULT_BG_RESET);
+    if let Some(bg) = caps.default_bg {
+        // explicit set for terminals without osc 111, then 111 so ones with it drop the override
+        s.push_str(&default_bg(bg));
+        s.push_str(DEFAULT_BG_RESET);
+    }
     s.push_str(TITLE_POP);
     s
 }
 
-/// `bg`: the default background colour for the session (OSC 11; ignored where unsupported)
+/// `bg`: the default background colour for the session, set with OSC 11 only when the terminal
+/// answered the OSC 11 query (otherwise the theme paints it explicitly)
 fn setup_sequence(caps: &Caps, bg: [u8; 3]) -> String {
-    let mut s = default_bg(bg);
+    let mut s = String::new();
+    if caps.default_bg.is_some() {
+        s.push_str(&default_bg(bg));
+    }
     if caps.kitty_keyboard.is_some() {
         s.push_str(&keyboard::push(keyboard::DEFAULT_FLAGS));
     }
@@ -215,24 +223,37 @@ mod tests {
         let mut c = Caps::default();
         let plain = restore_sequence(&c);
         assert!(plain.contains("\x1b[?1000l"));
-        assert!(plain.contains("\x1b]111\x1b\\"));
+        assert!(!plain.contains("\x1b]11"), "unknown default bg: no osc 11 / 111");
         assert!(!plain.contains("\x1b[<1u"));
         c.kitty_keyboard = Some(0);
         c.kitty_graphics = true;
         let k = restore_sequence(&c);
         assert!(k.contains("\x1b[<1u"));
         assert!(k.contains("a=d"));
-        assert!(k.ends_with(&format!("{DEFAULT_BG_RESET}{TITLE_POP}")));
+        assert!(k.ends_with(TITLE_POP));
         assert!(!k.contains(mouse::IN_BAND_RESIZE_OFF));
         c.is_kitty = true;
         assert!(restore_sequence(&c).contains(mouse::IN_BAND_RESIZE_OFF));
     }
 
     #[test]
+    fn restore_sequence_puts_back_the_known_default_bg() {
+        let c = Caps {
+            default_bg: Some([0xfa, 0xfa, 0xf0]),
+            ..Caps::default()
+        };
+        assert!(
+            restore_sequence(&c).ends_with("\x1b]11;#fafaf0\x1b\\\x1b]111\x1b\\\x1b[23;0t"),
+            "{:?}",
+            restore_sequence(&c)
+        );
+    }
+
+    #[test]
     fn setup_sequence_matches_caps() {
         let mut c = Caps::default();
         let plain = setup_sequence(&c, [0x1c, 0x08, 0x03]);
-        assert!(plain.starts_with("\x1b]11;#1c0803\x1b\\"));
+        assert!(!plain.contains("\x1b]11"), "unknown default bg: no osc 11");
         assert!(plain.contains(TITLE_PUSH));
         assert!(plain.find(TITLE_PUSH) < plain.find("\x1b]2;insider"));
         assert!(!plain.contains(mouse::IN_BAND_RESIZE_ON));
@@ -241,5 +262,7 @@ mod tests {
         let k = setup_sequence(&c, [0, 0, 0]);
         assert!(k.contains(mouse::IN_BAND_RESIZE_ON));
         assert!(k.contains(&keyboard::push(keyboard::DEFAULT_FLAGS)));
+        c.default_bg = Some([0xff, 0xff, 0xff]);
+        assert!(setup_sequence(&c, [0x1c, 0x08, 0x03]).starts_with("\x1b]11;#1c0803\x1b\\\x1b[>"));
     }
 }

@@ -277,6 +277,9 @@ pub fn default_bg([r, g, b]: [u8; 3]) -> String {
 /// OSC 111: restores the configured default background colour.
 pub const DEFAULT_BG_RESET: &str = "\x1b]111\x1b\\";
 
+/// OSC 11 query; the reply is `OSC 11 ; rgb:RRRR/GGGG/BBBB ST`.
+pub const DEFAULT_BG_QUERY: &str = "\x1b]11;?\x1b\\";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -387,5 +390,6 @@ mod tests {
         assert_eq!(default_bg([0x28, 0x0d, 0x05]), "\x1b]11;#280d05\x1b\\");
         assert_eq!(default_bg([0, 0xff, 0x0a]), "\x1b]11;#00ff0a\x1b\\");
         assert_eq!(DEFAULT_BG_RESET, "\x1b]111\x1b\\");
+        assert_eq!(DEFAULT_BG_QUERY, "\x1b]11;?\x1b\\");
     }
 }
