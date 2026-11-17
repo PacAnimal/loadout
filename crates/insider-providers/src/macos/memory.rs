@@ -6,7 +6,8 @@ use insider_core::raw::Memory;
 use insider_core::value::{State, Value};
 
 use super::cpu::HostPort;
-use super::sys::{errno_state, sysctl_bytes, sysctl_u64};
+use super::sys::{sysctl_bytes, sysctl_u64};
+use crate::unix::errno_state;
 
 /// The `vm_statistics64` counts the provider uses, in pages.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

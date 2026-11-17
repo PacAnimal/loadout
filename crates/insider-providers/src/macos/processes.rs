@@ -6,7 +6,8 @@ use std::ffi::c_void;
 use insider_core::raw::{AppGroup, ProcCategory, ProcStatus, ProcessRecord};
 use insider_core::value::{State, Value};
 
-use super::sys::{abs_to_ns, c_chars_to_string, errno, errno_state, timebase};
+use super::sys::{abs_to_ns, c_chars_to_string, timebase};
+use crate::unix::{UserNames, errno, errno_state};
 
 const PID_LIMIT: i32 = 130_945;
 const PID_SLACK: usize = 128;
@@ -70,8 +71,8 @@ pub struct ProcCollector {
     tick: u64,
     pids: Vec<i32>,
     cache: HashMap<(u32, u64), Cached>,
-    users: HashMap<u32, Value<String>>,
-    pw_buf: Vec<libc::c_char>,
+    /// uid → passwd name, cached.
+    users: UserNames,
     path_buf: Vec<u8>,
     /// a possibly truncated pid list on the last read
     pub truncated: bool,
@@ -83,8 +84,7 @@ impl ProcCollector {
             tick: 0,
             pids: Vec::new(),
             cache: HashMap::new(),
-            users: HashMap::new(),
-            pw_buf: vec![0; 4096],
+            users: UserNames::new(),
             path_buf: vec![0; libc::PROC_PIDPATHINFO_MAXSIZE as usize],
             truncated: false,
         }
@@ -214,7 +214,7 @@ impl ProcCollector {
                 },
             );
         }
-        let user = self.user_name(uid);
+        let user = self.users.get(uid);
         let c = self.cache.get_mut(&key)?;
         c.seen = tick;
 
@@ -312,33 +312,6 @@ impl ProcCollector {
             return Value::with_state(errno_state(errno()));
         }
         Value::ok(String::from_utf8_lossy(&self.path_buf[..n as usize]).into_owned())
-    }
-
-    /// uid → passwd name, cached.
-    fn user_name(&mut self, uid: u32) -> Value<String> {
-        if let Some(v) = self.users.get(&uid) {
-            return v.clone();
-        }
-        let v = loop {
-            // SAFETY: an all-zero passwd is a valid out value; pointers in it are only read on success.
-            let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
-            let mut result: *mut libc::passwd = std::ptr::null_mut();
-            // SAFETY: all pointers are valid; `pw_buf` has `len` writable bytes for the strings.
-            let rc =
-                unsafe { libc::getpwuid_r(uid, &mut pw, self.pw_buf.as_mut_ptr(), self.pw_buf.len(), &mut result) };
-            if rc == libc::ERANGE && self.pw_buf.len() < 1 << 20 {
-                let len = self.pw_buf.len() * 2;
-                self.pw_buf.resize(len, 0);
-                continue;
-            }
-            break match (rc, result.is_null()) {
-                (0, false) => super::sys::cstr_ptr(pw.pw_name).map_or_else(Value::unavailable, Value::ok),
-                (0, true) => Value::ok(uid.to_string()),
-                (e, _) => Value::with_state(errno_state(e)),
-            };
-        };
-        self.users.insert(uid, v.clone());
-        v
     }
 }
 

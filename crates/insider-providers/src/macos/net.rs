@@ -11,7 +11,7 @@ use core_foundation::string::{CFString, CFStringRef};
 use insider_core::raw::{NetIfRecord, NetKind};
 use insider_core::value::Value;
 
-use super::sys::errno;
+use crate::unix::{Addrs, cstr_ptr, errno, format_mac, read_addrs};
 
 /// SystemConfiguration type map is device metadata.
 const SC_TTL: Duration = Duration::from_secs(30);
@@ -59,25 +59,6 @@ pub fn classify(ift: u8, name: &str, sc_type: Option<&str>) -> NetKind {
     }
 }
 
-/// `aa:bb:…` from link-layer bytes.
-pub fn format_mac(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 3);
-    for (i, b) in bytes.iter().enumerate() {
-        if i > 0 {
-            s.push(':');
-        }
-        s.push_str(&format!("{b:02x}"));
-    }
-    s
-}
-
-#[derive(Default)]
-struct Addrs {
-    mac: Option<String>,
-    v4: Vec<String>,
-    v6: Vec<String>,
-}
-
 struct ScEntry {
     kind: String,
     display: String,
@@ -104,7 +85,7 @@ impl NetCollector {
             self.sc_at = Some(Instant::now());
         }
         self.fill_iflist()?;
-        let addrs = read_addrs();
+        let addrs = read_addrs(link_mac);
         let mut out = Vec::new();
         let mut off = 0;
         let buf = &self.buf;
@@ -133,7 +114,7 @@ impl NetCollector {
         let mut name_buf = [0 as libc::c_char; libc::IF_NAMESIZE];
         // SAFETY: `name_buf` is IF_NAMESIZE bytes as if_indextoname requires.
         let p = unsafe { libc::if_indextoname(u32::from(m.ifm_index), name_buf.as_mut_ptr()) };
-        let name = super::sys::cstr_ptr(p)?;
+        let name = cstr_ptr(p)?;
         let d = m.ifm_data;
         let flags = m.ifm_flags;
         let sc = self.sc.get(&name);
@@ -209,55 +190,20 @@ impl NetCollector {
     }
 }
 
-/// MAC and IP addresses per interface.
-fn read_addrs() -> HashMap<String, Addrs> {
-    let mut map: HashMap<String, Addrs> = HashMap::new();
-    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
-    // SAFETY: `head` is a valid out pointer; the list is freed below.
-    if unsafe { libc::getifaddrs(&mut head) } != 0 {
-        return map;
+/// MAC from an AF_LINK `sockaddr_dl`.
+fn link_mac(sa: &libc::sockaddr) -> Option<String> {
+    if i32::from(sa.sa_family) != libc::AF_LINK {
+        return None;
     }
-    let mut cur = head;
-    while !cur.is_null() {
-        // SAFETY: `cur` is a node of the list getifaddrs returned and not yet freed.
-        let ifa = unsafe { &*cur };
-        cur = ifa.ifa_next;
-        let (Some(name), false) = (super::sys::cstr_ptr(ifa.ifa_name), ifa.ifa_addr.is_null()) else {
-            continue;
-        };
-        // SAFETY: `ifa_addr` is non-null and points to a sockaddr of at least its header.
-        let family = i32::from(unsafe { (*ifa.ifa_addr).sa_family });
-        let entry = map.entry(name).or_default();
-        match family {
-            libc::AF_LINK => {
-                // SAFETY: AF_LINK addresses are sockaddr_dl; data follows the name.
-                let dl = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_dl) };
-                let (nlen, alen) = (usize::from(dl.sdl_nlen), usize::from(dl.sdl_alen));
-                if alen > 0 && usize::from(dl.sdl_len) >= 8 + nlen + alen {
-                    // SAFETY: sdl_len covers the name and address bytes starting at sdl_data.
-                    let bytes =
-                        unsafe { std::slice::from_raw_parts((dl.sdl_data.as_ptr() as *const u8).add(nlen), alen) };
-                    entry.mac = Some(format_mac(bytes));
-                }
-            }
-            libc::AF_INET => {
-                // SAFETY: AF_INET addresses are sockaddr_in.
-                let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
-                let ip = std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
-                entry.v4.push(ip.to_string());
-            }
-            libc::AF_INET6 => {
-                // SAFETY: AF_INET6 addresses are sockaddr_in6.
-                let sin6 = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in6) };
-                let ip = std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr);
-                entry.v6.push(ip.to_string());
-            }
-            _ => {}
-        }
+    // SAFETY: AF_LINK addresses are sockaddr_dl; data follows the name.
+    let dl = unsafe { &*(sa as *const libc::sockaddr).cast::<libc::sockaddr_dl>() };
+    let (nlen, alen) = (usize::from(dl.sdl_nlen), usize::from(dl.sdl_alen));
+    if alen == 0 || usize::from(dl.sdl_len) < 8 + nlen + alen {
+        return None;
     }
-    // SAFETY: frees the list returned by getifaddrs exactly once.
-    unsafe { libc::freeifaddrs(head) };
-    map
+    // SAFETY: sdl_len covers the name and address bytes starting at sdl_data.
+    let bytes = unsafe { std::slice::from_raw_parts((dl.sdl_data.as_ptr() as *const u8).add(nlen), alen) };
+    Some(format_mac(bytes))
 }
 
 #[link(name = "SystemConfiguration", kind = "framework")]
@@ -325,11 +271,5 @@ mod tests {
         assert_eq!(classify(IFT_GIF, "gif0", None), NetKind::Virtual);
         assert_eq!(classify(IFT_CELLULAR, "pdp_ip0", None), NetKind::Cellular);
         assert_eq!(classify(0x01, "xyz0", None), NetKind::Other);
-    }
-
-    #[test]
-    fn mac_format() {
-        assert_eq!(format_mac(&[0, 0x1b, 0xff, 0x0a, 1, 2]), "00:1b:ff:0a:01:02");
-        assert_eq!(format_mac(&[]), "");
     }
 }

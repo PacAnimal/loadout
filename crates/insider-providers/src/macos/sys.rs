@@ -1,23 +1,11 @@
 //! Small safe wrappers over sysctl, errno and Mach time shared by the macOS collectors.
 
-use std::ffi::{CStr, CString, c_void};
+use std::ffi::{CString, c_void};
 use std::sync::OnceLock;
 
-use insider_core::value::{State, Value};
+use insider_core::value::Value;
 
-/// Errno of the last failed libc call.
-pub fn errno() -> i32 {
-    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
-}
-
-/// Value state for a refused or failed read.
-pub fn errno_state(err: i32) -> State {
-    match err {
-        libc::EPERM | libc::EACCES => State::AccessDenied,
-        libc::ENOENT | libc::EOPNOTSUPP => State::NotSupported,
-        _ => State::Unavailable,
-    }
-}
+use crate::unix::{errno, errno_state};
 
 /// Raw bytes of `sysctlbyname(name)`.
 pub fn sysctl_bytes(name: &str) -> Result<Vec<u8>, i32> {
@@ -109,15 +97,6 @@ pub fn abs_to_ns(abs: u64, tb: (u32, u32)) -> u64 {
     u64::try_from(ns).unwrap_or(u64::MAX)
 }
 
-/// The string from a NUL-terminated C pointer, if non-null.
-pub fn cstr_ptr(ptr: *const libc::c_char) -> Option<String> {
-    if ptr.is_null() {
-        return None;
-    }
-    // SAFETY: callers pass pointers to NUL-terminated strings owned by the OS for the call's duration.
-    Some(unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -137,13 +116,5 @@ mod tests {
         assert_eq!(int_from_bytes(&[1, 2]), None);
         assert_eq!(c_bytes_to_string(b"abc\0def"), "abc");
         assert_eq!(c_bytes_to_string(b"xyz"), "xyz");
-    }
-
-    #[test]
-    fn errno_states() {
-        assert_eq!(errno_state(libc::EPERM), State::AccessDenied);
-        assert_eq!(errno_state(libc::EACCES), State::AccessDenied);
-        assert_eq!(errno_state(libc::ENOENT), State::NotSupported);
-        assert_eq!(errno_state(libc::EIO), State::Unavailable);
     }
 }

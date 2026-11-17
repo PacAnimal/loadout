@@ -10,7 +10,8 @@ use insider_core::raw::{CpuCaches, CpuStatic, CpuTime, CpuTimes};
 use insider_core::value::{State, Value};
 
 use super::iokit;
-use super::sys::{errno_state, sysctl_u64, sysctl_value_string, sysctl_value_u64};
+use super::sys::{sysctl_u64, sysctl_value_string, sysctl_value_u64};
+use crate::unix::errno_state;
 
 const CLUSTER_MAP_TTL: Duration = Duration::from_secs(60);
 const MAX_CPUS: u32 = 65_535;

@@ -3,7 +3,6 @@
 mod actions;
 mod cpu;
 mod disks;
-mod health;
 mod iokit;
 mod load;
 mod memory;
@@ -23,7 +22,7 @@ use insider_core::raw::{
 use insider_core::value::State;
 use insider_core::value::Value;
 
-use health::Health;
+use crate::health::Health;
 
 /// Whole process sample failure → previous table republished for at most 5 s.
 const PROC_STALE: Duration = Duration::from_secs(5);

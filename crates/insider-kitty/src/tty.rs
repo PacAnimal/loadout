@@ -242,7 +242,8 @@ pub(crate) mod pty {
                 &mut slave,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
-                &mut ws,
+                // `*const` on linux, `*mut` on macos
+                &raw mut ws,
             )
         };
         if r < 0 {

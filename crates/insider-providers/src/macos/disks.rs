@@ -8,7 +8,8 @@ use insider_core::raw::{DiskKind, DiskRecord, VolumeRecord};
 use insider_core::value::{State, Value};
 
 use super::iokit::{self, IoObject, SERVICE_PLANE, as_bool, as_dict, as_i64, as_string, dict_get};
-use super::sys::{c_chars_to_string, errno, errno_state};
+use super::sys::c_chars_to_string;
+use crate::unix::{errno, errno_state};
 
 /// Whole-disk BSD name of a device node or partition: `/dev/disk3s1s1` → `disk3`.
 pub fn whole_disk(dev: &str) -> Option<String> {
