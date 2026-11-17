@@ -190,12 +190,18 @@ pub fn write_atomic(path: &Path, data: impl AsRef<[u8]>) -> io::Result<()> {
         f.write_all(data.as_ref())?;
         f.flush()?;
     }
-    // on Windows the replace fails while a reader holds `path` open without delete sharing; such a
-    // reader closes it within moments, so a short retry usually gets through
+    // on Windows the replace fails (access denied or sharing violation) while a reader holds `path`
+    // open without delete sharing; such a reader closes it within moments, so a short retry usually
+    // gets through
     let mut tries = 0;
     loop {
         match std::fs::rename(&tmp, path) {
-            Err(e) if cfg!(windows) && tries < 3 && e.kind() == io::ErrorKind::PermissionDenied => {
+            // ERROR_SHARING_VIOLATION (32)
+            Err(e)
+                if cfg!(windows)
+                    && tries < 3
+                    && (e.kind() == io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(32)) =>
+            {
                 tries += 1;
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }

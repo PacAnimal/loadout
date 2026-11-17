@@ -22,13 +22,14 @@ function Frame {
 	try {
 		$f = [System.IO.File]::Open((Here 'dump.txt'), 'Open', 'Read', 'ReadWrite, Delete')
 	} catch { return -1 }
+	# the reader owns the stream: disposing it closes the file too
+	$r = New-Object System.IO.StreamReader $f
 	try {
-		$r = New-Object System.IO.StreamReader $f
 		while ($null -ne ($line = $r.ReadLine())) {
 			if ($line -match '^frame: (\d+)') { return [long]$Matches[1] }
 		}
 		return -1
-	} finally { $f.Dispose() }
+	} finally { $r.Dispose() }
 }
 
 function Insider {
