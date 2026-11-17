@@ -2,13 +2,17 @@
 # End-to-end check of the native GUI front end (`insider --gui`) on a virtual desktop:
 #   testing/linux/gui-e2e.sh x11   — an X11 client of Xvfb + openbox (WAYLAND_DISPLAY unset)
 #   testing/linux/gui-e2e.sh sway  — a native Wayland client of sway nested on Xvfb (DISPLAY unset, no xwayland)
+#   testing/linux/gui-e2e.sh kwin  — the same on kwin_wayland nested on Xvfb
+#   testing/linux/gui-e2e.sh gnome — the same on gnome-shell --nested (no Xwayland)
+#   testing/linux/gui-e2e.sh hyprland — the same on Hyprland on a KMS device (testing/vm/hyprland.sh's machine)
 # The GUI's test seam: INSIDER_GUI_DUMP=<file> is atomically rewritten after every presented frame with
 #   display: <wayland|x11|...>
 #   size: <cols>x<rows> <pxw>x<pxh> scale <f>
 #   frame: <n>
 #   <the screen's text rows, trailing spaces trimmed>
 # Asserts on that file (polled with deadlines) and on screenshots of the Xvfb root window; input is xdotool
-# on the Xvfb display (on sway, the nested compositor's window forwards it to the focused client).
+# on the Xvfb display (on Wayland, the nested compositor's window forwards it to the focused client). On
+# hyprland, screenshots are grim and input is wtype, hyprctl and wlrctl (see testing/linux/lib.sh).
 #   INSIDER_BIN  binary to run (default /target/debug/insider)
 #   OUT          artifacts go to $OUT/<desktop>/ (default /src/test-output/e2e)
 # Every wait polls the real condition with a deadline; nothing sleeps to synchronise with app state.
@@ -21,7 +25,7 @@ trap e2e_cleanup EXIT
 
 case "$DESKTOP" in
 	x11) WANT_DISPLAY=x11 ;;
-	sway) WANT_DISPLAY=wayland ;;
+	*) WANT_DISPLAY=wayland ;;
 esac
 DUMP="$WORK/gui.dump"
 GUI_PID=''
@@ -58,8 +62,8 @@ on_fail() {
 }
 
 # key KEYS — typed text; press KEYSYM — one named key (Return, Escape)
-key() { xdotool type --delay 40 -- "$1"; }
-press() { xdotool key "$1"; }
+key() { type_keys "$1"; }
+press() { press_key "$1"; }
 
 # start_gui ERR [VAR=value...] — insider --gui with the dump on, as the session user; GUI_PID
 start_gui() {
@@ -67,12 +71,15 @@ start_gui() {
 	rm -f "$DUMP"
 	spawn "$WORK/insider.out" "$err" env "$@" INSIDER_GUI_DUMP="$DUMP" "$BIN" --gui
 	GUI_PID="$SPAWNED"
+	VIEW_PID="$GUI_PID"
 }
 # gui_window — the app window is known and has the input focus
 gui_window() {
 	if [ "$DESKTOP" = sway ]; then
 		local v
 		v="$(sway_view)" && [ "$(cut -d' ' -f7 <<<"$v")" = "$GUI_PID" ] && [ "$(cut -d' ' -f8 <<<"$v")" = true ]
+	elif wayland; then
+		view_focused "$GUI_PID"
 	else
 		VIEW_XID="$(xdotool search --onlyvisible --pid "$GUI_PID" | head -n 1)"
 		# winit's default WM_CLASS is the binary name, should _NET_WM_PID be missing
@@ -90,20 +97,24 @@ desktop_start
 install_bin
 
 # --- 1. probe run: the display back end is the desktop's, and SIGTERM exits 0 -----------------------
-if [ "$DESKTOP" = sway ]; then
+if wayland; then
 	start_gui "$WORK/wayland-debug.log" WAYLAND_DEBUG=client
 else
 	start_gui "$WORK/probe.err"
 fi
 wait_for "probe: dump says 'display: $WANT_DISPLAY'" 30 display_is "$WANT_DISPLAY"
 wait_for "probe: a frame was presented" 15 frame_above 0
-if [ "$DESKTOP" = sway ]; then
+if wayland; then
 	# libwayland's client log: "-> xdg_surface#14.get_toplevel(new id xdg_toplevel#15)" ('@' before 1.22)
 	created() { grep -qE 'xdg_surface[@#][0-9]+\.get_toplevel\(new id xdg_toplevel[@#][0-9]+' "$WORK/wayland-debug.log"; }
 	configured() { grep -qE 'xdg_toplevel[@#][0-9]+\.configure\(' "$WORK/wayland-debug.log"; }
 	check "probe: WAYLAND_DEBUG log shows an xdg_toplevel being created" created
 	check "probe: WAYLAND_DEBUG log shows the compositor configuring that xdg_toplevel" configured
-	wait_for "probe: insider (pid $GUI_PID) is a native xdg_shell window in sway's tree" 15 sway_is_xdg "$GUI_PID"
+	if [ "$DESKTOP" = sway ]; then
+		wait_for "probe: insider (pid $GUI_PID) is a native xdg_shell window in sway's tree" 15 sway_is_xdg "$GUI_PID"
+	else
+		wait_for "probe: $DESKTOP reports insider (pid $GUI_PID) as a native Wayland window" 15 view_is_wayland "$GUI_PID"
+	fi
 fi
 kill -TERM "$GUI_PID"
 wait_for "probe: insider exits on SIGTERM" 15 exited "$GUI_PID"
@@ -125,6 +136,12 @@ if [ "$DESKTOP" = x11 ]; then
 	xdotool windowsize "$VIEW_XID" 1400 900
 	large() { size && [ "$SIZE_W" = 1400 ] && [ "$SIZE_H" = 900 ]; }
 	wait_for "size line shows the 1400x900 window" 15 large
+elif [ "$DESKTOP" = kwin ] || [ "$DESKTOP" = gnome ]; then
+	# kwin and gnome open it at its own default size: fill the output, as sway's and Hyprland's tiling does
+	view_maximize "$GUI_PID" || fail "could not maximize insider in $DESKTOP"
+	filled() { size && [ "$SIZE_W" -gt 1200 ]; }
+	wait_for "insider fills $DESKTOP's output (size line wider than 1200 px)" 15 filled
+	wait_for "insider's window still has the focus" 10 gui_window
 fi
 wait_for "dump shows a frame number" 15 frame
 frame0="$(frame)"
@@ -145,9 +162,17 @@ nproc_want="$(nproc)"
 wait_for "'Logical processors' equals nproc ($nproc_want)" 15 logical_is "$nproc_want"
 check "cell grid known from the size line" cells
 check "window geometry known" view_geometry
+check_origin
 echo "   window ${VIEW_W}x${VIEW_H}+${VIEW_X}+${VIEW_Y}, grid ${SIZE_COLS}x${SIZE_ROWS}, cell ${CELL_W}x${CELL_H}, scale $SIZE_SCALE"
-[ "$VIEW_W" = "$SIZE_W" ] && [ "$VIEW_H" = "$SIZE_H" ] ||
-	echo "   note: window ${VIEW_W}x${VIEW_H} differs from the dump's ${SIZE_W}x${SIZE_H} pixels"
+# cross-check: the compositor's client surface is exactly the size the GUI says it draws
+if [ "$DESKTOP" = x11 ]; then
+	[ "$VIEW_W" = "$SIZE_W" ] && [ "$VIEW_H" = "$SIZE_H" ] ||
+		echo "   note: window ${VIEW_W}x${VIEW_H} differs from the dump's ${SIZE_W}x${SIZE_H} pixels"
+else
+	[ "$VIEW_W" = "$SIZE_W" ] && [ "$VIEW_H" = "$SIZE_H" ] ||
+		fail "$DESKTOP's client surface ${VIEW_W}x${VIEW_H} is not the dump's ${SIZE_W}x${SIZE_H} pixels"
+	echo "ok: $DESKTOP's client surface matches the dump's ${SIZE_W}x${SIZE_H} pixels"
+fi
 # the graph shows a hover readout under the pointer: park it on the wordmark, then wait for the redraw
 f="$(frame)"
 view_hover 2 2
@@ -165,19 +190,20 @@ wait_for "processes page '[ PROCESSES ]' after clicking sidebar cell ($p_col,$p_
 	on_screen '[ PROCESSES ]'
 check "page text changed: '[ PERFORMANCE ]' is gone" not_on_screen '[ PERFORMANCE ]'
 
-# --- 6. the marker process is listed ------------------------------------------------------------------
-wait_for "processes page lists 'e2e-marker' with PID $MARKER_PID and user $SESSION_USER" 15 marker_row
+# --- 6+7. the filter finds the marker and narrows the table, then end the marker through the UI --------
+# the unfiltered page shows only what fits: the marker may be below the fold on a busy machine, so its
+# listing is proven by the filter, which must keep it and show fewer rows than the full first screen
+several() { ROWS_BEFORE="$(process_rows)" && [ "$ROWS_BEFORE" -gt 1 ]; }
+wait_for "processes page lists several process rows before filtering" 15 several
+rows_before="$ROWS_BEFORE"
 shot processes
-rows_before="$(process_rows)"
-[ "$rows_before" -gt 1 ] || fail "expected several process rows before filtering, saw $rows_before"
 echo "   $rows_before process rows before filtering"
-
-# --- 7. filter narrows, then end the marker through the UI --------------------------------------------
 key /
 wait_for "filter bar opens after '/'" 10 on_screen 'FILTER'
 key e2e-marker
 narrowed() { local n; n="$(process_rows)" && [ "$n" -lt "$rows_before" ] && marker_row; }
-wait_for "filter 'e2e-marker' narrows the table below $rows_before rows and keeps the marker" 10 narrowed
+wait_for "filter 'e2e-marker' lists e2e-marker (PID $MARKER_PID, user $SESSION_USER) in fewer than $rows_before rows" \
+	10 narrowed
 echo "   $(process_rows) process rows after filtering"
 shot filtered
 press Return
@@ -199,6 +225,9 @@ want_w=900 want_h=600
 [ "$SIZE_W" != "$want_w" ] || want_w=1000 want_h=650
 if [ "$DESKTOP" = sway ]; then
 	sway_resize "$GUI_PID" "$want_w" "$want_h" || fail "swaymsg could not float and resize insider"
+elif wayland; then
+	# kwin, gnome, hyprland: re-applied until the compositor reports the content size
+	view_resize "$GUI_PID" "$want_w" "$want_h"
 else
 	xdotool windowsize "$VIEW_XID" "$want_w" "$want_h"
 fi

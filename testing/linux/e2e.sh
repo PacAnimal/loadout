@@ -2,6 +2,8 @@
 # End-to-end check of the real insider binary (TUI) in kitty on a virtual desktop:
 #   testing/linux/e2e.sh x11   — kitty on Xvfb + openbox (X11)
 #   testing/linux/e2e.sh sway  — kitty as a native Wayland client of sway nested on Xvfb (DISPLAY unset)
+#   testing/linux/e2e.sh kwin  — the same on kwin_wayland nested on Xvfb
+#   testing/linux/e2e.sh gnome — the same on gnome-shell --nested
 # Runs inside the insider-linux image (testing/linux/Dockerfile); drives insider by keyboard and mouse
 # through kitty remote control and asserts on the screen text and on screenshots.
 #   INSIDER_BIN  binary to run (default /target/debug/insider)
@@ -15,9 +17,9 @@ e2e_init "${1:-x11}" "kitty e2e"
 trap e2e_cleanup EXIT
 
 SOCK="$WORK/kitty.sock"
-# kitty only answers remote control from its own uid, so on sway it is driven as the session user
+# kitty only answers remote control from its own uid, so on Wayland it is driven as the session user
 K() {
-	if [ "$DESKTOP" = sway ]; then
+	if wayland; then
 		as_user PATH="$PATH" kitty @ --to "unix:$SOCK" "$@"
 	else
 		kitty @ --to "unix:$SOCK" "$@"
@@ -42,7 +44,7 @@ stress-ng --cpu 2 --timeout 120 >/dev/null 2>&1 &
 E2E_PIDS+=($!)
 
 kitty_args=(-o allow_remote_control=yes --listen-on "unix:$SOCK" -o font_size=11)
-if [ "$DESKTOP" = sway ]; then
+if wayland; then
 	kitty_args+=(-o linux_display_server=wayland)
 else
 	kitty_args+=(--start-as=maximized -o linux_display_server=x11)
@@ -50,10 +52,18 @@ fi
 spawn "$WORK/kitty.log" "$WORK/kitty.err" kitty "${kitty_args[@]}" \
 	sh -c "'$BIN' 2>'$WORK/insider.err'; echo \$? > '$WORK/insider.rc'"
 KITTY_PID="$SPAWNED"
+VIEW_PID="$KITTY_PID"
 wait_for "kitty remote control answers" 30 K ls
 
 if [ "$DESKTOP" = sway ]; then
 	wait_for "kitty (pid $KITTY_PID) is a native xdg_shell window in sway" 15 sway_is_xdg "$KITTY_PID"
+elif wayland; then
+	wait_for "kitty (pid $KITTY_PID) is a native Wayland window in $DESKTOP" 15 view_is_wayland "$KITTY_PID"
+	# kwin and gnome open it at its default size: fill the output, as sway's tiling does
+	view_maximize "$KITTY_PID" || fail "could not maximize kitty in $DESKTOP"
+	filled() { view_geometry && [ "$VIEW_W" -gt 1200 ]; }
+	wait_for "kitty fills $DESKTOP's output" 15 filled
+	wait_for "kitty has the keyboard focus in $DESKTOP" 15 view_focused "$KITTY_PID"
 else
 	kitty_win() { VIEW_XID="$(xdotool search --class kitty | head -n 1)" && [ -n "$VIEW_XID" ]; }
 	wait_for "kitty X window exists" 15 kitty_win
@@ -85,6 +95,7 @@ wait_for "'Logical processors' equals nproc ($nproc_want)" 15 logical_is "$nproc
 
 # --- 4. kitty graphics really drawn ----------------------------------------------------------------
 check "kitty window geometry and cell grid known" geometry
+check_origin
 echo "   window ${VIEW_W}x${VIEW_H}+${VIEW_X}+${VIEW_Y}, grid ${COLS}x${LINES_}, cell ${CELL_W}x${CELL_H}"
 graph_box
 graph_lit performance "$CELL_W" "$CELL_H"
@@ -98,15 +109,21 @@ view_click "$click_x" "$click_y"
 wait_for "processes page '[ PROCESSES ]' after clicking sidebar cell ($p_col,$p_row) at ${click_x},${click_y}" 15 \
 	on_screen '[ PROCESSES ]'
 
-# --- 6. the marker process is listed ---------------------------------------------------------------
-wait_for "processes page lists 'e2e-marker' with PID $MARKER_PID and user $SESSION_USER" 15 marker_row
+# --- 6+7. the filter finds the marker and narrows the table, then end the marker through the UI --------
+# the unfiltered page shows only what fits: the marker may be below the fold on a busy machine, so its
+# listing is proven by the filter, which must keep it and show fewer rows than the full first screen
+several() { ROWS_BEFORE="$(process_rows)" && [ "$ROWS_BEFORE" -gt 1 ]; }
+wait_for "processes page lists several process rows before filtering" 15 several
+rows_before="$ROWS_BEFORE"
 shot processes
-
-# --- 7. end the marker through the UI --------------------------------------------------------------
+echo "   $rows_before process rows before filtering"
 key /
 wait_for "filter bar opens after '/'" 10 on_screen 'FILTER'
 key e2e-marker
-wait_for "filtered table still lists the e2e-marker row" 10 marker_row
+narrowed() { local n; n="$(process_rows)" && [ "$n" -lt "$rows_before" ] && marker_row; }
+wait_for "filter 'e2e-marker' lists e2e-marker (PID $MARKER_PID, user $SESSION_USER) in fewer than $rows_before rows" \
+	10 narrowed
+echo "   $(process_rows) process rows after filtering"
 K send-key enter
 wait_for "filter bar closes on Enter" 10 not_on_screen '▏'
 # a filter keeps a match's ancestors as context rows above it (tree view), so the single match is the last row
@@ -136,6 +153,12 @@ if [ "$DESKTOP" = sway ]; then
 	shot resized
 	sway_unfloat "$KITTY_PID" || fail "swaymsg could not tile kitty again"
 	wait_for "kitty window tiled to the full output again" 15 big
+elif wayland; then
+	view_resize "$KITTY_PID" 900 600
+	wait_for "insider redrawn for 900x600 ('INSIDER', panel fits the new width) and still running" 15 small
+	shot resized
+	view_maximize "$KITTY_PID" || fail "could not maximize kitty in $DESKTOP again"
+	wait_for "kitty window maximized again" 15 big
 else
 	# openbox ignores a size request on a maximized window, so leave the maximized state first
 	K resize-os-window --action toggle-maximized

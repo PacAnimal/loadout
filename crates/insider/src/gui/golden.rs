@@ -141,13 +141,7 @@ fn golden_dir() -> PathBuf {
 }
 
 fn write_png(path: &Path, c: &Canvas) {
-    let file = std::fs::File::create(path).unwrap();
-    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), c.width, c.height);
-    enc.set_color(png::ColorType::Rgba);
-    enc.set_depth(png::BitDepth::Eight);
-    let mut w = enc.write_header().unwrap();
-    w.write_image_data(&c.to_rgba()).unwrap();
-    w.finish().unwrap();
+    std::fs::write(path, c.to_png().unwrap()).unwrap();
 }
 
 /// (width, height, RGBA bytes)

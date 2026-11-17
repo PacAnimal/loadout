@@ -2,8 +2,8 @@
 # GUI smoke test of the built insider.exe, run ON the Windows box (cygwin bash, as SYSTEM) after lane.sh.
 # SYSTEM's ssh session lives in session 0, which has no visible desktop, so insider runs in the desktop
 # user's own session through a one-off Interactive scheduled task (no password needed for that logon type):
-# run.cmd starts insider.exe with a scratch APPDATA and the INSIDER_GUI_DUMP seam, and agent.ps1 beside it
-# takes the screenshot and closes the window on request, since only that session can see its windows.
+# run.cmd starts insider.exe with a scratch APPDATA and the INSIDER_GUI_DUMP / INSIDER_GUI_SHOT seams, and
+# agent.ps1 beside it closes the window on request, since only that session can see its windows.
 # Everything lands in test-output/win-gui/.
 #   bash testing/windows/gui-smoke.sh <desktop user>
 set -euo pipefail
@@ -103,14 +103,17 @@ first="$(frame)"
 wait_for 30 "frame after $first (the window stopped redrawing)" up_and later_frame
 echo "   frames $first -> $(frame)"
 
-# evidence, not a check: a disconnected RDP session has no screen to copy from
-touch "$dir/shot.req"
-wait_for 30 "screenshot answer from agent.ps1" any shot.png shot.err
-if [ -e "$dir/shot.png" ]; then
-	echo "   screenshot taken"
-else
-	echo "   no screenshot (the session may be disconnected): $(cat "$dir/shot.err")"
-fi
+# evidence that pixels reached the window, not just text: insider writes its presented canvas on request
+# (INSIDER_GUI_SHOT), which needs no visible desktop, unlike a screen copy in a disconnected RDP session
+shot_done() { [ -e "$dir/canvas.png" ] && [ ! -e "$dir/canvas.png.req" ]; }
+touch "$dir/canvas.png.req" || fail "could not request the canvas screenshot"
+wait_for 30 "canvas.png written for canvas.png.req" up_and shot_done
+# size: <cols>x<rows> <pxw>x<pxh> scale <f>
+px="$(sed -n 's/^size: [0-9]*x[0-9]* \([0-9][0-9]*\)x\([0-9][0-9]*\) .*$/\1 \2/p' "$dir/dump.txt" | head -n 1)"
+[ -n "$px" ] || fail "the dump has no 'size: <cols>x<rows> <w>x<h> scale <f>' line to check canvas.png against"
+read -r pxw pxh <<< "$px"
+powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$(cygpath -w "$PWD/testing/windows/check-shot.ps1")" \
+	"$(cygpath -w "$dir/canvas.png")" "$pxw" "$pxh" || fail "canvas.png failed its check"
 
 up_and true
 touch "$dir/close.req"

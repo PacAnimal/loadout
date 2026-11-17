@@ -1,10 +1,11 @@
 @echo off
 rem Started by gui-smoke.sh's scheduled task in the desktop user's session, from test-output\win-gui\.
-rem Scratch APPDATA/LOCALAPPDATA keep the user's own settings out of it; agent.ps1 takes the screenshot
-rem and closes the window when gui-smoke.sh asks. rc.txt appears only once insider.exe has exited.
+rem Scratch APPDATA/LOCALAPPDATA keep the user's own settings out of it; agent.ps1 closes the window when
+rem gui-smoke.sh asks. rc.txt appears only once insider.exe has exited.
 setlocal
 cd /d "%~dp0"
 set "INSIDER_GUI_DUMP=%~dp0dump.txt"
+set "INSIDER_GUI_SHOT=%~dp0canvas.png"
 set "APPDATA=%~dp0appdata\Roaming"
 set "LOCALAPPDATA=%~dp0appdata\Local"
 mkdir "%APPDATA%" "%LOCALAPPDATA%" 2>nul

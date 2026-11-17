@@ -1,16 +1,22 @@
 #!/usr/bin/env bash
-# insider test runner — two lanes.
+# insider test runner — four lanes.
 #
 #   - mac   → natively on this Mac: cargo fmt --check, clippy -D warnings, cargo test. On any other host
 #             it is a clean skip, because that host never claimed to be a Mac.
 #   - linux → inside the Debian image built from testing/linux (same cache volumes as testing/linux/cargo.sh):
-#             clippy -D warnings, cargo test, cargo build -p insider, then four e2e sub-steps, each with its own
-#             verdict line, all run even if one fails: kitty-x11 and kitty-sway (testing/linux/e2e.sh: the TUI
-#             in kitty on Xvfb+openbox, and in kitty as a Wayland client of sway nested on Xvfb), gui-x11 and
-#             gui-sway (testing/linux/gui-e2e.sh: `insider --gui` on the same two desktops). A desktop that
-#             cannot start fails its sub-step. Screenshots and dumps land in
-#             test-output/<UTC timestamp>-linux/<kitty|gui>/<x11|sway>/.
+#             clippy -D warnings, cargo test, cargo build -p insider, then eight e2e sub-steps, each with its
+#             own verdict line, all run even if one fails: kitty-<desktop> (testing/linux/e2e.sh: the TUI in kitty)
+#             and gui-<desktop> (testing/linux/gui-e2e.sh: `insider --gui`) on x11 (Xvfb+openbox) and on three
+#             Wayland compositors nested on Xvfb with the app as a native Wayland client: sway, kwin, gnome.
+#             A desktop that cannot start fails its sub-step. Screenshots and dumps land in
+#             test-output/<UTC timestamp>-linux/<kitty|gui>/<x11|sway|kwin|gnome>/.
 #             No docker is a FAILURE, not a skip: this lane is claimed by default.
+#   - hyprland → on this (arm64) Mac: testing/vm/hyprland.sh boots an Ubuntu arm64 VM (QEMU + Hypervisor.framework,
+#             virtio GPU as the KMS device Hyprland needs) and runs testing/linux/gui-e2e.sh hyprland there:
+#             `insider --gui` as a native Wayland client of Hyprland, driven by wtype, hyprctl, wlrctl, screenshots by
+#             grim, all in
+#             test-output/<UTC timestamp>-hyprland/. A clean skip on any other host or without
+#             qemu-system-aarch64; a machine that cannot boot is a FAILURE.
 #   - windows → on a real Windows box over ssh (cygwin bash, MSVC Rust in C:\rust): the working tree is synced
 #             to $INSIDER_WINDOWS_TEST_PATH (default /cygdrive/c/tmp/insider), then testing/windows/lane.sh
 #             runs clippy -D warnings, cargo test, cargo build -p insider and `insider.exe --dump` there.
@@ -19,17 +25,19 @@
 #             claimed the box), set but unreachable is a FAILURE (you did).
 #             Then testing/windows/gui-smoke.sh opens insider's window in the desktop session of
 #             $INSIDER_WINDOWS_TEST_DESKTOP_USER (a one-off Interactive scheduled task, since SYSTEM's ssh session
-#             has no desktop), waits for redrawn frames showing PAGES, closes it and checks rc 0 and stderr.
+#             has no desktop), waits for redrawn frames showing PAGES, checks insider's own canvas screenshot
+#             (dump-sized, not blank), closes it and checks rc 0 and stderr.
 #             That user has no default either; unset, or with no session on the box (`query user`), is a
-#             FAILURE. The dump, stderr and a desktop screenshot land in test-output/<UTC timestamp>-windows/.
+#             FAILURE. The dump, stderr and canvas.png land in test-output/<UTC timestamp>-windows/.
 #
 # Every lane ends with a stated verdict line (── <name>: passed ── / FAILED / skipped). A lane whose log
 # shows no `test result:` lines, or whose results add up to 0 passed, covered nothing and FAILS.
 #
 # Usage:
-#   ./run-tests.sh          # default: mac, then linux, then windows (each runs even if an earlier one fails)
+#   ./run-tests.sh          # default: mac, linux, hyprland, then windows (each runs even if an earlier one fails)
 #   ./run-tests.sh mac      # only the Mac-native run
-#   ./run-tests.sh linux    # only the container lane (unit tests + kitty and gui e2e on x11 and sway)
+#   ./run-tests.sh linux    # only the container lane (unit tests + kitty and gui e2e on x11, sway, kwin, gnome)
+#   ./run-tests.sh hyprland # only the Hyprland VM lane (gui e2e on Hyprland, arm64 Mac host)
 #   ./run-tests.sh windows  # only the Windows box lane (sync, then clippy, tests, build, --dump, gui smoke there)
 set -euo pipefail
 
@@ -127,7 +135,7 @@ run_mac() {
 }
 
 run_linux() {
-	echo "── Linux container (clippy, test, build, kitty + gui e2e on x11 and sway) ──"
+	echo "── Linux container (clippy, test, build, kitty + gui e2e on x11, sway, kwin, gnome) ──"
 	if ! command -v docker >/dev/null 2>&1; then
 		echo "   docker is not installed, so the Linux lane cannot run; it is claimed by default and fails." >&2
 		return 1
@@ -149,7 +157,8 @@ run_linux() {
 			# each e2e is its own sub-step with its own verdict; all run, any failure fails the lane.
 			# timeout: a hung desktop or app is a failure with a verdict, not a stuck lane
 			e2e_rc=0
-			for step in kitty:x11:e2e.sh kitty:sway:e2e.sh gui:x11:gui-e2e.sh gui:sway:gui-e2e.sh; do
+			for step in kitty:x11:e2e.sh kitty:sway:e2e.sh gui:x11:gui-e2e.sh gui:sway:gui-e2e.sh \
+				kitty:kwin:e2e.sh gui:kwin:gui-e2e.sh kitty:gnome:e2e.sh gui:gnome:gui-e2e.sh; do
 				IFS=: read -r front desktop script <<<"$step"
 				name="$front-$desktop"
 				echo "── e2e $name (testing/linux/$script $desktop) ──"
@@ -167,6 +176,20 @@ run_linux() {
 		' || rc=$?
 	echo "   e2e artifacts: test-output/$stamp-linux/"
 	return "$rc"
+}
+
+# the VM script exits 2 when it could not run (no image, no boot): a failure here, since the host can run it
+run_hyprland() {
+	if [ "$(uname -s)" != Darwin ] || [ "$(uname -m)" != arm64 ]; then
+		echo "── Hyprland VM: skipped ($(uname -s) $(uname -m) is not an arm64 Mac: the aarch64 guest needs hvf) ──"
+		return "$LANE_SKIPPED"
+	fi
+	if ! command -v qemu-system-aarch64 >/dev/null 2>&1; then
+		echo "── Hyprland VM: skipped (no qemu-system-aarch64; brew install qemu) ──"
+		return "$LANE_SKIPPED"
+	fi
+	echo "── Hyprland VM (Ubuntu arm64 under hvf: gui e2e on Hyprland) ──────"
+	testing/vm/hyprland.sh
 }
 
 # ssh exits 255 for its own failures and passes the remote status through otherwise, so a 255 is the link to
@@ -236,7 +259,7 @@ win_checks() {
 }
 
 # insider.exe in the desktop user's interactive session (testing/windows/gui-smoke.sh), which the ssh session
-# (SYSTEM, session 0, no desktop) cannot reach. The dump, stderr and screenshot come back to the Mac whether
+# (SYSTEM, session 0, no desktop) cannot reach. The dump, stderr and canvas.png come back to the Mac whether
 # or not it passed, since a failure is when they are wanted
 win_desktop_smoke() {
 	local user="${INSIDER_WINDOWS_TEST_DESKTOP_USER:-}" out rc=0
@@ -254,7 +277,7 @@ win_desktop_smoke() {
 	mkdir -p "$out" || return 1
 	# into a file first, so a dropped link fails here instead of half-extracting; missing files are skipped
 	if ! win_ssh "[ ! -d '$WIN_DIR/test-output/win-gui' ] || { cd '$WIN_DIR/test-output/win-gui' &&
-		tar cf - --ignore-failed-read dump.txt stderr.txt rc.txt shot.png shot.err close.err 2>/dev/null; }" \
+		tar cf - --ignore-failed-read dump.txt stderr.txt rc.txt canvas.png close.err 2>/dev/null; }" \
 		> "$out/artifacts.tar"; then
 		echo "   could not copy the GUI smoke artifacts back to $out" >&2
 		return 1
@@ -296,13 +319,15 @@ run_windows() {
 case "${1:-default}" in
 	mac) run_lane mac run_mac ;;
 	linux) run_lane linux run_linux ;;
+	hyprland) run_lane hyprland run_hyprland ;;
 	windows) run_lane windows run_windows ;;
 	default)
 		rc=0
 		run_lane mac run_mac || rc=1
 		run_lane linux run_linux || rc=1
+		run_lane hyprland run_hyprland || rc=1
 		run_lane windows run_windows || rc=1
 		exit "$rc"
 		;;
-	*) echo "usage: $0 [mac|linux|windows|default]" >&2; exit 2 ;;
+	*) echo "usage: $0 [mac|linux|hyprland|windows|default]" >&2; exit 2 ;;
 esac

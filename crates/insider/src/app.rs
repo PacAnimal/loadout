@@ -483,6 +483,12 @@ impl App {
         self.page_event(PageEvent::Key(k))
     }
 
+    /// The pointer left the window: forget the hover (graph tooltip). Returns true when a redraw
+    /// is needed.
+    pub fn pointer_left(&mut self) -> bool {
+        self.hover.take().is_some()
+    }
+
     fn set_pointer(&mut self, shape: PointerShape) {
         if shape != self.pointer {
             self.pointer = shape;
@@ -1314,6 +1320,40 @@ mod tests {
             dark
         };
         assert_eq!(a.bloom(), want);
+    }
+
+    #[test]
+    fn pointer_left_clears_the_graph_hover() {
+        let caps = Caps {
+            kitty_graphics: true,
+            cell_px: Some((8, 16)),
+            ..Caps::default()
+        };
+        let mut a = App::new(Settings::default(), caps, None);
+        render(&mut a, 120, 40);
+        let area = a
+            .slots
+            .items
+            .iter()
+            .find(|s| s.key == "summary.cpu.graph")
+            .unwrap()
+            .area;
+        let (col, row) = (area.x + area.width / 2, area.y + area.height / 2);
+        let moved = a.on_event(Event::Mouse(MouseEvent {
+            kind: MouseKind::Move,
+            button: MouseButton::None,
+            x: u32::from(col) * 8,
+            y: u32::from(row) * 16,
+            pixel: true,
+            col,
+            row,
+            modifiers: Modifiers::NONE,
+        }));
+        assert!(moved, "over a graph: redraw for the tooltip");
+        assert_eq!(a.hover.map(|h| (h.col, h.row)), Some((col, row)));
+        assert!(a.pointer_left(), "the tooltip goes away");
+        assert_eq!(a.hover, None);
+        assert!(!a.pointer_left(), "nothing left to clear");
     }
 
     #[test]

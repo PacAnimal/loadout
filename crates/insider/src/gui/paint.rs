@@ -86,7 +86,22 @@ impl Canvas {
         }
     }
 
-    /// Straight RGBA bytes, for PNGs.
+    /// The canvas as an 8-bit RGB PNG file.
+    pub fn to_png(&self) -> std::io::Result<Vec<u8>> {
+        let rgb: Vec<u8> = self.pixels.iter().flat_map(|&p| unpack(p)).collect();
+        let mut out = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut out, self.width, self.height);
+            enc.set_color(png::ColorType::Rgb);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().map_err(std::io::Error::other)?;
+            w.write_image_data(&rgb).map_err(std::io::Error::other)?;
+            w.finish().map_err(std::io::Error::other)?;
+        }
+        Ok(out)
+    }
+
+    /// Straight RGBA bytes.
     pub fn to_rgba(&self) -> Vec<u8> {
         self.pixels
             .iter()
@@ -436,6 +451,22 @@ mod tests {
             }
         }
         v
+    }
+
+    #[test]
+    fn png_round_trip() {
+        let mut c = Canvas::new(5, 3);
+        c.fill(0, 0, 5, 3, [1, 2, 3]);
+        c.blend(4, 2, [200, 100, 50], 255);
+        let bytes = c.to_png().unwrap();
+        let dec = png::Decoder::new(std::io::Cursor::new(bytes));
+        let mut reader = dec.read_info().unwrap();
+        let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut buf).unwrap();
+        assert_eq!((info.width, info.height, info.color_type), (5, 3, png::ColorType::Rgb));
+        let px = |x: usize, y: usize| &buf[(y * 5 + x) * 3..(y * 5 + x) * 3 + 3];
+        assert_eq!(px(4, 2), [200, 100, 50]);
+        assert_eq!(px(0, 0), [1, 2, 3]);
     }
 
     #[test]

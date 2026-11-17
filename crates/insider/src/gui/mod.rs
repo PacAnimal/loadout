@@ -36,6 +36,29 @@ use screen::Screen;
 
 /// Test seam: after each presented frame the grid is written here as text.
 pub const DUMP_ENV: &str = "INSIDER_GUI_DUMP";
+/// Test seam: while `<path>.req` exists, the next presented frame is written to `<path>` as a PNG.
+pub const SHOT_ENV: &str = "INSIDER_GUI_SHOT";
+
+/// The request file of a screenshot path: `<path>.req`.
+pub fn shot_request(path: &Path) -> PathBuf {
+    let mut req = path.as_os_str().to_owned();
+    req.push(".req");
+    PathBuf::from(req)
+}
+
+/// Serves a pending screenshot request: when `<path>.req` exists, writes `png()` to `path`
+/// atomically, then removes the request. Returns whether a shot was taken.
+pub fn serve_shot(path: &Path, png: impl FnOnce() -> io::Result<Vec<u8>>) -> io::Result<bool> {
+    let req = shot_request(path);
+    if !req.exists() {
+        return Ok(false);
+    }
+    write_atomic(path, png()?)?;
+    match std::fs::remove_file(&req) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(true),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UserEvent {
@@ -108,14 +131,14 @@ pub fn dump_text(display: &str, grid: (u16, u16), px: (u32, u32), scale: f64, fr
     s
 }
 
-/// Writes `text` to `path` through a temp file and a rename, so readers never see half a dump.
-pub fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
+/// Writes `data` to `path` through a temp file and a rename, so readers never see half a file.
+pub fn write_atomic(path: &Path, data: impl AsRef<[u8]>) -> io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
     {
         let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(text.as_bytes())?;
+        f.write_all(data.as_ref())?;
         f.flush()?;
     }
     std::fs::rename(&tmp, path)
@@ -176,6 +199,15 @@ impl Running {
         self.dirty |= self.app.on_event(ev);
     }
 
+    /// Buttons released where the window can't see it (focus lost, pointer gone): tell the app
+    /// so drags end.
+    fn release_buttons(&mut self) {
+        let cell = self.cell();
+        for ev in self.mouse.release_all(cell) {
+            self.on_input(ev);
+        }
+    }
+
     fn on_key(&mut self, event: &KeyEvent) {
         let mods = input::modifiers(self.mods);
         // with a command modifier the layout's unmodified key names the chord, not what it composes
@@ -215,7 +247,7 @@ impl Running {
         }
     }
 
-    fn redraw(&mut self, dump: Option<&Path>) -> io::Result<()> {
+    fn redraw(&mut self, dump: Option<&Path>, shot: Option<&Path>) -> io::Result<()> {
         self.app.now_ns = self.session.now_ns();
         {
             let history = self.session.history();
@@ -247,6 +279,10 @@ impl Running {
             );
             write_atomic(path, &text)?;
         }
+        if let Some(path) = shot {
+            // the presented pixels: the canvas at the surface's physical size
+            serve_shot(path, || self.screen.canvas.to_png())?;
+        }
         Ok(())
     }
 }
@@ -257,6 +293,7 @@ struct Gui {
     page: Option<String>,
     proxy: EventLoopProxy<UserEvent>,
     dump: Option<PathBuf>,
+    shot: Option<PathBuf>,
     running: Option<Running>,
     error: Option<io::Error>,
 }
@@ -334,7 +371,7 @@ impl ApplicationHandler<UserEvent> for Gui {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
-        let dump = self.dump.clone();
+        let (dump, shot) = (self.dump.clone(), self.shot.clone());
         let Some(r) = self.running.as_mut() else {
             return;
         };
@@ -342,7 +379,7 @@ impl ApplicationHandler<UserEvent> for Gui {
             WindowEvent::CloseRequested | WindowEvent::Destroyed => event_loop.exit(),
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => r.relayout(),
             WindowEvent::RedrawRequested => {
-                if let Err(e) = r.redraw(dump.as_deref()) {
+                if let Err(e) = r.redraw(dump.as_deref(), shot.as_deref()) {
                     self.fail(event_loop, e);
                 }
             }
@@ -368,13 +405,13 @@ impl ApplicationHandler<UserEvent> for Gui {
                 }
             }
             WindowEvent::Focused(false) => {
-                // buttons released outside the window: tell the app, so drags end
-                let cell = r.cell();
-                for ev in r.mouse.release_all(cell) {
-                    r.on_input(ev);
-                }
+                r.release_buttons();
                 r.mods = ModifiersState::empty();
                 r.mouse.mods = input::modifiers(r.mods);
+            }
+            WindowEvent::CursorLeft { .. } => {
+                r.release_buttons();
+                r.dirty |= r.app.pointer_left();
             }
             _ => {}
         }
@@ -423,6 +460,7 @@ pub fn run(args: crate::Args) -> io::Result<()> {
         page: args.page,
         proxy: event_loop.create_proxy(),
         dump: std::env::var_os(DUMP_ENV).filter(|v| !v.is_empty()).map(PathBuf::from),
+        shot: std::env::var_os(SHOT_ENV).filter(|v| !v.is_empty()).map(PathBuf::from),
         running: None,
         error: None,
     };
@@ -461,6 +499,30 @@ mod tests {
         write_atomic(&p, &t).unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), t);
         assert!(!dir.join("dump.txt.tmp").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn shot_only_on_request() {
+        let dir = std::env::temp_dir().join(format!("insider-shot-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shot = dir.join("shot.png");
+        assert_eq!(shot_request(&shot), dir.join("shot.png.req"));
+        let calls = std::cell::Cell::new(0);
+        let png = || {
+            calls.set(calls.get() + 1);
+            Ok(vec![1, 2, 3])
+        };
+        assert!(!serve_shot(&shot, png).unwrap(), "no request, no shot");
+        assert_eq!(calls.get(), 0, "nothing encoded");
+        assert!(!shot.exists());
+        std::fs::write(shot_request(&shot), "").unwrap();
+        assert!(serve_shot(&shot, png).unwrap());
+        assert_eq!(std::fs::read(&shot).unwrap(), [1, 2, 3]);
+        assert!(!shot_request(&shot).exists(), "request consumed");
+        assert!(!dir.join("shot.png.tmp").exists());
+        assert!(!serve_shot(&shot, png).unwrap(), "one shot per request");
+        assert_eq!(calls.get(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
