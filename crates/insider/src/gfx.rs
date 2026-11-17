@@ -5,13 +5,12 @@
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use insider_core::History;
 use insider_core::history::Point;
-use insider_kitty::graphics::{self, Delete, Format, ImageManager, Place};
+use insider_kitty::graphics::{self, Delete, Format, ImageManager, Medium, Place};
 use insider_render::path::throughput_range;
-use insider_render::timex::{Strip, StripPlan};
 use insider_render::{AxisRange, GraphSpec, MeterSpec, Orientation, RgbaImage, SeriesSpec, TimeMap};
 use insider_render::{render_graph, render_meter, timex};
 use ratatui::Frame;
@@ -344,14 +343,8 @@ pub fn diff(prev: &HashMap<String, Placed>, next: &[(String, u64, Rect)], replac
 
 /// Scroll margin right of the newest sample, device-independent px.
 pub const SCROLL_MARGIN_DIP: f64 = 4.0;
-/// Longest sample interval in device-independent px (`graphPixelsPerUpdate` max,
-const MAX_INTERVAL_DIP: f64 = 32.0;
-/// Strip plans kept, most recently used last.
-const PLAN_CACHE: usize = 16;
-
-/// How an uploaded graph image maps to the graph clock: it was drawn with `shown0` at the plot's
-/// right edge and `overscan_px` extra pixels for newer times, and is shown through one placement
-/// per strip of `plan`.
+/// How a graph raster maps to the graph clock: it was drawn with `shown0` at the plot's right edge and
+/// `overscan_px` extra pixels for newer times, and is warped ([`source_columns`]) to follow the clock.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Scroll {
     pub shown0: u64,
@@ -359,11 +352,9 @@ pub struct Scroll {
     pub overscan_px: u32,
     /// plot width in device px (the visible source width)
     pub plot_px: u32,
-    /// clock steps (device px) the image follows before it must be re-rasterised
+    /// clock steps (device px) the raster follows before it must be redrawn: the overscan, since no
+    /// column's source moves further right than the clock
     pub reach: u32,
-    pub plan: Arc<StripPlan>,
-    /// source x last placed per strip; `u32::MAX` until placed
-    pub placed: Vec<u32>,
 }
 
 impl Scroll {
@@ -375,11 +366,6 @@ impl Scroll {
         let dip = (shown - self.shown0) as f64 / self.ns_per_pixel as f64;
         let px = (dip * f64::from(scale)).round();
         (px <= f64::from(self.reach)).then_some(px as u32)
-    }
-
-    /// Source x of strip `i` after `steps` clock steps.
-    pub fn src_x(&self, i: usize, steps: u32) -> u32 {
-        self.plan.strips.get(i).map_or(0, |s| s.x0 + s.offset(steps))
     }
 }
 
@@ -396,56 +382,6 @@ pub fn overscan_px(g: &GraphData, plot_px: u32, scale: f32) -> u32 {
     let px = ((ahead_dip + SCROLL_MARGIN_DIP) * f64::from(scale)).ceil();
     let cap = f64::from(plot_px.max(64));
     px.clamp(0.0, cap) as u32
-}
-
-/// Placement of strip `i` of a graph in `area`: pixel-exact at the strip's x inside the plot, its
-/// source rectangle `steps` clock steps on. Columns are only given when they end exactly on the strip,
-/// else the terminal sizes it from the source rectangle, so nothing is scaled. Each moved strip costs
-/// one cursor move plus one `a=p` escape, about 80 B, so a clock step costs ≈ 80 B × moved strips.
-fn strip_place(strip: &Strip, i: usize, steps: u32, area: Rect, cell: (u16, u16)) -> (u16, Place) {
-    let cw = u32::from(cell.0.max(1));
-    let x_off = strip.x0 % cw;
-    let span = x_off + strip.width();
-    let cols = if span.is_multiple_of(cw) { span / cw } else { 0 };
-    let col = u32::from(area.x) + strip.x0 / cw;
-    let place = Place {
-        placement: i as u32 + 1,
-        cols: u16::try_from(cols).unwrap_or(0),
-        rows: area.height,
-        x_offset: x_off as u16,
-        z: IMAGE_Z,
-        no_cursor_move: true,
-        src_x: strip.x0 + strip.offset(steps),
-        src_w: strip.width(),
-        ..Place::default()
-    };
-    (u16::try_from(col).unwrap_or(u16::MAX), place)
-}
-
-/// Strip plans by (multiplier, plot px, scale bits), least recently used first.
-#[derive(Debug, Default)]
-pub struct StripPlans {
-    plans: Vec<((u32, u32, u32), Arc<StripPlan>)>,
-}
-
-impl StripPlans {
-    /// Strip plan for a plot, built once at the longest reach any sample interval needs.
-    pub fn get(&mut self, multiplier: u32, plot_px: u32, scale: f32) -> Arc<StripPlan> {
-        let key = (multiplier.clamp(4, 63), plot_px, scale.to_bits());
-        if let Some(i) = self.plans.iter().position(|(k, _)| *k == key) {
-            let hit = self.plans.remove(i);
-            let plan = hit.1.clone();
-            self.plans.push(hit);
-            return plan;
-        }
-        let reach = ((MAX_INTERVAL_DIP + SCROLL_MARGIN_DIP) * f64::from(scale)).ceil() as u32;
-        let plan = Arc::new(StripPlan::new(&TimeMap::new(key.0), plot_px, reach));
-        if self.plans.len() >= PLAN_CACHE {
-            self.plans.remove(0);
-        }
-        self.plans.push((key, plan.clone()));
-        plan
-    }
 }
 
 /// Hash of the palette; part of every slot hash, so a theme change re-rasterises.
@@ -483,26 +419,17 @@ pub fn scroll_covers(scroll: Option<&Scroll>, slot: &ImageSlot, scale: f32) -> b
 
 /// Rasterises one slot at `w`×`h` device px. A graph gets its overscan and the [`Scroll`] that
 /// maps it to the graph clock; a meter is drawn at its size.
-pub fn rasterize_slot(
-    slot: &ImageSlot,
-    theme: &Theme,
-    (w, h): (u32, u32),
-    scale: f32,
-    plans: &mut StripPlans,
-) -> (RgbaImage, Option<Scroll>) {
+pub fn rasterize_slot(slot: &ImageSlot, theme: &Theme, (w, h): (u32, u32), scale: f32) -> (RgbaImage, Option<Scroll>) {
     match &slot.render {
         Render::Graph(g) => {
             let over = overscan_px(g, w, scale);
-            let plan = plans.get(g.view.multiplier, w, scale);
             let img = rasterize_graph(g, theme, w + over, h, scale, f64::from(over) / f64::from(scale));
             let sc = Scroll {
                 shown0: g.view.shown_ns,
                 ns_per_pixel: g.view.ns_per_pixel,
                 overscan_px: over,
                 plot_px: w,
-                reach: plan.reach.min(over),
-                placed: vec![u32::MAX; plan.strips.len()],
-                plan,
+                reach: over,
             };
             (img, Some(sc))
         }
@@ -515,37 +442,47 @@ pub fn scroll_steps(sc: &Scroll, g: &GraphData, scale: f32) -> u32 {
     sc.offset(g.view.shown_ns, scale).unwrap_or(sc.reach)
 }
 
-/// One horizontal run of an image shown in a slot, in device px: `width` columns from source x
-/// `src_x` land at `dst_x` from the slot's left edge (full height).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Blit {
-    pub dst_x: u32,
-    pub src_x: u32,
-    pub width: u32,
-}
-
-/// The source rectangles kitty shows for a slot: one per strip of a graph (what [`Gfx::sync`]
-/// places), the whole image for a meter.
-pub fn blits(slot: &ImageSlot, img: &RgbaImage, scroll: Option<&Scroll>, scale: f32) -> Vec<Blit> {
+/// Fractional source x (device px) of every destination column of a slot, for a front end that
+/// samples the raster itself. A graph follows the clock exactly: column x shows the raster at
+/// `x + source_shift(x, steps)` of its time map, so compressed history has no seams, as if the
+/// geometry were recomputed per paint. A meter is 1:1.
+pub fn source_columns(slot: &ImageSlot, img: &RgbaImage, scroll: Option<&Scroll>, scale: f32) -> Vec<f32> {
     match (&slot.render, scroll) {
         (Render::Graph(g), Some(sc)) => {
-            let steps = scroll_steps(sc, g, scale);
-            sc.plan
-                .strips
-                .iter()
-                .map(|s| Blit {
-                    dst_x: s.x0,
-                    src_x: s.x0 + s.offset(steps),
-                    width: s.width(),
+            let steps = f64::from(scroll_steps(sc, g, scale));
+            let map = TimeMap::new(g.view.multiplier);
+            let w = f64::from(sc.plot_px);
+            (0..sc.plot_px)
+                .map(|x| {
+                    let x = f64::from(x);
+                    (x + map.source_shift(x + 0.5, w, steps)) as f32
                 })
                 .collect()
         }
-        _ => vec![Blit {
-            dst_x: 0,
-            src_x: 0,
-            width: img.width,
-        }],
+        _ => (0..img.width).map(|x| x as f32).collect(),
     }
+}
+
+/// Pixel of `img` at fractional column `sx` of row `y`: the two neighbouring columns mixed linearly
+/// (in premultiplied alpha, so a transparent neighbour adds no colour). `None` outside the image.
+pub fn sample_column(img: &RgbaImage, sx: f32, y: u32) -> Option<[u8; 4]> {
+    if !(sx.is_finite() && sx >= 0.0) {
+        return None;
+    }
+    let x0 = sx.floor() as u32;
+    let t = sx - x0 as f32;
+    let a = img.pixel(x0, y)?;
+    if t < 1.0 / 512.0 {
+        return Some(a);
+    }
+    let b = img.pixel(x0 + 1, y).unwrap_or(a);
+    let (wa, wb) = (f32::from(a[3]) * (1.0 - t), f32::from(b[3]) * t);
+    let alpha = wa + wb;
+    if alpha <= 0.0 {
+        return Some([0, 0, 0, 0]);
+    }
+    let c = |i: usize| ((f32::from(a[i]) * wa + f32::from(b[i]) * wb) / alpha).round() as u8;
+    Some([c(0), c(1), c(2), alpha.round().min(255.0) as u8])
 }
 
 #[derive(Debug)]
@@ -555,12 +492,40 @@ struct Cached {
     scroll: Option<Scroll>,
 }
 
-/// One slot image ready to blit: the slot's cell rect, the raster and its source runs.
+/// `img` resampled so column x shows source column `src[x]` ([`source_columns`]): what both front
+/// ends show of a graph between rasters.
+pub fn warp_image(img: &RgbaImage, src: &[f32]) -> RgbaImage {
+    let (w, h) = (src.len() as u32, img.height);
+    let mut data = vec![0; w as usize * h as usize * 4];
+    for y in 0..h {
+        for (x, &sx) in src.iter().enumerate() {
+            if let Some(p) = sample_column(img, sx, y) {
+                let i = (y as usize * w as usize + x) * 4;
+                data[i..i + 4].copy_from_slice(&p);
+            }
+        }
+    }
+    RgbaImage {
+        width: w,
+        height: h,
+        data,
+    }
+}
+
+/// One slot image ready to draw: the slot's cell rect, the raster and the source x of every
+/// destination column ([`source_columns`]).
 #[derive(Clone, Copy, Debug)]
 pub struct SlotImage<'a> {
     pub area: Rect,
     pub image: &'a RgbaImage,
-    pub blits: &'a [Blit],
+    pub src: &'a [f32],
+}
+
+impl SlotImage<'_> {
+    /// Pixel at device (x, y) from the slot's left top edge; `None` where nothing is shown.
+    pub fn sample(&self, x: u32, y: u32) -> Option<[u8; 4]> {
+        sample_column(self.image, *self.src.get(x as usize)?, y)
+    }
 }
 
 /// Rasterised slot images for a front end that blits pixels itself (the GUI). Same rasters, cache
@@ -568,8 +533,7 @@ pub struct SlotImage<'a> {
 #[derive(Debug, Default)]
 pub struct Rasters {
     cache: HashMap<String, Cached>,
-    plans: StripPlans,
-    blits: Vec<(Rect, String, Vec<Blit>)>,
+    columns: Vec<(Rect, String, Vec<f32>)>,
 }
 
 impl Rasters {
@@ -579,7 +543,7 @@ impl Rasters {
 
     /// Brings the cache in line with `slots` at `cell` device px per cell.
     pub fn sync(&mut self, slots: &Slots, theme: &Theme, cell: (u16, u16)) {
-        self.blits.clear();
+        self.columns.clear();
         if !slots.images {
             self.cache.clear();
             return;
@@ -596,28 +560,107 @@ impl Rasters {
                 .get(&slot.key)
                 .is_some_and(|c| c.hash == hash && scroll_covers(c.scroll.as_ref(), slot, scale));
             if !fresh {
-                let (image, scroll) = rasterize_slot(slot, theme, px, scale, &mut self.plans);
+                let (image, scroll) = rasterize_slot(slot, theme, px, scale);
                 self.cache.insert(slot.key.clone(), Cached { hash, image, scroll });
             }
             if let Some(c) = self.cache.get(&slot.key) {
-                let b = blits(slot, &c.image, c.scroll.as_ref(), scale);
-                self.blits.push((slot.area, slot.key.clone(), b));
+                let src = source_columns(slot, &c.image, c.scroll.as_ref(), scale);
+                self.columns.push((slot.area, slot.key.clone(), src));
             }
         }
     }
 
     /// Images of the last [`Rasters::sync`], in slot order.
     pub fn images(&self) -> Vec<SlotImage<'_>> {
-        self.blits
+        self.columns
             .iter()
-            .filter_map(|(area, key, blits)| {
+            .filter_map(|(area, key, src)| {
                 self.cache.get(key).map(|c| SlotImage {
                     area: *area,
                     image: &c.image,
-                    blits,
+                    src,
                 })
             })
             .collect()
+    }
+}
+
+/// Most shared-memory objects of one image the terminal may have unread: warped uploads pause there.
+pub const MAX_SHM_BACKLOG: usize = 2;
+
+/// The warped image of a graph raster at the clock of `slot`.
+fn warped_image(slot: &ImageSlot, raster: &RgbaImage, sc: &Scroll, scale: f32) -> RgbaImage {
+    warp_image(raster, &source_columns(slot, raster, Some(sc), scale))
+}
+
+/// A direct upload per clock step waits this many times the last one's encode and write time.
+pub const DIRECT_COST_FACTOR: u32 = 4;
+/// Longest wait between direct per-step uploads, however slow the last one was.
+pub const DIRECT_MAX_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Shortest time between two direct (base64) uploads of warped graphs after one that took `cost`
+/// to encode and write: [`DIRECT_COST_FACTOR`] × cost, at least the animation frame and at most
+/// [`DIRECT_MAX_INTERVAL`], so a slow link or encode can't swamp the terminal.
+pub fn direct_interval(cost: Duration) -> Duration {
+    (cost * DIRECT_COST_FACTOR).clamp(crate::app::ANIMATION_FRAME, DIRECT_MAX_INTERVAL)
+}
+
+/// A direct per-step upload may go out at `now` after the last one at `last` that cost `cost`.
+pub fn direct_step_due(now: Instant, last: Option<Instant>, cost: Duration) -> bool {
+    last.is_none_or(|t| now.saturating_duration_since(t) >= direct_interval(cost))
+}
+
+/// When direct uploads last went out and what they cost; times come from the caller. One budget for
+/// all graphs: the measured cost is the whole write, so every graph of a due sync goes out together.
+#[derive(Debug, Default)]
+struct DirectBudget {
+    now: Option<Instant>,
+    last: Option<Instant>,
+    cost: Duration,
+    /// per-step direct uploads may go out in the current sync
+    due: bool,
+    /// a direct graph upload went out in the current sync; its cost arrives with `after_write`
+    sent: bool,
+}
+
+impl DirectBudget {
+    fn begin(&mut self, now: Instant) {
+        self.now = Some(now);
+        self.due = direct_step_due(now, self.last, self.cost);
+    }
+}
+
+/// Sends warped image `img` as image `id`: over shared memory when `shm`, else (or when that fails)
+/// direct if `direct_ok`. `None` when nothing went out.
+fn send_warped(
+    manager: &mut ImageManager,
+    budget: &mut DirectBudget,
+    id: u32,
+    img: &RgbaImage,
+    shm: bool,
+    direct_ok: bool,
+) -> Option<String> {
+    let format = if img.is_opaque() { Format::Rgb } else { Format::Rgba };
+    if shm && let Ok(esc) = manager.upload_shm(id, img.width, img.height, &img.data, format, None) {
+        return Some(esc);
+    }
+    if !direct_ok {
+        return None;
+    }
+    budget.sent = true;
+    budget.last = budget.now;
+    Some(manager.upload_direct(id, img.width, img.height, &img.data, format, None))
+}
+
+/// Placement 1 of an image covering `area` exactly.
+fn whole_place(area: Rect) -> Place {
+    Place {
+        placement: 1,
+        cols: area.width,
+        rows: area.height,
+        z: IMAGE_Z,
+        no_cursor_move: true,
+        ..Place::default()
     }
 }
 
@@ -627,7 +670,12 @@ pub struct Gfx {
     manager: ImageManager,
     placed: HashMap<String, Placed>,
     scroll: HashMap<String, Scroll>,
-    plans: StripPlans,
+    /// graph rasters kept to warp each clock step, with the steps last uploaded (`u32::MAX`: none yet)
+    warp: HashMap<String, (RgbaImage, u32)>,
+    /// warped graphs whose shown image trails the clock: uploads paused for a shared-memory backlog
+    /// or the direct rate limit
+    behind: HashSet<String>,
+    direct: DirectBudget,
     replace_all: bool,
     theme_hash: u64,
 }
@@ -638,7 +686,9 @@ impl Gfx {
             manager,
             placed: HashMap::new(),
             scroll: HashMap::new(),
-            plans: StripPlans::default(),
+            warp: HashMap::new(),
+            behind: HashSet::new(),
+            direct: DirectBudget::default(),
             replace_all: false,
             theme_hash: 0,
         }
@@ -649,28 +699,50 @@ impl Gfx {
         self.replace_all = true;
     }
 
+    /// The image last uploaded for a warped graph, rebuilt from its raster.
+    #[cfg(test)]
+    fn warped(&self, key: &str, slot: &ImageSlot, scale: f32) -> Option<RgbaImage> {
+        let (raster, _) = self.warp.get(key)?;
+        Some(warped_image(slot, raster, self.scroll.get(key)?, scale))
+    }
+
+    /// Some warped graph trails the clock because its uploads paused (shared-memory backlog, direct
+    /// rate limit): sync again soon (at the animation frame) even if nothing else changed, so it
+    /// catches up. Kitty only: the GUI paints from [`Rasters`] and never uploads, so it never trails.
+    pub fn needs_sync(&self) -> bool {
+        !self.behind.is_empty()
+    }
+
     /// Graph-clock state of an uploaded graph, for tests and diagnostics.
     pub fn scroll(&self, key: &str) -> Option<&Scroll> {
         self.scroll.get(key)
     }
 
-    /// Escape output that brings the screen in line with `slots` and `theme`.
+    /// The time the escape output of the last sync took to encode and write, measured by the caller:
+    /// it paces the next direct per-step uploads ([`direct_interval`]).
+    pub fn after_write(&mut self, cost: Duration) {
+        if std::mem::take(&mut self.direct.sent) {
+            self.direct.cost = cost;
+        }
+    }
+
+    /// [`Gfx::sync_at`] now.
+    pub fn sync(&mut self, slots: &Slots, theme: &Theme) -> String {
+        self.sync_at(slots, theme, Instant::now())
+    }
+
+    /// Escape output that brings the screen in line with `slots` and `theme` at time `now`.
     ///
     /// A graph is rasterised once per content change (a new sample, size, theme or view settings),
-    /// with an overscan right of the plot reaching the newest point, and uploaded once. It is shown
-    /// through one placement per strip of a [`StripPlan`]: between samples the graph clock only moves
-    /// each strip's source rectangle, by the true time→x shift of its columns, so compressed history
-    ///  drifts slower than the 1:1 quarter and the next raster lands
-    /// where the strips already are. Only strips whose rounded offset changed are re-placed, a few
-    /// dozen bytes each; the source rectangles also clip the image to the plot.
-    // every strip reads straight from the one raster. Its source window moves right by at
-    // most the reach, which the overscan covers, and what slides into it from the right is the
-    // neighbouring columns of the same true raster, so no per-strip padding is needed. Strip edges
-    // are chosen so each strip's columns stay within 0.5 device px of their true shift for every step
-    // up to the reach (plus 0.5 px rounding to whole source pixels); when the strip cap shortens the
-    // reach the graph is re-rasterised early.
-    pub fn sync(&mut self, slots: &Slots, theme: &Theme) -> String {
+    /// with an overscan right of the plot reaching the newest point. Each graph is one placement of
+    /// one image the size of its plot: the raster warped to the graph clock with the same column
+    /// resample as the GUI ([`warp_image`]), so compressed history
+    /// drifts slower than the 1:1 quarter without seams. Between rasters a new warped image goes out
+    /// under the same id when the clock moved: over shared memory every step (while the terminal keeps
+    /// up, [`MAX_SHM_BACKLOG`]), direct at most every [`direct_interval`]; the placement stays.
+    pub fn sync_at(&mut self, slots: &Slots, theme: &Theme, now: Instant) -> String {
         let mut out = String::new();
+        self.direct.begin(now);
         let cell = match (slots.images, slots.cell_px) {
             (true, Some(c)) => c,
             _ => {
@@ -678,6 +750,7 @@ impl Gfx {
                 return out;
             }
         };
+        let shm = self.manager.medium() == Medium::SharedMemory;
         let theme_hash = theme_hash(theme);
         let theme_changed = theme_hash != self.theme_hash;
         self.theme_hash = theme_hash;
@@ -695,6 +768,8 @@ impl Gfx {
                 out.push_str(&self.manager.remove(p.id));
             }
             self.scroll.remove(key);
+            self.warp.remove(key);
+            self.behind.remove(key);
         }
         let mut upload: HashSet<&str> = plan.upload.iter().map(String::as_str).collect();
         let mut place: HashSet<&str> = plan.place.iter().map(String::as_str).collect();
@@ -707,26 +782,45 @@ impl Gfx {
             if !upload.contains(key.as_str()) {
                 continue;
             }
-            let (img, scroll) = rasterize_slot(slot, theme, px(*area), scale, &mut self.plans);
+            let (raster, scroll) = rasterize_slot(slot, theme, px(*area), scale);
             let id = match self.placed.get(key) {
                 Some(p) => p.id,
                 None => self.manager.alloc(),
             };
-            let format = if img.is_opaque() { Format::Rgb } else { Format::Rgba };
-            out.push_str(
-                &self
-                    .manager
-                    .upload_as(id, img.width, img.height, &img.data, format, None),
-            );
-            // strips the new image no longer has
-            let had = self.scroll.get(key.as_str()).map_or(1, |sc| sc.placed.len());
-            let has = scroll.as_ref().map_or(1, |sc| sc.placed.len());
-            for placement in has + 1..=had {
-                out.push_str(&graphics::delete(Delete::Placement {
-                    id,
-                    placement: placement as u32,
-                    free: false,
-                }));
+            match (&slot.render, &scroll) {
+                (Render::Graph(g), Some(sc)) => {
+                    // a terminal that stopped reading gets no new object: the raster is kept and a
+                    // later sync uploads it. Otherwise a new raster always goes out
+                    let backlog = shm && self.manager.outstanding_shm(id) >= MAX_SHM_BACKLOG;
+                    let sent = (!backlog)
+                        .then(|| {
+                            let img = warped_image(slot, &raster, sc, scale);
+                            send_warped(&mut self.manager, &mut self.direct, id, &img, shm, true)
+                        })
+                        .flatten();
+                    let steps = match sent {
+                        Some(esc) => {
+                            out.push_str(&esc);
+                            self.behind.remove(key);
+                            scroll_steps(sc, g, scale)
+                        }
+                        None => {
+                            self.behind.insert(key.clone());
+                            u32::MAX
+                        }
+                    };
+                    self.warp.insert(key.clone(), (raster, steps));
+                }
+                _ => {
+                    self.behind.remove(key);
+                    self.warp.remove(key);
+                    let format = if raster.is_opaque() { Format::Rgb } else { Format::Rgba };
+                    out.push_str(
+                        &self
+                            .manager
+                            .upload_as(id, raster.width, raster.height, &raster.data, format, None),
+                    );
+                }
             }
             self.placed.insert(
                 key.clone(),
@@ -751,33 +845,37 @@ impl Gfx {
                 p.area = *area;
             }
             let id = p.id;
-            match (&slot.render, self.scroll.get_mut(key)) {
-                (Render::Graph(g), Some(sc)) => {
-                    let steps = scroll_steps(sc, g, scale);
-                    for (i, strip) in sc.plan.strips.iter().enumerate() {
-                        let x = strip.x0 + strip.offset(steps);
-                        if !all && sc.placed[i] == x {
-                            continue;
+            if let (Render::Graph(g), Some(sc), Some((raster, last))) =
+                (&slot.render, self.scroll.get(key), self.warp.get_mut(key))
+            {
+                let steps = scroll_steps(sc, g, scale);
+                if *last != steps {
+                    // same id: the terminal swaps the image data under the placement. A terminal that
+                    // falls behind (shared memory) or a direct upload too soon after the last one waits;
+                    // a later sync catches up
+                    let backlog = shm && self.manager.outstanding_shm(id) >= MAX_SHM_BACKLOG;
+                    let due = self.direct.due;
+                    let sent = (!backlog && (shm || due))
+                        .then(|| {
+                            let img = warped_image(slot, raster, sc, scale);
+                            send_warped(&mut self.manager, &mut self.direct, id, &img, shm, due)
+                        })
+                        .flatten();
+                    match sent {
+                        Some(esc) => {
+                            *last = steps;
+                            out.push_str(&esc);
+                            self.behind.remove(key);
                         }
-                        sc.placed[i] = x;
-                        let (col, pl) = strip_place(strip, i, steps, *area, cell);
-                        out.push_str(&format!("\x1b[{};{}H", area.y + 1, col + 1));
-                        out.push_str(&graphics::place(id, &pl));
+                        None => {
+                            self.behind.insert(key.clone());
+                        }
                     }
                 }
-                _ if all => {
-                    let pl = Place {
-                        placement: 1,
-                        cols: area.width,
-                        rows: area.height,
-                        z: IMAGE_Z,
-                        no_cursor_move: true,
-                        ..Place::default()
-                    };
-                    out.push_str(&format!("\x1b[{};{}H", area.y + 1, area.x + 1));
-                    out.push_str(&graphics::place(id, &pl));
-                }
-                _ => {}
+            }
+            if all {
+                out.push_str(&format!("\x1b[{};{}H", area.y + 1, area.x + 1));
+                out.push_str(&graphics::place(id, &whole_place(*area)));
             }
         }
         out
@@ -785,6 +883,8 @@ impl Gfx {
 
     /// Deletes every image this layer owns.
     pub fn clear(&mut self) -> String {
+        self.warp.clear();
+        self.behind.clear();
         self.placed.clear();
         self.scroll.clear();
         self.manager.clear()
@@ -795,7 +895,7 @@ impl Gfx {
         self.manager.pending_shm(id)
     }
 
-    /// Forwards a graphics reply (refused shared-memory objects are unlinked).
+    /// Forwards a graphics reply; a refused shared-memory object is released once a newer one is read.
     pub fn on_reply(&mut self, reply: &insider_kitty::input::GraphicsReply) -> bool {
         self.manager.on_reply(reply)
     }
@@ -1544,35 +1644,35 @@ mod tests {
             };
             let upload = out.split("\x1b_Ga=t,").nth(1).expect("one upload");
             let over = gfx.scroll("summary.cpu.graph").unwrap().overscan_px;
-            assert_eq!(kv(upload, "s"), Some(i64::from(w + over)));
+            assert_eq!(kv(upload, "s"), Some(i64::from(w)), "the image is the plot");
             assert_eq!(
                 kv(upload, "v"),
                 Some(i64::from(h)),
                 "image height is rows × cell height"
             );
             let places: Vec<&str> = out.split("\x1b_Ga=p,").skip(1).collect();
-            assert!(!places.is_empty());
-            for p in &places {
-                assert_eq!(kv(p, "r"), Some(i64::from(rows)), "placed over the slot's rows");
-                assert_eq!(kv(p, "y"), None, "no vertical source offset");
-                assert_eq!(kv(p, "h"), None, "full image height, never scaled");
+            assert_eq!(places.len(), 1, "one placement");
+            let p = places[0];
+            assert_eq!(kv(p, "c"), Some(i64::from(cols)), "placed over the slot's columns");
+            assert_eq!(kv(p, "r"), Some(i64::from(rows)), "and rows");
+            for k in ["x", "y", "w", "h"] {
+                assert_eq!(kv(p, k), None, "no source rectangle: the whole image, never scaled");
             }
-            let mut screen = HashMap::new();
-            apply(&mut screen, &out, u32::from(cell.0));
+            let shown_img = gfx.warped("summary.cpu.graph", &slots.items[0], scale).unwrap();
 
             let Render::Graph(g) = &slots.items[0].render else {
                 panic!("graph slot");
             };
-            let img = rasterize_graph(g, &theme, w + over, h, scale, f64::from(over) / s);
-            assert_eq!((img.width, img.height), (w + over, h));
-            let shown_img = composite(&img, &screen, w);
+            assert_eq!((shown_img.width, shown_img.height), (w, h));
             // the same raster with every point a gap: frame and grid only
             let mut bare = g.clone();
             for sd in &mut bare.series {
                 sd.points = sd.points.iter().map(|p| Point::gap(p.timestamp_ns)).collect();
             }
-            let bare_raster = rasterize_graph(&bare, &theme, w + over, h, scale, f64::from(over) / s);
-            let bare_img = composite(&bare_raster, &screen, w);
+            let bare_img = crop(
+                &rasterize_graph(&bare, &theme, w + over, h, scale, f64::from(over) / s),
+                w,
+            );
             let spec = graph_spec(g, &theme, f64::from(over) / s);
             let line = spec.line_rect(w + over, h, scale, hc);
             let plot = spec.plot_rect(w + over, h, scale);
@@ -1619,7 +1719,8 @@ mod tests {
     }
 
     #[test]
-    fn graph_scrolls_by_source_rect_between_samples() {
+    fn graph_scrolls_by_warped_uploads_between_samples() {
+        // direct transfer, uncompressed history, clock steps a second apart (never rate limited)
         const NPP: u64 = 1_000_000;
         let theme = Theme::default();
         let mut gfx = Gfx::new(ImageManager::new(insider_kitty::graphics::Medium::Direct));
@@ -1652,39 +1753,40 @@ mod tests {
             }
             slots
         };
+        let t0 = Instant::now();
+        let at = |i: u64| t0 + Duration::from_secs(i);
         let uploads = |s: &str| s.matches("a=t,").count();
         // newest sample at 1600 ms, the clock 16 px behind it
-        let first = gfx.sync(&frame(graph(1584 * NPP, 1600 * NPP)), &theme);
+        let first = gfx.sync_at(&frame(graph(1584 * NPP, 1600 * NPP)), &theme, at(0));
         assert_eq!(uploads(&first), 2);
         assert!(first.contains("f=32"), "the translucent ground goes as rgba");
         assert!(first.contains("o=z"), "direct uploads are compressed");
-        let sc = gfx.scroll("a").unwrap();
-        assert_eq!(sc.placed, vec![0], "uncompressed graphs are one strip");
-        assert!(sc.overscan_px >= 16);
-        // 16 one-pixel clock steps up to the newest sample: placements only
-        let mut last_x = 0;
+        assert!(
+            first.contains(",s=320,v=64,"),
+            "the image is the plot, no overscan: {first:.120}"
+        );
+        assert_eq!(first.matches("a=p,").count(), 2, "one placement per graph");
+        let shown0 = gfx.scroll("a").unwrap().shown0;
+        assert!(gfx.scroll("a").unwrap().overscan_px >= 16);
+        // 16 one-pixel clock steps up to the newest sample: a warped image each, never a placement
         for step in 1..=16u64 {
-            let out = gfx.sync(&frame(graph((1584 + step) * NPP, 1600 * NPP)), &theme);
-            assert_eq!(uploads(&out), 0, "step {step}");
-            assert!(out.len() < 200 * 2, "step {step}: {} bytes", out.len());
-            assert_eq!(out.matches("a=p,").count(), 2);
-            let x = gfx.scroll("a").unwrap().placed[0];
-            assert_eq!(x, step as u32);
-            assert!(out.contains(&format!(",x={x},w=320,c=40,r=4,")), "{out:?}");
-            assert!(x > last_x);
-            last_x = x;
+            let out = gfx.sync_at(&frame(graph((1584 + step) * NPP, 1600 * NPP)), &theme, at(step));
+            assert_eq!(uploads(&out), 2, "step {step}");
+            assert_eq!(out.matches("a=p,").count(), 0, "step {step}: the placement stays");
+            assert_eq!(gfx.scroll("a").unwrap().shown0, shown0, "step {step}: no new raster");
+            assert_eq!(gfx.warp["a"].1, step as u32);
         }
         // the clock not moving costs nothing
-        assert_eq!(gfx.sync(&frame(graph(1600 * NPP, 1600 * NPP)), &theme), "");
-        // a new sample: exactly one upload per graph, source rect back at 0
-        let out = gfx.sync(&frame(graph(1601 * NPP, 1616 * NPP)), &theme);
+        assert_eq!(gfx.sync_at(&frame(graph(1600 * NPP, 1600 * NPP)), &theme, at(17)), "");
+        // a new sample: a new raster, uploaded at once
+        let out = gfx.sync_at(&frame(graph(1601 * NPP, 1616 * NPP)), &theme, at(18));
         assert_eq!(uploads(&out), 2);
-        assert_eq!(gfx.scroll("b").unwrap().placed, vec![0]);
-        assert!(!out.contains(",x="));
+        assert_ne!(gfx.scroll("b").unwrap().shown0, shown0);
+        assert_eq!(gfx.warp["b"].1, 0);
     }
 
     #[test]
-    fn graph_reuploads_when_clock_outruns_overscan() {
+    fn graph_rerasters_when_clock_outruns_overscan() {
         const NPP: u64 = 1_000_000;
         let theme = Theme::default();
         let mut gfx = Gfx::new(ImageManager::new(insider_kitty::graphics::Medium::Direct));
@@ -1705,11 +1807,16 @@ mod tests {
             s
         };
         gfx.sync(&slots(1000 * NPP), &theme);
-        let reach = gfx.scroll("g").unwrap().reach;
-        let within = gfx.sync(&slots(1000 * NPP + u64::from(reach) * NPP), &theme);
-        assert_eq!(within.matches("a=t,").count(), 0);
-        let past = gfx.sync(&slots(1000 * NPP + u64::from(reach + 1) * NPP), &theme);
-        assert_eq!(past.matches("a=t,").count(), 1);
+        let sc = gfx.scroll("g").unwrap().clone();
+        assert_eq!(sc.reach, sc.overscan_px, "the raster lasts as far as its overscan");
+        gfx.sync(&slots(1000 * NPP + u64::from(sc.reach) * NPP), &theme);
+        assert_eq!(
+            gfx.scroll("g").unwrap().shown0,
+            sc.shown0,
+            "within the reach: the same raster"
+        );
+        gfx.sync(&slots(1000 * NPP + u64::from(sc.reach + 1) * NPP), &theme);
+        assert_ne!(gfx.scroll("g").unwrap().shown0, sc.shown0, "past it: a new raster");
     }
 
     // clock: 1 ms per device-independent px, a sample every P px (graphPixelsPerUpdate)
@@ -1755,62 +1862,6 @@ mod tests {
             s.points = s.points.iter().map(|p| Point::gap(p.timestamp_ns)).collect();
         }
         g
-    }
-
-    /// Applies the placement escapes in `out` to `screen` (placement → dest x, src x, src w, all in
-    /// device px of a slot at column 0); returns how many placements were sent.
-    fn apply(screen: &mut HashMap<u32, (u32, u32, u32)>, out: &str, cell_w: u32) -> usize {
-        for del in out.split("\x1b_Ga=d,d=i,").skip(1) {
-            let keys = del.split(';').next().unwrap();
-            let p = keys.split(',').find_map(|kv| kv.strip_prefix("p=")).unwrap();
-            screen.remove(&p.parse().unwrap());
-        }
-        let mut n = 0;
-        for seg in out.split("\x1b[").skip(1) {
-            let Some((pos, rest)) = seg.split_once('H') else {
-                continue;
-            };
-            let Some(keys) = rest.strip_prefix("\x1b_Ga=p,") else {
-                continue;
-            };
-            let col: u32 = pos.split(';').nth(1).unwrap().parse().unwrap();
-            let keys = keys.split(';').next().unwrap();
-            let get = |k: &str| {
-                keys.split(',')
-                    .find_map(|kv| kv.strip_prefix(k).and_then(|v| v.strip_prefix('=')))
-                    .map_or(0, |v| v.parse::<i64>().unwrap())
-            };
-            assert_eq!(get("y"), 0);
-            assert_eq!(get("h"), 0, "full image height: rows × cell, never scaled");
-            let dest = (col - 1) * cell_w + get("X") as u32;
-            screen.insert(get("p") as u32, (dest, get("x") as u32, get("w") as u32));
-            n += 1;
-        }
-        n
-    }
-
-    /// The visible plot rebuilt from the uploaded image and the placed source rectangles.
-    fn composite(img: &RgbaImage, screen: &HashMap<u32, (u32, u32, u32)>, w: u32) -> RgbaImage {
-        let h = img.height;
-        let mut out = RgbaImage {
-            width: w,
-            height: h,
-            data: vec![0; (w * h * 4) as usize],
-        };
-        let mut covered = vec![0u32; w as usize];
-        for &(dest, src, sw) in screen.values() {
-            for c in 0..sw {
-                let (d, s) = (dest + c, src + c);
-                assert!(d < w && s < img.width, "strip leaves the plot or the image");
-                covered[d as usize] += 1;
-                for y in 0..h {
-                    let (di, si) = (((y * w + d) * 4) as usize, ((y * img.width + s) * 4) as usize);
-                    out.data[di..di + 4].copy_from_slice(&img.data[si..si + 4]);
-                }
-            }
-        }
-        assert!(covered.iter().all(|&c| c == 1), "strips tile the plot exactly once");
-        out
     }
 
     fn crop(img: &RgbaImage, w: u32) -> RgbaImage {
@@ -1891,7 +1942,7 @@ mod tests {
     /// brightness sum above the background at which a grid line counts as visible
     const GRID_SEEN: i32 = 6;
 
-    /// Compares what the strips show with a fresh raster. The line is checked in columns `lines`:
+    /// Compares what kitty shows with a fresh raster. The line is checked in columns `lines`:
     /// left of the oldest drawn point the plain line drops the segment entering the window
     /// , which a moving raster only does at the next sample.
     /// A `steep` line is only checked horizontally: there a sub-pixel shift moves y by many pixels.
@@ -2007,35 +2058,36 @@ mod tests {
         let at = |steps: u32| shown0 + (f64::from(steps) * NPP as f64 / s) as u64;
         let uploads = |o: &str| o.matches("a=t,").count();
         let what = |steps: u32| format!("m={m} scale={scale} steps={steps}");
+        // wall clock a second per step: the direct rate limit never holds an upload back
+        let t0 = Instant::now();
+        let wall = |i: u32| t0 + Duration::from_secs(u64::from(i));
 
         let mut gfx = Gfx::new(ImageManager::new(insider_kitty::graphics::Medium::Direct));
-        let mut screen = HashMap::new();
-        let out = gfx.sync(&slots(make(shown0, newest, m)), &theme);
+        let g0 = make(shown0, newest, m);
+        let out = gfx.sync_at(&slots(g0.clone()), &theme, wall(0));
         assert_eq!(uploads(&out), 1);
+        assert_eq!(out.matches("a=p,").count(), 1, "one placement of the whole plot");
         let sc = gfx.scroll("g").unwrap().clone();
-        let n = sc.plan.strips.len();
-        assert_eq!(apply(&mut screen, &out, u32::from(cell.0)), n);
-        if m == 4 {
-            assert_eq!(n, 1, "uncompressed graphs stay one strip");
-        } else {
-            assert!(n > 8 && n <= insider_render::timex::MAX_STRIPS, "{n} strips");
-        }
         assert!(
             sc.reach >= pp,
             "one sample interval without re-rasterising: reach {}",
             sc.reach
         );
-        let g0 = make(shown0, newest, m);
         let over = sc.overscan_px;
-        let img0 = rasterize_graph(&g0, &theme, w + over, h, scale, f64::from(over) / s);
         // x = 0 shows `shown` exactly at the plot's right edge
         let plot = graph_spec(&g0, &theme, f64::from(over) / s).plot_rect(w + over, h, scale);
         assert_eq!(plot.x, 0.0);
         assert!(((plot.x + plot.w) * s - f64::from(w)).abs() < 1e-9);
         let first = |shown: u64| first_drawn_col(shown, m, w, s)..w;
-        assert_eq!(composite(&img0, &screen, w), crop(&img0, w));
+        let shown_img = |gfx: &Gfx, g: GraphData| gfx.warped("g", &slots(g).items[0], scale).unwrap();
+        let img0 = rasterize_graph(&g0, &theme, w + over, h, scale, f64::from(over) / s);
+        assert_eq!(
+            shown_img(&gfx, g0.clone()),
+            crop(&img0, w),
+            "step 0 is the raster itself"
+        );
         assert_matches(
-            &composite(&img0, &screen, w),
+            &shown_img(&gfx, g0.clone()),
             &fresh(&g0, &theme, w, h, scale),
             0..w,
             steep,
@@ -2044,46 +2096,35 @@ mod tests {
         );
 
         // every clock step up to the newest sample, compared with a fresh raster each time
-        let mut moved_total = 0;
         for steps in 1..=pp {
-            let out = gfx.sync(&slots(make(at(steps), newest, m)), &theme);
-            assert_eq!(uploads(&out), 0, "{}: no re-upload between samples", what(steps));
-            let moved = apply(&mut screen, &out, u32::from(cell.0));
-            let expect = sc
-                .plan
-                .strips
-                .iter()
-                .filter(|st| st.offset(steps) != st.offset(steps - 1))
-                .count();
-            assert_eq!(moved, expect, "{}: only strips whose offset changed", what(steps));
-            assert!(
-                out.len() <= 80 * moved,
-                "{}: {} bytes for {moved} strips",
-                what(steps),
-                out.len()
+            let g = make(at(steps), newest, m);
+            let out = gfx.sync_at(&slots(g.clone()), &theme, wall(steps));
+            assert_eq!(uploads(&out), 1, "{}: one warped image per step", what(steps));
+            assert_eq!(out.matches("a=p,").count(), 0, "{}: the placement stays", what(steps));
+            assert_eq!(
+                gfx.scroll("g").unwrap().shown0,
+                shown0,
+                "{}: no new raster",
+                what(steps)
             );
-            moved_total += moved;
             assert_matches(
-                &composite(&img0, &screen, w),
-                &fresh(&make(at(steps), newest, m), &theme, w, h, scale),
+                &shown_img(&gfx, g.clone()),
+                &fresh(&g, &theme, w, h, scale),
                 first(at(steps)),
                 steep,
                 bg,
                 &what(steps),
             );
         }
-        assert!(moved_total < n * pp as usize || n == 1);
-        let before = composite(&img0, &screen, w);
+        let before = shown_img(&gfx, make(at(pp), newest, m));
 
         // the next sample arrives at the same `shown`: one upload, and the screen does not jump
         let g1 = make(at(pp), newest + P * NPP, m);
-        let out = gfx.sync(&slots(g1.clone()), &theme);
+        let out = gfx.sync_at(&slots(g1.clone()), &theme, wall(pp + 1));
         assert_eq!(uploads(&out), 1);
-        apply(&mut screen, &out, u32::from(cell.0));
-        let sc1 = gfx.scroll("g").unwrap();
-        let over1 = sc1.overscan_px;
+        let over1 = gfx.scroll("g").unwrap().overscan_px;
         let img1 = rasterize_graph(&g1, &theme, w + over1, h, scale, f64::from(over1) / s);
-        let after = composite(&img1, &screen, w);
+        let after = shown_img(&gfx, g1);
         assert_eq!(after, crop(&img1, w), "a new image starts at its own raster");
         // nothing pops at the right edge across the upload
         assert_matches(
@@ -2132,22 +2173,20 @@ mod tests {
                 s
             };
             let mut gfx = Gfx::new(ImageManager::new(insider_kitty::graphics::Medium::Direct));
-            let mut screen = HashMap::new();
-            let mut img = RgbaImage::default();
             let mut prev: Option<i32> = None;
             let start = 1000 * P * NPP;
+            let t0 = Instant::now();
             for sample in 0..4u64 {
                 let newest = start + (sample + 1) * P * NPP;
                 for step in 0..P {
                     let shown = start + sample * P * NPP + step * NPP;
                     let g = make(shown, newest);
-                    let out = gfx.sync(&slots(g.clone()), &theme);
-                    if out.contains("a=t,") {
-                        let over = gfx.scroll("t").unwrap().overscan_px;
-                        img = rasterize_graph(&g, &theme, w + over, h, 1.0, f64::from(over));
-                    }
-                    apply(&mut screen, &out, 8);
-                    let shown_px = composite(&img, &screen, w);
+                    let s = slots(g.clone());
+                    let wall = t0 + Duration::from_secs(sample * P + step);
+                    let out = gfx.sync_at(&s, &theme, wall);
+                    assert_eq!(out.matches("a=t,").count(), 1, "a warped image every step");
+                    let shown_px = gfx.warped("t", &s.items[0], 1.0).unwrap();
+                    assert_eq!(shown_px.width, w);
                     let peak = edge_peak(&shown_px, edge);
                     // the same instant drawn as one plain frame, no overscan
                     let want = edge_peak(&rasterize_graph(&g, &theme, w, h, 1.0, 0.0), edge);
@@ -2160,6 +2199,601 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// What the GUI shows for slot image `si`: each destination column sampled from the raster.
+    fn compose(si: &SlotImage<'_>, w: u32) -> RgbaImage {
+        let h = si.image.height;
+        let mut out = RgbaImage {
+            width: w,
+            height: h,
+            data: vec![0; (w * h * 4) as usize],
+        };
+        for x in 0..w {
+            for y in 0..h {
+                let p = si.sample(x, y).unwrap_or([0; 4]);
+                let i = ((y * w + x) * 4) as usize;
+                out.data[i..i + 4].copy_from_slice(&p);
+            }
+        }
+        out
+    }
+
+    /// Steepest line (px per column) whose centre is still resolvable: past it a 1-px column holds
+    /// several antialiased rows and the centroid is noise in either image.
+    const RESOLVABLE_STEP: f64 = 3.0;
+
+    /// How a composed plot compares with a fresh raster, over the columns where the fresh line is
+    /// resolvable (lit, and no steeper than [`RESOLVABLE_STEP`] from its left neighbour).
+    #[derive(Debug, Default)]
+    struct LineMatch {
+        /// resolvable columns of the fresh raster
+        want_cols: usize,
+        /// of those, columns where `got` has a line too
+        compared: usize,
+        /// resolvable columns where `got` shows no line
+        missing: Vec<u32>,
+        /// largest |y(got) - y(want)| and its column
+        y_err: (f64, u32),
+        /// notch columns ([`notch_columns`]) inside the resolvable span, and how many were compared
+        seams: usize,
+        seams_compared: usize,
+        /// largest difference of the line's step across a seam and its column
+        seam_err: (f64, u32),
+    }
+
+    fn line_match(got: &RgbaImage, want: &RgbaImage, seams: &[u32], cols: std::ops::Range<u32>, bg: i32) -> LineMatch {
+        let y = |img: &RgbaImage, x| line_y(img, x, bg);
+        let resolvable = |x: u32| match (y(want, x - 1), y(want, x)) {
+            (Some(b0), Some(b)) => (b - b0).abs() <= RESOLVABLE_STEP,
+            _ => false,
+        };
+        let mut m = LineMatch::default();
+        for x in cols.clone().skip(1) {
+            if !resolvable(x) {
+                continue;
+            }
+            m.want_cols += 1;
+            let (Some(a), Some(b)) = (y(got, x), y(want, x)) else {
+                m.missing.push(x);
+                continue;
+            };
+            m.compared += 1;
+            if (a - b).abs() > m.y_err.0 {
+                m.y_err = ((a - b).abs(), x);
+            }
+        }
+        for &x in seams.iter().filter(|&&x| x > cols.start + 1 && cols.contains(&x)) {
+            if !(resolvable(x) && resolvable(x - 1)) {
+                continue;
+            }
+            m.seams += 1;
+            if let (Some(a0), Some(a1), Some(b0), Some(b1)) = (y(got, x - 1), y(got, x), y(want, x - 1), y(want, x)) {
+                m.seams_compared += 1;
+                let e = ((a1 - a0) - (b1 - b0)).abs();
+                if e > m.seam_err.0 {
+                    m.seam_err = (e, x);
+                }
+            }
+        }
+        m
+    }
+
+    /// `got` draws the line wherever a fresh raster has a resolvable one, close to it, and steps across
+    /// every notch column as the fresh raster does.
+    fn assert_no_seams(m: &LineMatch, what: &str) {
+        assert!(
+            m.want_cols > 50,
+            "{what}: too few resolvable columns to judge ({})",
+            m.want_cols
+        );
+        assert!(
+            m.missing.is_empty(),
+            "{what}: no line at {} columns, first {:?}",
+            m.missing.len(),
+            &m.missing[..m.missing.len().min(8)]
+        );
+        assert!(
+            m.compared * 5 >= m.want_cols * 4,
+            "{what}: compared {} of {} columns",
+            m.compared,
+            m.want_cols
+        );
+        assert!(m.seams > 0, "{what}: no notch column inside the line span");
+        assert_eq!(m.seams_compared, m.seams, "{what}: every seam in the span is compared");
+        assert!(
+            m.y_err.0 <= 1.5,
+            "{what}: line y off by {:.2} at x={}",
+            m.y_err.0,
+            m.y_err.1
+        );
+        assert!(
+            m.seam_err.0 <= 1.0,
+            "{what}: line steps differ by {:.2} px at seam x={}",
+            m.seam_err.0,
+            m.seam_err.1
+        );
+    }
+
+    /// Columns where moving each column by its rounded true shift after `k` steps would jump: where
+    /// any integer-offset scroll can notch a steep line.
+    fn notch_columns(m: u32, w: u32, k: u64) -> Vec<u32> {
+        let map = TimeMap::new(m);
+        let shift = |x: u32| map.source_shift(f64::from(x) + 0.5, f64::from(w), k as f64).round();
+        (1..w).filter(|&x| shift(x) != shift(x - 1)).collect()
+    }
+
+    /// The raster scrolled `k` steps with every column moved by its rounded true shift.
+    fn compose_rounded(img: &RgbaImage, m: u32, w: u32, k: u64) -> RgbaImage {
+        let map = TimeMap::new(m);
+        let src: Vec<f32> = (0..w)
+            .map(|x| x as f32 + map.source_shift(f64::from(x) + 0.5, f64::from(w), k as f64).round() as f32)
+            .collect();
+        warp_image(img, &src)
+    }
+
+    #[test]
+    fn gui_graph_scroll_has_no_seams() {
+        // a steep wave across compressed history, followed by the clock k steps without a new raster:
+        // what the GUI composes must match a fresh raster at shown + k, column for column
+        let theme = Theme::default();
+        let bg = ground_sum(&theme);
+        let cell = (8u16, 16u16);
+        let area = Rect::new(0, 0, 60, 8);
+        let (w, h) = (60 * 8, 8 * 16);
+        for m in [15, 40] {
+            let shown0 = 1000 * P * NPP;
+            let newest = shown0 + P * NPP;
+            let make = |shown| wave_period(36.0, shown, newest, m);
+            let slots = |g: GraphData| {
+                let mut s = Slots::new(true, Some(cell));
+                s.push(ImageSlot {
+                    key: "g".into(),
+                    area,
+                    render: Render::Graph(g),
+                });
+                s
+            };
+            let mut rasters = Rasters::new();
+            rasters.sync(&slots(make(shown0)), &theme, cell);
+            let first = rasters.cache["g"].image.clone();
+            let mut rounded_worst: f64 = 0.0;
+            for k in [3u64, 7, 12, 16] {
+                let shown = shown0 + k * NPP;
+                rasters.sync(&slots(make(shown)), &theme, cell);
+                assert_eq!(
+                    rasters.cache["g"].image, first,
+                    "m={m} k={k}: no re-raster between samples"
+                );
+                let images = rasters.images();
+                let got = compose(&images[0], w);
+                let want = fresh(&make(shown), &theme, w, h, 1.0);
+                let lines = first_drawn_col(shown, m, w, 1.0)..w;
+                let c = &rasters.cache["g"];
+                // where an integer scroll would jump, the line must step as a fresh raster's does
+                let seams = notch_columns(m, w, k);
+                assert_no_seams(
+                    &line_match(&got, &want, &seams, lines.clone(), bg),
+                    &format!("gui m={m} k={k}"),
+                );
+                let rounded = compose_rounded(&c.image, m, w, k);
+                rounded_worst = rounded_worst.max(line_match(&rounded, &want, &seams, lines, bg).seam_err.0);
+            }
+            // the same measure catches the notches of integer offsets
+            assert!(
+                rounded_worst > 1.0,
+                "m={m}: integer offsets should show seams ({rounded_worst:.2})"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    fn shm_gfx() -> Gfx {
+        Gfx::new(ImageManager::new(Medium::SharedMemory))
+    }
+
+    /// Reads the shared memory of every upload so far, as a terminal would; without a terminal every
+    /// step's object would outlive the test.
+    #[cfg(unix)]
+    fn release_shm(gfx: &mut Gfx) {
+        let ids: Vec<u32> = gfx.placed.values().map(|p| p.id).collect();
+        for id in ids {
+            gfx.manager.simulate_terminal_read(id);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kitty_shm_graph_scroll_has_no_seams() {
+        // the image kitty is sent each clock step is the GUI's warp, so it passes the same check
+        let theme = Theme::default();
+        let bg = ground_sum(&theme);
+        let cell = (8u16, 16u16);
+        let area = Rect::new(0, 0, 60, 8);
+        let (w, h) = (60 * 8, 8 * 16);
+        for m in [15, 40] {
+            let shown0 = 1000 * P * NPP;
+            let newest = shown0 + P * NPP;
+            let make = |shown| wave_period(36.0, shown, newest, m);
+            let slots = |g: GraphData| {
+                let mut s = Slots::new(true, Some(cell));
+                s.push(ImageSlot {
+                    key: "g".into(),
+                    area,
+                    render: Render::Graph(g),
+                });
+                s
+            };
+            let mut gfx = shm_gfx();
+            gfx.sync(&slots(make(shown0)), &theme);
+            release_shm(&mut gfx);
+            for k in [3u64, 7, 12, 16] {
+                let seams = notch_columns(m, w, k);
+                let shown = shown0 + k * NPP;
+                let s = slots(make(shown));
+                gfx.sync(&s, &theme);
+                release_shm(&mut gfx);
+                let got = gfx.warped("g", &s.items[0], 1.0).unwrap();
+                // measured against a fresh raster on its own, not through the gui's composition
+                let want = fresh(&make(shown), &theme, w, h, 1.0);
+                let lines = first_drawn_col(shown, m, w, 1.0)..w;
+                assert_eq!((got.width, got.height), (w, h));
+                assert_no_seams(
+                    &line_match(&got, &want, &seams, lines, bg),
+                    &format!("kitty m={m} k={k}"),
+                );
+                // and it is the very image the gui shows
+                let mut rasters = Rasters::new();
+                rasters.sync(&slots(make(shown0)), &theme, cell);
+                rasters.sync(&s, &theme, cell);
+                assert_eq!(
+                    got,
+                    compose(&rasters.images()[0], w),
+                    "m={m} k={k}: kitty and the gui agree"
+                );
+            }
+            gfx.clear();
+        }
+    }
+
+    #[test]
+    fn direct_graph_scroll_has_no_seams_and_no_strips() {
+        // direct transfer, one second between clock steps (never rate limited): every step uploads the
+        // warped plot, which passes the same seam check against a fresh raster
+        let theme = Theme::default();
+        let bg = ground_sum(&theme);
+        let cell = (8u16, 16u16);
+        let area = Rect::new(0, 0, 60, 8);
+        let (w, h) = (60 * 8, 8 * 16);
+        for m in [15, 40] {
+            let shown0 = 1000 * P * NPP;
+            let newest = shown0 + P * NPP;
+            let make = |shown| wave_period(36.0, shown, newest, m);
+            let slots = |g: GraphData| {
+                let mut s = Slots::new(true, Some(cell));
+                s.push(ImageSlot {
+                    key: "g".into(),
+                    area,
+                    render: Render::Graph(g),
+                });
+                s
+            };
+            let t0 = Instant::now();
+            let mut gfx = Gfx::new(ImageManager::new(Medium::Direct));
+            let first = gfx.sync_at(&slots(make(shown0)), &theme, t0);
+            assert_eq!(first.matches("a=p,").count(), 1, "one placement of the whole plot");
+            for k in 1..=P {
+                let shown = shown0 + k * NPP;
+                let s = slots(make(shown));
+                let out = gfx.sync_at(&s, &theme, t0 + Duration::from_secs(k));
+                assert_eq!(out.matches("a=t,").count(), 1, "m={m} k={k}: a warped image");
+                assert!(
+                    out.contains(",t=d,") && out.contains(",o=z,"),
+                    "m={m} k={k}: direct, compressed"
+                );
+                assert_eq!(out.matches("a=p,").count(), 0, "m={m} k={k}: never a placement");
+                assert!(!out.contains(",x="), "m={m} k={k}: no source rectangles");
+                if [3, 7, 12, 16].contains(&k) {
+                    let got = gfx.warped("g", &s.items[0], 1.0).unwrap();
+                    let want = fresh(&make(shown), &theme, w, h, 1.0);
+                    let lines = first_drawn_col(shown, m, w, 1.0)..w;
+                    let seams = notch_columns(m, w, k);
+                    assert_no_seams(
+                        &line_match(&got, &want, &seams, lines, bg),
+                        &format!("direct m={m} k={k}"),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn direct_interval_follows_the_last_cost() {
+        let frame = crate::app::ANIMATION_FRAME;
+        assert_eq!(direct_interval(Duration::ZERO), frame, "at least the animation frame");
+        assert_eq!(direct_interval(Duration::from_millis(5)), frame);
+        assert_eq!(
+            direct_interval(Duration::from_millis(20)),
+            Duration::from_millis(80),
+            "k × cost"
+        );
+        assert_eq!(
+            direct_interval(Duration::from_secs(2)),
+            DIRECT_MAX_INTERVAL,
+            "at most the cap"
+        );
+        let t = Instant::now();
+        let cost = Duration::from_millis(20);
+        assert!(direct_step_due(t, None, cost), "nothing sent yet");
+        assert!(!direct_step_due(t + Duration::from_millis(79), Some(t), cost));
+        assert!(direct_step_due(t + Duration::from_millis(80), Some(t), cost));
+        assert!(
+            !direct_step_due(t, Some(t + Duration::from_secs(1)), cost),
+            "a clock going back waits"
+        );
+    }
+
+    #[test]
+    fn direct_uploads_respect_the_rate_limit() {
+        // clock steps every 10 ms, each write measured at 20 ms: per-step uploads go out every 80 ms
+        // (4 × 20 ms), the shown image catches up on the next due sync, a new raster always goes out
+        let theme = Theme::default();
+        let shown0 = 1000 * P * NPP;
+        let mut gfx = Gfx::new(ImageManager::new(Medium::Direct));
+        let t0 = Instant::now();
+        let ms = |i: u64| t0 + Duration::from_millis(i);
+        let cost = Duration::from_millis(20);
+        let uploads = |o: &str| o.matches("a=t,").count();
+        assert_eq!(uploads(&gfx.sync_at(&scrolling(shown0), &theme, ms(0))), 1);
+        gfx.after_write(cost);
+        let mut sent_at = Vec::new();
+        for step in 1..=P {
+            let out = gfx.sync_at(&scrolling(shown0 + step * NPP), &theme, ms(10 * step));
+            assert_eq!(
+                out.matches("a=p,").count(),
+                0,
+                "step {step}: no strips, no re-placement"
+            );
+            if uploads(&out) == 1 {
+                sent_at.push(10 * step);
+                gfx.after_write(cost);
+                assert!(!gfx.needs_sync(), "step {step}: caught up");
+            } else {
+                assert_eq!(out, "", "step {step}: nothing between uploads");
+                assert!(gfx.needs_sync(), "step {step}: the shown image trails");
+            }
+        }
+        assert_eq!(sent_at, [80, 160], "every 4 × the last cost");
+        // a sync without a direct upload does not change the measured cost
+        assert_eq!(gfx.sync_at(&scrolling(shown0 + (P + 1) * NPP), &theme, ms(170)), "");
+        gfx.after_write(Duration::from_secs(5));
+        let out = gfx.sync_at(&scrolling(shown0 + (P + 2) * NPP), &theme, ms(240));
+        assert_eq!(uploads(&out), 1, "still paced by the 20 ms cost");
+        // a new sample re-rasterises and goes out at once, whatever the budget says
+        let mut next = scrolling(shown0 + P * NPP + NPP);
+        if let Render::Graph(g) = &mut next.items[0].render {
+            g.series[0].points.push_back(Point::value(shown0 + 2 * P * NPP, 10.0));
+        }
+        assert_eq!(
+            uploads(&gfx.sync_at(&next, &theme, ms(241))),
+            1,
+            "re-raster uploads always go out"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shm_uploads_every_step_without_strips() {
+        let theme = Theme::default();
+        let shown0 = 1000 * P * NPP;
+        let uploads = |o: &str| o.matches("a=t,").count();
+        let placements = |o: &str| o.matches("\x1b_Ga=p,").count();
+        let mut gfx = shm_gfx();
+        let t0 = Instant::now();
+        let first = gfx.sync_at(&scrolling(shown0), &theme, t0);
+        release_shm(&mut gfx);
+        assert_eq!((uploads(&first), placements(&first)), (1, 1));
+        for step in 1..=P {
+            // shared memory is not rate limited: a step every millisecond still uploads
+            let out = gfx.sync_at(
+                &scrolling(shown0 + step * NPP),
+                &theme,
+                t0 + Duration::from_millis(step),
+            );
+            release_shm(&mut gfx);
+            assert_eq!(uploads(&out), 1, "step {step}: the warped image under the same id");
+            assert!(out.contains("t=s,"), "step {step}: via shared memory");
+            assert_eq!(placements(&out), 0, "step {step}: the placement stays");
+        }
+        // the same instant again: nothing to send
+        assert_eq!(gfx.sync_at(&scrolling(shown0 + P * NPP), &theme, t0), "");
+        gfx.clear();
+    }
+
+    fn scrolling(shown: u64) -> Slots {
+        let mut s = Slots::new(true, Some((8, 16)));
+        s.push(ImageSlot {
+            key: "g".into(),
+            area: Rect::new(0, 0, 40, 6),
+            render: Render::Graph(wave(shown, 1001 * P * NPP, 15)),
+        });
+        s
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shm_backlog_pauses_warped_uploads() {
+        // a terminal that reads nothing: past the bound no more objects are sent until one is read
+        let theme = Theme::default();
+        let shown0 = 1000 * P * NPP;
+        let uploads = |o: &str| o.matches("a=t,").count();
+        let mut gfx = shm_gfx();
+        assert_eq!(uploads(&gfx.sync(&scrolling(shown0), &theme)), 1);
+        let id = gfx.placed["g"].id;
+        let mut sent = 1;
+        for step in 1..=6 {
+            sent += uploads(&gfx.sync(&scrolling(shown0 + step * NPP), &theme));
+        }
+        assert_eq!(sent, MAX_SHM_BACKLOG, "the backlog is bounded");
+        assert_eq!(gfx.manager.outstanding_shm(id), MAX_SHM_BACKLOG);
+        assert!(gfx.needs_sync(), "the shown image trails the clock");
+        // the terminal catches up: the next step sends the current clock again
+        release_shm(&mut gfx);
+        let out = gfx.sync(&scrolling(shown0 + 7 * NPP), &theme);
+        assert_eq!(uploads(&out), 1);
+        assert_eq!(gfx.warp["g"].1, 7, "the upload carries the latest step");
+        assert!(!gfx.needs_sync());
+        gfx.clear();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shm_backlog_bounds_rerasters_and_catches_up_when_paused() {
+        // a terminal that reads nothing, across several samples (re-rasters) and steps: the objects of
+        // the graph's id never exceed the bound
+        let theme = Theme::default();
+        let start = 1000 * P * NPP;
+        let slots = |shown: u64, newest: u64| {
+            let mut s = Slots::new(true, Some((8, 16)));
+            s.push(ImageSlot {
+                key: "g".into(),
+                area: Rect::new(0, 0, 40, 6),
+                render: Render::Graph(wave(shown, newest, 15)),
+            });
+            s
+        };
+        let mut gfx = shm_gfx();
+        gfx.sync(&slots(start, start + P * NPP), &theme);
+        let id = gfx.placed["g"].id;
+        let mut rasters = 0;
+        for sample in 0..4 {
+            let newest = start + (sample + 1) * P * NPP;
+            for step in 0..P {
+                let before = gfx.warp.get("g").map(|w| w.0.clone());
+                gfx.sync(&slots(start + sample * P * NPP + step * NPP, newest), &theme);
+                rasters += usize::from(before.as_ref() != gfx.warp.get("g").map(|w| &w.0));
+                let n = gfx.manager.outstanding_shm(id);
+                assert!(
+                    n <= MAX_SHM_BACKLOG,
+                    "sample {sample} step {step}: {n} objects outstanding"
+                );
+            }
+        }
+        assert!(rasters >= 3, "new samples re-rasterised ({rasters})");
+        assert!(gfx.needs_sync());
+        // the clock stops; the terminal reads everything: the next sync sends the latest image once
+        let stopped = slots(start + 4 * P * NPP, start + 4 * P * NPP);
+        release_shm(&mut gfx);
+        let out = gfx.sync(&stopped, &theme);
+        assert_eq!(out.matches("a=t,").count(), 1, "catch-up upload");
+        assert!(!gfx.needs_sync(), "caught up");
+        assert_eq!(
+            gfx.sync(&stopped, &theme),
+            "",
+            "nothing more while the clock stands still"
+        );
+        gfx.clear();
+    }
+
+    #[test]
+    fn shm_create_failure_falls_back_to_rate_limited_direct_uploads() {
+        let theme = Theme::default();
+        let shown0 = 1000 * P * NPP;
+        let mut gfx = Gfx::new(ImageManager::new(Medium::SharedMemory));
+        gfx.manager.simulate_shm_failure(true);
+        let t0 = Instant::now();
+        let first = gfx.sync_at(&scrolling(shown0), &theme, t0);
+        assert!(first.contains(",t=d,"), "the raster goes direct");
+        assert_eq!(first.matches("\x1b_Ga=p,").count(), 1, "one placement, no strips");
+        gfx.after_write(Duration::from_millis(20));
+        // within the 80 ms budget nothing goes out; past it the warped image goes direct
+        assert_eq!(
+            gfx.sync_at(&scrolling(shown0 + NPP), &theme, t0 + Duration::from_millis(40)),
+            ""
+        );
+        let out = gfx.sync_at(&scrolling(shown0 + 2 * NPP), &theme, t0 + Duration::from_millis(80));
+        assert!(out.contains(",t=d,") && out.matches("a=t,").count() == 1, "{out:.80}");
+        assert_eq!(out.matches("a=p,").count(), 0);
+        gfx.clear();
+    }
+
+    #[test]
+    #[ignore = "timing; run with --release -- --ignored --nocapture"]
+    fn time_direct_warp_upload() {
+        let theme = Theme::default();
+        let cell = (8u16, 16u16);
+        // 1200 x 800 device px
+        let area = Rect::new(0, 0, 150, 50);
+        let shown0 = 1000 * P * NPP;
+        let newest = shown0 + P * NPP;
+        let slots = |shown| {
+            let mut s = Slots::new(true, Some(cell));
+            s.push(ImageSlot {
+                key: "g".into(),
+                area,
+                render: Render::Graph(wave(shown, newest, 15)),
+            });
+            s
+        };
+        let mut gfx = Gfx::new(ImageManager::new(Medium::Direct));
+        let t0 = Instant::now();
+        gfx.sync_at(&slots(shown0), &theme, t0);
+        let (mut each, mut bytes) = (Vec::new(), Vec::new());
+        for step in 1..=P {
+            let t = Instant::now();
+            // a second apart on the injected clock: never rate limited
+            let out = gfx.sync_at(&slots(shown0 + step * NPP), &theme, t0 + Duration::from_secs(step));
+            each.push(t.elapsed());
+            bytes.push(out.len());
+            assert_eq!(out.matches("a=t,").count(), 1);
+        }
+        let mean = each.iter().sum::<Duration>() / each.len() as u32;
+        let max = each.iter().max().unwrap();
+        let mean_b = bytes.iter().sum::<usize>() / bytes.len();
+        eprintln!(
+            "1200x800 direct: warp+zlib+base64 per step mean {mean:?} max {max:?}; escape bytes mean {mean_b} max {}; \
+             interval at that cost {:?}",
+            bytes.iter().max().unwrap(),
+            direct_interval(mean)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "timing; run with --release -- --ignored --nocapture"]
+    fn time_shm_warp_upload() {
+        let theme = Theme::default();
+        let cell = (8u16, 16u16);
+        // 1200 x 800 device px
+        let area = Rect::new(0, 0, 150, 50);
+        let shown0 = 1000 * P * NPP;
+        let newest = shown0 + P * NPP;
+        let slots = |shown| {
+            let mut s = Slots::new(true, Some(cell));
+            s.push(ImageSlot {
+                key: "g".into(),
+                area,
+                render: Render::Graph(wave(shown, newest, 15)),
+            });
+            s
+        };
+        let mut gfx = shm_gfx();
+        let t = std::time::Instant::now();
+        gfx.sync(&slots(shown0), &theme);
+        let raster = t.elapsed();
+        release_shm(&mut gfx);
+        let mut each = Vec::new();
+        for step in 1..=P {
+            let t = std::time::Instant::now();
+            let out = gfx.sync(&slots(shown0 + step * NPP), &theme);
+            each.push(t.elapsed());
+            release_shm(&mut gfx);
+            assert_eq!(out.matches("a=t,").count(), 1);
+        }
+        gfx.clear();
+        let mean = each.iter().sum::<std::time::Duration>() / each.len() as u32;
+        let max = each.iter().max().unwrap();
+        eprintln!("1200x800: raster+upload {raster:?}; warp+shm upload per step mean {mean:?} max {max:?}");
     }
 
     #[test]

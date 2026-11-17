@@ -695,9 +695,10 @@ fn draw_grid(pm: &mut Pixmap, geo: &GraphGeometry, overscan: f64, palette: &Pale
                 }
                 alpha *= keep;
             }
-            // with compressed history the image is shown through strips whose seams may skip
-            // one source column between samples; a line two device px wide at half alpha (the same
-            // ink as one crisp px) still shows a column when one is skipped: dimmed, never removed
+            // with compressed history the raster is warped to fractional source positions between
+            // samples, which splits a crisp 1 px line over two columns by the fraction, so it pulses as it
+            // drifts; a line two device px wide at half alpha (the same ink as one crisp px) keeps its
+            // ink and look under that linear resampling
             let (xs, c, st) = if soft {
                 (
                     (x * f64::from(scale)).round() as f32,
@@ -1385,7 +1386,8 @@ mod tests {
 
     #[test]
     fn compressed_grid_lines_span_two_columns() {
-        // a skipped source column at a strip seam dims a vertical grid line, never removes it
+        // two soft columns keep a vertical grid line steady when the warp resamples it at
+        // fractional positions
         let pal = Palette::phosphor();
         let bg = brightness(ground(pal.graph_bg));
         for (m, min_run) in [(4, 1), (15, 2), (40, 2)] {

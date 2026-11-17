@@ -1302,11 +1302,13 @@ mod tests {
         assert!(gfx.pending_shm(id).is_some());
         let redraw = dispatch(&mut a, &mut gfx, Event::Reply(Reply::Graphics(reply)));
         assert!(!redraw);
-        assert_eq!(gfx.pending_shm(id), None, "refused object was released");
+        // a refusal names no object, so it stays until a newer one is read or the image goes
+        assert!(gfx.pending_shm(id).is_some(), "a refusal unlinks nothing");
         // other events still reach the app
         assert!(dispatch(&mut a, &mut gfx, key('?')));
         assert!(matches!(a.overlay, Overlay::Help { .. }));
         gfx.clear();
+        assert_eq!(gfx.pending_shm(id), None, "clear releases the refused object");
     }
 
     #[test]

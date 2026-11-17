@@ -162,7 +162,9 @@ fn run_session(
                 let history = session.history();
                 terminal.draw(|f| app.draw(f, &history))?;
             }
-            let mut out = gfx.sync(&app.slots, &app.theme);
+            // encode and write are timed together: they pace direct graph uploads
+            let started = Instant::now();
+            let mut out = gfx.sync_at(&app.slots, &app.theme, started);
             write_overlays(&mut out, &app.overlays());
             if app.caps.sync_output {
                 out.push_str(insider_kitty::term::SYNC_END);
@@ -170,6 +172,7 @@ fn run_session(
             let backend = terminal.backend_mut();
             backend.write_all(out.as_bytes())?;
             backend.flush()?;
+            gfx.after_write(started.elapsed());
             dirty = false;
         }
         dirty |= session.pump(&mut app);
@@ -184,7 +187,8 @@ fn run_session(
         let wait = next_wait(&Waits {
             now: Instant::now(),
             tick: session.tick_deadline(&app),
-            animating: app.animating,
+            // a graph upload held back for a busy terminal is retried at the animation frame
+            animating: app.animating || gfx.needs_sync(),
         });
         let mut closed = false;
         crossbeam_channel::select! {
@@ -207,8 +211,8 @@ fn run_session(
         }
         dirty |= session.pump(&mut app);
         dirty |= session.tick(&mut app);
-        // a running animation redraws on its own frame period
-        dirty |= app.animating;
+        // a running animation redraws on its own frame period, as does a held-back graph upload
+        dirty |= app.animating || gfx.needs_sync();
         let resized = crate::term::take_resized() | std::mem::take(&mut app.resize_pending);
         let now_size = crossterm::terminal::size()?;
         if resized || now_size != size {

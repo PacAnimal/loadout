@@ -2,7 +2,7 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 #[cfg(unix)]
 use std::ffi::CString;
 use std::fmt::Write as _;
@@ -290,6 +290,30 @@ fn unlink_name(name: &str) {
 #[cfg(not(unix))]
 fn unlink_name(_name: &str) {}
 
+/// The object still exists, i.e. the terminal has not read (and unlinked) it yet.
+#[cfg(unix)]
+fn shm_exists(name: &str) -> bool {
+    let Ok(c) = CString::new(name) else {
+        return false;
+    };
+    // SAFETY: c is a valid nul-terminated string; the fd is closed right away.
+    #[cfg(target_vendor = "apple")]
+    let fd = unsafe { libc::shm_open(c.as_ptr(), libc::O_RDONLY) };
+    // SAFETY: as above.
+    #[cfg(not(target_vendor = "apple"))]
+    let fd = unsafe { libc::shm_open(c.as_ptr(), libc::O_RDONLY, 0) };
+    if fd >= 0 {
+        // SAFETY: fd was just opened and is closed once.
+        unsafe { libc::close(fd) };
+    }
+    fd >= 0
+}
+
+#[cfg(not(unix))]
+fn shm_exists(_name: &str) -> bool {
+    false
+}
+
 #[cfg(unix)]
 fn write_fd(fd: libc::c_int, data: &[u8]) -> io::Result<()> {
     let len = data.len().max(1);
@@ -319,14 +343,33 @@ fn write_fd(fd: libc::c_int, data: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// rgba bytes as `format` sends them: `Rgb` drops the alpha bytes.
+fn pack(rgba: &[u8], format: Format) -> std::borrow::Cow<'_, [u8]> {
+    match format {
+        Format::Rgb => rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|p| [p[0], p[1], p[2]])
+            .collect::<Vec<u8>>()
+            .into(),
+        _ => rgba.into(),
+    }
+}
+
 /// Tracks image ids and their last uploaded size; picks the best medium with fallback to direct.
 #[derive(Debug)]
 pub struct ImageManager {
     medium: Medium,
     next_id: u32,
     sizes: HashMap<u32, (u32, u32)>,
-    /// shm object last sent per image id; the terminal normally unlinks it
-    shm_names: HashMap<u32, String>,
+    /// shm objects sent per image id, oldest first, that may still exist. The terminal reads them
+    /// in order and unlinks each one it maps; only refusals are answered (`q=1`) and they do not say
+    /// which object. So a gone object counts as read, and one that survives a newer gone object was
+    /// skipped or refused and is unlinked.
+    shm_names: HashMap<u32, VecDeque<String>>,
+    /// shared memory refused locally (tests: simulate a full or missing /dev/shm)
+    shm_broken: bool,
 }
 
 impl ImageManager {
@@ -336,6 +379,7 @@ impl ImageManager {
             next_id: 1,
             sizes: HashMap::new(),
             shm_names: HashMap::new(),
+            shm_broken: false,
         }
     }
 
@@ -381,63 +425,156 @@ impl ImageManager {
         format: Format,
         place: Option<&Place>,
     ) -> String {
-        let packed;
-        let data = match format {
-            Format::Rgb => {
-                packed = rgba
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .flat_map(|p| [p[0], p[1], p[2]])
-                    .collect::<Vec<u8>>();
-                &packed[..]
-            }
-            _ => rgba,
-        };
-        let mut img = Image {
-            format,
-            ..Image::rgba(id, width, height)
-        };
-        // the previous object of this id is left alone: the terminal may not have read it yet and
-        // unlinks it itself; refused objects are unlinked in `on_reply`
+        let data = pack(rgba, format);
         let out = match self.medium {
-            Medium::SharedMemory => SharedMemory::create(data).ok().map(|shm| {
-                let esc = transmit_shm(&img, place, shm.name(), shm.len());
-                self.shm_names.insert(id, shm.name);
-                esc
-            }),
+            Medium::SharedMemory => self.transmit_via_shm(id, width, height, &data, format, place).ok(),
             Medium::Direct => None,
         };
         self.sizes.insert(id, (width, height));
-        out.unwrap_or_else(|| {
-            img.compressed = true;
-            transmit_direct(&img, place, &crate::zlib::compress(data))
-        })
+        out.unwrap_or_else(|| Self::transmit_compressed(id, width, height, &data, format, place))
     }
 
-    /// Feeds a graphics reply. An error for a shared-memory upload unlinks the object the terminal refused.
+    /// Like [`ImageManager::upload_as`] but always direct (zlib, base64), whatever the medium.
+    pub fn upload_direct(
+        &mut self,
+        id: u32,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        format: Format,
+        place: Option<&Place>,
+    ) -> String {
+        let data = pack(rgba, format);
+        self.sizes.insert(id, (width, height));
+        Self::transmit_compressed(id, width, height, &data, format, place)
+    }
+
+    fn transmit_compressed(
+        id: u32,
+        width: u32,
+        height: u32,
+        data: &[u8],
+        format: Format,
+        place: Option<&Place>,
+    ) -> String {
+        let img = Image {
+            format,
+            compressed: true,
+            ..Image::rgba(id, width, height)
+        };
+        transmit_direct(&img, place, &crate::zlib::compress(data))
+    }
+
+    /// Like [`ImageManager::upload_as`] but only over shared memory: an error when the object can't
+    /// be created, so the caller can choose a cheaper fallback than a direct upload.
+    pub fn upload_shm(
+        &mut self,
+        id: u32,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        format: Format,
+        place: Option<&Place>,
+    ) -> io::Result<String> {
+        let data = pack(rgba, format);
+        let out = self.transmit_via_shm(id, width, height, &data, format, place)?;
+        self.sizes.insert(id, (width, height));
+        Ok(out)
+    }
+
+    // earlier objects of this id are left alone: the terminal may not have read them yet and unlinks
+    // them itself; refused ones are released by `prune` once a newer one is read, or by remove/clear
+    fn transmit_via_shm(
+        &mut self,
+        id: u32,
+        width: u32,
+        height: u32,
+        data: &[u8],
+        format: Format,
+        place: Option<&Place>,
+    ) -> io::Result<String> {
+        if self.shm_broken {
+            return Err(io::Error::from(io::ErrorKind::Unsupported));
+        }
+        let shm = SharedMemory::create(data)?;
+        let img = Image {
+            format,
+            ..Image::rgba(id, width, height)
+        };
+        let esc = transmit_shm(&img, place, shm.name(), shm.len());
+        self.prune(id);
+        self.shm_names.entry(id).or_default().push_back(shm.name);
+        Ok(esc)
+    }
+
+    /// Forgets the objects of `id` the terminal has read (they no longer exist) and unlinks the ones
+    /// it passed over: reads are in order, so an object older than a read one will never be read.
+    fn prune(&mut self, id: u32) {
+        let Some(q) = self.shm_names.get_mut(&id) else {
+            return;
+        };
+        let exists: Vec<bool> = q.iter().map(|n| shm_exists(n)).collect();
+        let newest_read = exists.iter().rposition(|e| !e);
+        let mut i = 0;
+        q.retain(|n| {
+            let (alive, older) = (exists[i], newest_read.is_some_and(|r| i < r));
+            i += 1;
+            if alive && older {
+                unlink_name(n);
+            }
+            alive && !older
+        });
+        if q.is_empty() {
+            self.shm_names.remove(&id);
+        }
+    }
+
+    /// Shared-memory objects sent for `id` that the terminal has not read yet.
+    pub fn outstanding_shm(&mut self, id: u32) -> usize {
+        self.prune(id);
+        self.shm_names.get(&id).map_or(0, VecDeque::len)
+    }
+
+    /// Reads every outstanding object of `id` the way a terminal does (unlinks it), for tests that
+    /// have no terminal; the queue then empties on the next look.
+    #[doc(hidden)]
+    pub fn simulate_terminal_read(&mut self, id: u32) {
+        for name in self.shm_names.get(&id).into_iter().flatten() {
+            unlink_name(name);
+        }
+        self.prune(id);
+    }
+
+    /// Makes every shared-memory object creation fail, as with a full or missing `/dev/shm`.
+    #[doc(hidden)]
+    pub fn simulate_shm_failure(&mut self, broken: bool) {
+        self.shm_broken = broken;
+    }
+
+    /// Feeds a graphics reply. An error names no object, so nothing is unlinked: it only prunes, and the
+    /// refused object is released once a newer one of the id is read, or by remove and clear.
     /// Returns true when the reply belonged to an image of this manager.
     pub fn on_reply(&mut self, reply: &GraphicsReply) -> bool {
         let Some(id) = reply.id else {
             return false;
         };
-        if !reply.ok
-            && let Some(name) = self.shm_names.remove(&id)
-        {
-            unlink_name(&name);
+        // a refusal does not say which object: unlinking a guess could drop an unread frame. Refused
+        // objects are released once a newer one is read (`prune`), or by remove and clear
+        if !reply.ok {
+            self.prune(id);
         }
         self.sizes.contains_key(&id)
     }
 
-    /// Shared-memory name last sent for `id` that may still exist (not known to be consumed).
+    /// Newest shared-memory name sent for `id` that may still exist (not known to be consumed).
     pub fn pending_shm(&self, id: u32) -> Option<&str> {
-        self.shm_names.get(&id).map(String::as_str)
+        self.shm_names.get(&id).and_then(VecDeque::back).map(String::as_str)
     }
 
     /// Removes an image and frees its data.
     pub fn remove(&mut self, id: u32) -> String {
         self.sizes.remove(&id);
-        if let Some(name) = self.shm_names.remove(&id) {
+        for name in self.shm_names.remove(&id).into_iter().flatten() {
             unlink_name(&name);
         }
         delete(Delete::Image { id, free: true })
@@ -445,7 +582,7 @@ impl ImageManager {
 
     /// Frees every image this manager uploaded.
     pub fn clear(&mut self) -> String {
-        for (_, name) in self.shm_names.drain() {
+        for name in self.shm_names.drain().flat_map(|(_, q)| q) {
             unlink_name(&name);
         }
         let mut ids: Vec<u32> = self.sizes.drain().map(|(id, _)| id).collect();
@@ -615,22 +752,6 @@ mod tests {
         assert_eq!(shm_probe(32, "/x"), "\x1b_Gi=32,s=1,v=1,a=q,t=s,f=24;L3g=\x1b\\");
     }
 
-    #[cfg(unix)]
-    fn shm_exists(name: &str) -> bool {
-        let c = CString::new(name).unwrap();
-        // SAFETY: c is a valid nul-terminated string; the fd is closed right away.
-        #[cfg(target_vendor = "apple")]
-        let fd = unsafe { libc::shm_open(c.as_ptr(), libc::O_RDONLY) };
-        // SAFETY: as above.
-        #[cfg(not(target_vendor = "apple"))]
-        let fd = unsafe { libc::shm_open(c.as_ptr(), libc::O_RDONLY, 0) };
-        if fd >= 0 {
-            // SAFETY: fd was just opened.
-            unsafe { libc::close(fd) };
-        }
-        fd >= 0
-    }
-
     #[test]
     #[cfg(unix)]
     fn manager_shm_unlinks_rejected_and_leftover_objects() {
@@ -646,9 +767,12 @@ mod tests {
         let second = m.pending_shm(id).unwrap().to_owned();
         assert_ne!(first, second);
         assert!(shm_exists(&first));
+        assert_eq!(m.outstanding_shm(id), 2);
+        // the terminal reads the first: it is no longer outstanding
         unlink_name(&first);
+        assert_eq!(m.outstanding_shm(id), 1);
 
-        // an error reply unlinks the refused object
+        // an error reply is ours, but names no object: the newest stays for the terminal
         let err = GraphicsReply {
             id: Some(id),
             number: None,
@@ -657,10 +781,110 @@ mod tests {
             message: "EBADF:bad".into(),
         };
         assert!(m.on_reply(&err));
-        assert!(!shm_exists(&second));
-        assert_eq!(m.pending_shm(id), None);
+        assert!(shm_exists(&second));
         assert!(!m.on_reply(&GraphicsReply { id: Some(999), ..err }));
         m.clear();
+        assert!(!shm_exists(&second));
+    }
+
+    #[cfg(unix)]
+    fn refusal(id: u32) -> GraphicsReply {
+        GraphicsReply {
+            id: Some(id),
+            number: None,
+            placement: None,
+            ok: false,
+            message: "EBADF:bad".into(),
+        }
+    }
+
+    #[cfg(unix)]
+    fn sent(m: &mut ImageManager, id: u32, n: usize) -> Vec<String> {
+        (0..n)
+            .map(|_| {
+                m.upload(id, 1, 1, &[1, 2, 3, 4], None);
+                m.pending_shm(id).unwrap().to_owned()
+            })
+            .collect()
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn refused_before_opening_is_released_once_a_newer_one_is_read() {
+        // four steps in flight; the terminal reads the first, refuses the second without opening it
+        // (it stays), and has not got to the third and fourth
+        let mut m = ImageManager::new(Medium::SharedMemory);
+        let id = m.alloc();
+        let names = sent(&mut m, id, 4);
+        unlink_name(&names[0]);
+        m.on_reply(&refusal(id));
+        assert!(names[1..].iter().all(|n| shm_exists(n)), "a refusal unlinks nothing");
+        assert_eq!(m.outstanding_shm(id), 3);
+        // the terminal reads the third: the second was passed over and is released
+        unlink_name(&names[2]);
+        assert_eq!(m.outstanding_shm(id), 1);
+        assert!(!shm_exists(&names[1]), "the skipped object is released");
+        assert!(shm_exists(&names[3]), "the unread newest stays for the terminal");
+        assert_eq!(m.pending_shm(id), Some(names[3].as_str()));
+        m.clear();
+        assert!(!shm_exists(&names[3]));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn refused_after_mapping_keeps_the_next_unread_object() {
+        // the terminal maps (and unlinks) the first, then refuses it (short data, out of memory):
+        // the refused object is already gone and the next, still unread, must survive the reply
+        let mut m = ImageManager::new(Medium::SharedMemory);
+        let id = m.alloc();
+        let names = sent(&mut m, id, 3);
+        unlink_name(&names[0]);
+        m.on_reply(&refusal(id));
+        assert!(shm_exists(&names[1]) && shm_exists(&names[2]), "unread frames are kept");
+        assert_eq!(m.outstanding_shm(id), 2);
+        m.on_reply(&refusal(id));
+        assert_eq!(m.outstanding_shm(id), 2, "repeated replies change nothing");
+        m.clear();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn remove_and_clear_unlink_every_outstanding_object() {
+        let mut m = ImageManager::new(Medium::SharedMemory);
+        let (a, b) = (m.alloc(), m.alloc());
+        let mut sent = |id| {
+            (0..3)
+                .map(|_| {
+                    m.upload(id, 1, 1, &[1, 2, 3, 4], None);
+                    m.pending_shm(id).unwrap().to_owned()
+                })
+                .collect::<Vec<_>>()
+        };
+        let (na, nb) = (sent(a), sent(b));
+        assert!(na.iter().chain(&nb).all(|n| shm_exists(n)));
+        m.remove(a);
+        assert!(na.iter().all(|n| !shm_exists(n)), "remove: every object of the id");
+        assert!(nb.iter().all(|n| shm_exists(n)));
+        m.clear();
+        assert!(nb.iter().all(|n| !shm_exists(n)), "clear: every object");
+        assert_eq!(m.outstanding_shm(b), 0);
+    }
+
+    #[test]
+    fn shm_failure_is_reported_and_upload_falls_back() {
+        let mut m = ImageManager::new(Medium::SharedMemory);
+        m.simulate_shm_failure(true);
+        let id = m.alloc();
+        assert!(m.upload_shm(id, 1, 1, &[1, 2, 3, 4], Format::Rgba, None).is_err());
+        assert!(m.upload(id, 1, 1, &[1, 2, 3, 4], None).contains(",t=d,"));
+        assert_eq!(m.outstanding_shm(id), 0);
+        // and a direct upload never tries shared memory
+        m.simulate_shm_failure(false);
+        assert!(
+            m.upload_direct(id, 1, 1, &[1, 2, 3, 4], Format::Rgb, None)
+                .starts_with("\x1b_Ga=t,f=24,t=d,")
+        );
+        assert_eq!(m.outstanding_shm(id), 0);
     }
 
     #[test]

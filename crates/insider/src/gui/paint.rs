@@ -195,24 +195,19 @@ fn cell_colors(fg: Color, bg: Color, modifier: Modifier, theme: &Theme) -> ([u8;
     (f, b, explicit)
 }
 
-/// Blits slot images: each source run at the slot's pixel origin, alpha over what is there.
+/// Draws slot images at the slot's pixel origin, each column sampled from its source x, alpha over
+/// what is there.
 fn blit_images(canvas: &mut Canvas, images: &[SlotImage<'_>], m: &CellMetrics) {
     let (cw, ch) = (i64::from(m.width), i64::from(m.height));
     for si in images {
         let x0 = i64::from(si.area.x) * cw;
         let y0 = i64::from(si.area.y) * ch;
         let rows = (u32::from(si.area.height) * u32::from(m.height)).min(si.image.height);
-        let img = si.image;
+        let cols = (u32::from(si.area.width) * u32::from(m.width)).min(si.src.len() as u32);
         for y in 0..rows {
-            for b in si.blits {
-                let width = b.width.min(img.width.saturating_sub(b.src_x));
-                let start = ((y * img.width + b.src_x) * 4) as usize;
-                let Some(src) = img.data.get(start..start + width as usize * 4) else {
-                    continue;
-                };
-                for (dx, p) in src.as_chunks::<4>().0.iter().enumerate() {
-                    let x = x0 + i64::from(b.dst_x) + dx as i64;
-                    canvas.blend(x, y0 + i64::from(y), [p[0], p[1], p[2]], p[3]);
+            for x in 0..cols {
+                if let Some(p) = si.sample(x, y) {
+                    canvas.blend(x0 + i64::from(x), y0 + i64::from(y), [p[0], p[1], p[2]], p[3]);
                 }
             }
         }
@@ -430,7 +425,6 @@ mod tests {
     use ratatui::layout::Rect;
 
     use super::*;
-    use crate::gfx::Blit;
 
     fn setup(cols: u16, rows: u16) -> (Fonts, CellMetrics, Canvas, Buffer) {
         let fonts = Fonts::load().unwrap();
@@ -549,15 +543,11 @@ mod tests {
         let t = Theme::default();
         let area = Rect::new(0, 0, 4, 2);
         let img = red_image(u32::from(4 * m.width), u32::from(2 * m.height));
-        let blits = [Blit {
-            dst_x: 0,
-            src_x: 0,
-            width: img.width,
-        }];
+        let src: Vec<f32> = (0..img.width).map(|x| x as f32).collect();
         let images = [SlotImage {
             area,
             image: &img,
-            blits: &blits,
+            src: &src,
         }];
         buf[(3, 1)].set_bg(Color::Rgb(0, 0, 90));
         paint(&mut canvas, &buf, &[], &images, &fonts, &m, &t);
@@ -579,19 +569,21 @@ mod tests {
             let i = ((y * img.width + 4) * 4) as usize;
             img.data[i..i + 4].copy_from_slice(&[0, 255, 0, 255]);
         }
-        let blits = [Blit {
-            dst_x: 0,
-            src_x: 4,
-            width: w,
-        }];
+        // whole and fractional source positions: column 0 reads x 4, column 1 halfway 4..5
+        let src: Vec<f32> = std::iter::once(4.0).chain((1..w).map(|x| x as f32 + 3.5)).collect();
         let images = [SlotImage {
             area: Rect::new(0, 0, 2, 1),
             image: &img,
-            blits: &blits,
+            src: &src,
         }];
         paint(&mut canvas, &buf, &[], &images, &fonts, &m, &t);
         assert_eq!(canvas.get(0, 3), Some([0, 255, 0]));
-        assert_eq!(canvas.get(1, 3), Some([255, 0, 0]));
+        assert_eq!(
+            canvas.get(1, 3),
+            Some([128, 128, 0]),
+            "linear between the two neighbours"
+        );
+        assert_eq!(canvas.get(2, 3), Some([255, 0, 0]));
     }
 
     #[test]
