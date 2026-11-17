@@ -188,11 +188,12 @@ fn exposes(event: &WindowEvent) -> bool {
 }
 
 /// Whether a redraw may skip presenting: the app asked for it (`asked`), nothing visible changed, no
-/// expose is pending and a first frame is already on screen. Never on X11 ([`display_name`]): a plain
-/// Expose (part of the window uncovered) arrives only as a redraw request that winit may merge with
-/// the app's, and XPutImage is cheap next to a stale window.
+/// expose is pending and a first frame is already on screen. Only on displays known to keep the
+/// window's contents ([`display_name`]: wayland, appkit, win32). Never on X11, where a plain Expose
+/// (part of the window uncovered) arrives only as a redraw request that winit may merge with the
+/// app's (XPutImage is cheap next to a stale window), nor on a display not recognised.
 fn skip_present(display: &str, asked: bool, changed: bool, exposed: bool, frames: u64) -> bool {
-    display != "x11" && asked && !changed && !exposed && frames > 0
+    matches!(display, "wayland" | "appkit" | "win32") && asked && !changed && !exposed && frames > 0
 }
 
 impl Running {
@@ -537,6 +538,10 @@ mod tests {
         }
         // X11: a plain Expose may hide in a merged redraw request, so every redraw presents
         assert!(!skip_present("x11", true, false, false, 1), "x11 always presents");
+        assert!(
+            !skip_present("other", true, false, false, 1),
+            "an unknown display always presents"
+        );
     }
 
     #[test]
