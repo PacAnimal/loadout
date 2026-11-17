@@ -1,7 +1,9 @@
-//! Platform providers. macOS and Linux have real providers; other platforms report `not_supported`.
+//! Platform providers: macOS, Linux and Windows; other platforms report `not_supported`.
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod health;
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+mod identity;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod unix;
 
@@ -9,11 +11,15 @@ mod unix;
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(windows)]
+mod windows;
 
 #[cfg(target_os = "linux")]
 pub use linux::LinuxProvider;
 #[cfg(target_os = "macos")]
 pub use macos::MacProvider;
+#[cfg(windows)]
+pub use windows::WindowsProvider;
 
 use insider_core::provider::Provider;
 
@@ -27,7 +33,11 @@ pub fn default_provider() -> Box<dyn Provider> {
     {
         Box::new(LinuxProvider::new())
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    {
+        Box::new(WindowsProvider::new())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         Box::new(insider_core::provider::NullProvider)
     }

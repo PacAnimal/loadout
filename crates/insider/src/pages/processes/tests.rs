@@ -4,7 +4,7 @@ use std::time::Duration;
 use insider_core::engine::ManualClock;
 use insider_core::processes::ProcKey;
 use insider_core::provider::FakeHandle;
-use insider_core::raw::{CpuStatic, ProcStatus, ProcessAction, ProcessRecord};
+use insider_core::raw::{CpuStatic, ProcessAction, ProcessRecord};
 use insider_core::{
     DeriveOptions, Engine, EngineConfig, FakeProvider, Frame as EngineFrame, History, RawSample, State, UpdateSpeed,
     Value,
@@ -15,6 +15,7 @@ use ratatui::backend::TestBackend;
 
 use super::*;
 use crate::app::{App, action_notice};
+use crate::frontend::{Effect, Overlay};
 use crate::keymap;
 use crate::page::{EventCtx, Navigation, Page, PageEvent, Target};
 use crate::settings::Settings;
@@ -31,22 +32,7 @@ fn pk(pid: u32) -> ProcKey {
 }
 
 fn rec(pid: u32, ppid: u32, name: &str, mem: u64, cpu_ns: u64) -> ProcessRecord {
-    ProcessRecord {
-        pid,
-        ppid: Value::ok(ppid),
-        start_time: u64::from(pid) * 10,
-        name: Value::ok(name.to_string()),
-        path: Value::ok(format!("/usr/bin/{name}")),
-        user: Value::ok("alice".to_string()),
-        status: ProcStatus::Running,
-        user_time_ns: Value::ok(cpu_ns),
-        kernel_time_ns: Value::ok(0),
-        mem: Value::ok(mem),
-        threads: Value::ok(i64::from(pid)),
-        io_read_bytes: Value::ok(u64::from(pid) * 1000),
-        io_write_bytes: Value::ok(0),
-        ..ProcessRecord::default()
-    }
+    crate::testkit::proc_record(pid, ppid, name, mem, cpu_ns)
 }
 
 /// a row whose every optional field was refused
@@ -739,11 +725,9 @@ fn copy_and_hyperlinks_follow_caps() {
     let mut a = app_with(fr.clone(), Caps::default());
     render(&mut a, 200, 50);
     a.on_event(key('y'));
-    assert!(a.out.is_empty());
+    assert!(a.effects.is_empty());
     assert!(a.notice.as_deref().unwrap_or("").contains("Clipboard"));
-    let mut out = String::new();
-    a.page().write_overlay(&mut out);
-    assert!(out.is_empty());
+    assert!(a.page().overlays().is_empty());
 
     let caps = Caps {
         clipboard_osc52: true,
@@ -753,11 +737,15 @@ fn copy_and_hyperlinks_follow_caps() {
     let mut a = app_with(fr, caps);
     render(&mut a, 200, 50);
     a.on_event(key('y'));
-    assert!(a.out.starts_with("\x1b]52;c;"));
+    assert!(matches!(a.effects.as_slice(), [Effect::Clipboard(row)] if !row.is_empty()));
     render(&mut a, 200, 50);
-    let mut out = String::new();
-    a.page().write_overlay(&mut out);
-    assert!(out.contains("\x1b]8;;file:///usr/bin/launchd"));
+    let links = a.page().overlays();
+    assert!(
+        links
+            .iter()
+            .any(|o| matches!(o, Overlay::Link { url, .. } if url.starts_with("file:///usr/bin/launchd"))),
+        "{links:?}"
+    );
 }
 
 #[test]

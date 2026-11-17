@@ -5,30 +5,12 @@ use std::io::{self, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::time::{Duration, Instant};
 
+pub use crate::caps::WinSize;
+
 /// The controlling terminal opened read/write.
 #[derive(Debug)]
 pub struct Tty {
     file: File,
-}
-
-/// Terminal size from `TIOCGWINSZ`; pixel fields are 0 when the terminal does not report them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct WinSize {
-    pub cols: u16,
-    pub rows: u16,
-    pub px_width: u16,
-    pub px_height: u16,
-}
-
-impl WinSize {
-    /// Cell size in pixels, if the terminal reports pixel dimensions.
-    pub fn cell_px(&self) -> Option<(u16, u16)> {
-        if self.cols == 0 || self.rows == 0 {
-            return None;
-        }
-        let (w, h) = (self.px_width / self.cols, self.px_height / self.rows);
-        (w > 0 && h > 0).then_some((w, h))
-    }
 }
 
 impl Tty {
@@ -180,25 +162,6 @@ pub fn winsize(fd: RawFd) -> io::Result<WinSize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn cell_px_from_winsize() {
-        let ws = WinSize {
-            cols: 100,
-            rows: 50,
-            px_width: 1000,
-            px_height: 1100,
-        };
-        assert_eq!(ws.cell_px(), Some((10, 22)));
-        assert_eq!(WinSize::default().cell_px(), None);
-        let tiny = WinSize {
-            cols: 100,
-            rows: 50,
-            px_width: 50,
-            px_height: 1100,
-        };
-        assert_eq!(tiny.cell_px(), None);
-    }
 
     #[test]
     fn pty_read_timeout_data_and_hangup() {

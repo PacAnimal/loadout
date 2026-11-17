@@ -1,0 +1,15 @@
+@echo off
+rem Started by gui-smoke.sh's scheduled task in the desktop user's session, from test-output\win-gui\.
+rem Scratch APPDATA/LOCALAPPDATA keep the user's own settings out of it; agent.ps1 takes the screenshot
+rem and closes the window when gui-smoke.sh asks. rc.txt appears only once insider.exe has exited.
+setlocal
+cd /d "%~dp0"
+set "INSIDER_GUI_DUMP=%~dp0dump.txt"
+set "APPDATA=%~dp0appdata\Roaming"
+set "LOCALAPPDATA=%~dp0appdata\Local"
+mkdir "%APPDATA%" "%LOCALAPPDATA%" 2>nul
+start "" /b powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "%~dp0agent.ps1"
+"%~dp0insider.exe" 2>"%~dp0stderr.txt"
+rem redirection first: `echo 0>file` would redirect handle 0 instead of writing 0
+>"%~dp0rc.tmp" echo %ERRORLEVEL%
+move /y "%~dp0rc.tmp" "%~dp0rc.txt" >nul

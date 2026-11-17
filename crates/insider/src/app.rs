@@ -1,5 +1,5 @@
 //! App state, input dispatch and the full-screen draw. Pure enough to drive from tests with a
-//! `TestBackend`; the terminal and engine loop lives in [`run`].
+//! `TestBackend`; the engine plumbing lives in [`crate::session`], the terminal loop in `crate::tui`.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -17,7 +17,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 
 use crate::chrome::{self, Areas, StatusInfo};
-use crate::gfx::{GraphView, Render, Slots};
+use crate::frontend::{Effect, Overlay as FrontOverlay};
+use crate::gfx::{GraphScales, GraphView, Render, Slots};
 use crate::keymap::{self, Action, Binding, Chord, Context};
 use crate::page::{Ctx, EventCtx, Page, PageEvent};
 use crate::palette::CommandPalette;
@@ -62,7 +63,7 @@ pub struct App {
     pub hover: Option<Hover>,
     pub dragging_sidebar: bool,
     pub pointer: PointerShape,
-    /// area the OSC 66 wordmark must be written to after the draw
+    /// area the sized wordmark overlay covers after the draw
     pub wordmark: Option<Rect>,
     /// speed to return to when un-pausing
     pub resume_speed: UpdateSpeed,
@@ -78,14 +79,16 @@ pub struct App {
     pub commands: Vec<Command>,
     /// process actions queued by pages; the loop sends them via `Engine::process_action`
     pub process_actions: Vec<(ProcKey, ProcessAction)>,
-    /// raw escape output (pointer shape) produced by input, written by the loop
-    pub out: String,
+    /// effects (pointer shape, clipboard) produced by input, carried out by the front end
+    pub effects: Vec<Effect>,
     /// monotonic time of the next draw (the engine clock); set by the loop
     pub now_ns: u64,
     /// the last draw left a page animation running
     pub animating: bool,
     /// live counting readouts of every page
     pub gauges: crate::odometer::Gauges,
+    /// eased value axes of every graph
+    pub scales: GraphScales,
 }
 
 fn interval_ns(speed: UpdateSpeed) -> u64 {
@@ -151,10 +154,11 @@ impl App {
             retention_sent: 0,
             commands: Vec::new(),
             process_actions: Vec::new(),
-            out: String::new(),
+            effects: Vec::new(),
             now_ns: 0,
             animating: false,
             gauges: crate::odometer::Gauges::new(),
+            scales: GraphScales::new(),
         }
     }
 
@@ -338,13 +342,13 @@ impl App {
         let nav = ctx.navigation.take();
         let notice = ctx.notice.take();
         let actions = std::mem::take(&mut ctx.process_actions);
-        let out = std::mem::take(&mut ctx.out);
+        let effects = std::mem::take(&mut ctx.effects);
         self.settings_changed(&old);
         if notice.is_some() {
             self.notice = notice;
         }
         self.process_actions.extend(actions);
-        self.out.push_str(&out);
+        self.effects.extend(effects);
         if let Some(nav) = nav {
             self.navigate(&nav);
             return true;
@@ -480,10 +484,26 @@ impl App {
     }
 
     fn set_pointer(&mut self, shape: PointerShape) {
-        if self.caps.pointer_shapes && shape != self.pointer {
+        if shape != self.pointer {
             self.pointer = shape;
-            self.out.push_str(&insider_kitty::term::pointer_shape(shape));
+            self.effects.push(Effect::Pointer(shape));
         }
+    }
+
+    /// Overlays of the last draw: the sized wordmark, then the current page's.
+    pub fn overlays(&self) -> Vec<FrontOverlay> {
+        let mut v = Vec::new();
+        if let Some(area) = self.wordmark {
+            v.push(FrontOverlay::Text {
+                col: area.x,
+                row: area.y,
+                scale: 2,
+                text: chrome::WORDMARK.to_string(),
+                style: self.theme.bold_on_base(self.theme.palette.title_top),
+            });
+        }
+        v.extend(self.page().overlays());
+        v
     }
 
     fn on_mouse(&mut self, m: MouseEvent) -> bool {
@@ -622,6 +642,8 @@ impl App {
             .now_ns
             .max(self.frame.as_ref().map_or(0, |fr| fr.snapshot.timestamp_ns));
         self.gauges.begin_frame(now_ns);
+        slots.scales = std::mem::take(&mut self.scales);
+        slots.scales.begin_frame(now_ns);
         {
             let mut ctx = Ctx {
                 frame: self.frame.as_ref(),
@@ -662,7 +684,9 @@ impl App {
         };
         chrome::draw_status(f, a.status, &info, &mut self.gauges, &theme);
         self.gauges.end_frame();
-        self.animating = self.pages[self.current].animating() || self.gauges.is_moving();
+        slots.scales.end_frame();
+        self.scales = std::mem::take(&mut slots.scales);
+        self.animating = self.pages[self.current].animating() || self.gauges.is_moving() || self.scales.is_moving();
         if let Some(n) = &self.notice
             && a.status.height > 0
         {
@@ -741,9 +765,6 @@ impl App {
 }
 
 /// Help overlay generated from the keymap: global section then the current page.
-/// Pending reply of `Engine::process_action`.
-type ActionReply = std::sync::mpsc::Receiver<Result<(), State>>;
-
 /// Status-bar text for a finished process action; gone or PID reused (`unavailable`) uses the
 /// identity text.
 pub fn action_notice(key: ProcKey, action: ProcessAction, result: &Result<(), State>) -> String {
@@ -806,25 +827,15 @@ fn draw_help(f: &mut Frame, screen: Rect, bindings: &[Binding], page: &Context, 
     f.render_widget(Paragraph::new(lines), inner);
 }
 
-/// Poll period while a frame or a process-action reply is due; both arrive on std channels.
-const FRAME_POLL: Duration = Duration::from_millis(20);
 /// Longest idle wait: SIGWINCH and SIGTERM only set flags, so they are noticed within this time.
 const IDLE_MAX: Duration = Duration::from_millis(250);
 
-/// What the loop is waiting for, to compute how long it may block on input.
+/// What the loop is waiting for besides input and engine wakes, to compute how long it may block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Waits {
     pub now: Instant,
     /// next graph-clock tick, when the clock runs
     pub tick: Option<Instant>,
-    /// when the last frame arrived
-    pub last_frame: Option<Instant>,
-    /// sample interval; `None` when paused
-    pub interval: Option<Duration>,
-    /// a frame is due now (startup, refresh, speed change)
-    pub awaiting_frame: bool,
-    /// process-action replies are outstanding
-    pub pending_replies: bool,
     /// a page animation (readout counting, glow fading) is running
     pub animating: bool,
 }
@@ -832,28 +843,15 @@ pub struct Waits {
 /// Redraw period while a page animates (about 30 fps).
 pub const ANIMATION_FRAME: Duration = Duration::from_millis(33);
 
-/// How long to block on input: the earliest of the graph tick, the next expected sample and the idle
-/// cap. A late sample, an awaited frame or pending replies poll at [`FRAME_POLL`]; a running page
-/// animation wakes at [`ANIMATION_FRAME`].
+/// How long to block on input and engine wakes: the earliest of the graph tick, the animation frame
+/// (while a page animates) and the idle cap.
 pub fn next_wait(w: &Waits) -> Duration {
-    let until = |t: Instant| t.saturating_duration_since(w.now);
     let mut wait = IDLE_MAX;
-    if w.awaiting_frame || w.pending_replies {
-        wait = wait.min(FRAME_POLL);
-    }
     if w.animating {
         wait = wait.min(ANIMATION_FRAME);
     }
     if let Some(t) = w.tick {
-        wait = wait.min(until(t));
-    }
-    if let Some(i) = w.interval {
-        let due = match w.last_frame {
-            Some(l) => until(l + i),
-            None => Duration::ZERO,
-        };
-        // a sample that is late (or the first one) is polled for, not spun on
-        wait = wait.min(if due.is_zero() { FRAME_POLL } else { due });
+        wait = wait.min(t.saturating_duration_since(w.now));
     }
     wait
 }
@@ -867,193 +865,6 @@ pub fn dispatch(app: &mut App, gfx: &mut crate::gfx::Gfx, ev: Event) -> bool {
         }
         ev => app.on_event(ev),
     }
-}
-
-fn write_wordmark(out: &mut String, area: Rect, theme: &Theme) {
-    use insider_kitty::term::{TextSize, sized_text};
-    out.push_str(&format!(
-        "\x1b[{};{}H{}",
-        area.y + 1,
-        area.x + 1,
-        theme.bold_sgr(theme.palette.title_top)
-    ));
-    out.push_str(&sized_text(&TextSize::scaled(2), chrome::WORDMARK));
-    out.push_str("\x1b[0m");
-}
-
-/// The terminal session: setup, the select loop, restore.
-pub fn run(args: crate::Args) -> std::io::Result<()> {
-    let path = crate::settings::default_path();
-    let loaded = path.as_deref().map(Settings::load).unwrap_or_default();
-    let session = match crate::term::setup(Theme::new(loaded.settings.tint()).bg_rgb()) {
-        Ok(s) => s,
-        Err(e) => {
-            crate::term::restore();
-            return Err(e);
-        }
-    };
-    let result = run_session(args, loaded, path, session);
-    crate::term::restore();
-    result
-}
-
-fn run_session(
-    args: crate::Args,
-    loaded: crate::settings::Loaded,
-    path: Option<PathBuf>,
-    session: crate::term::Session,
-) -> std::io::Result<()> {
-    use std::io::Write;
-
-    use insider_core::engine::{Clock, MonotonicClock};
-    use insider_core::{Engine, EngineConfig};
-    use ratatui::Terminal;
-    use ratatui::backend::CrosstermBackend;
-
-    let mut caps = session.caps;
-    if let Some(ws) = crate::term::winsize() {
-        caps.apply_winsize(ws);
-    }
-    let mut app = App::new(loaded.settings, caps.clone(), args.page.as_deref());
-    app.settings_path = path;
-    app.notice = loaded.errors.first().cloned();
-
-    let clock = std::sync::Arc::new(MonotonicClock::new());
-    let config = EngineConfig {
-        speed: app.settings.update_speed,
-        derive: derive_options(&app.settings),
-        clock: clock.clone(),
-        ..EngineConfig::default()
-    };
-    let engine = Engine::start(insider_providers::default_provider(), config)?;
-    let (tx, rx) = crossbeam_channel::unbounded();
-    let input = crate::term::Input::start(tx.clone(), caps.use_pixel_mouse().then_some(caps.cell_px).flatten())?;
-    for e in session.early_events {
-        let _ = tx.send(e);
-    }
-    drop(tx);
-
-    let mut terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))?;
-    let mut gfx = crate::gfx::Gfx::new(insider_kitty::graphics::ImageManager::for_caps(&caps));
-    let mut size = crossterm::terminal::size()?;
-    app.resize(size.0);
-    let mut dirty = true;
-    let mut next_tick: Option<Instant> = None;
-    // the engine samples once at start unless paused
-    let mut awaiting_frame = app.settings.update_speed != UpdateSpeed::Paused;
-    let mut last_frame: Option<Instant> = None;
-    let mut replies: Vec<(ProcKey, ProcessAction, ActionReply)> = Vec::new();
-
-    while !app.quit && !crate::term::terminate_requested() {
-        if dirty {
-            app.now_ns = clock.now_ns();
-            let backend = terminal.backend_mut();
-            if app.caps.sync_output {
-                backend.write_all(insider_kitty::term::SYNC_BEGIN.as_bytes())?;
-            }
-            {
-                let history = engine.history().read();
-                terminal.draw(|f| app.draw(f, &history))?;
-            }
-            let mut out = gfx.sync(&app.slots, &app.theme);
-            if let Some(area) = app.wordmark {
-                write_wordmark(&mut out, area, &app.theme);
-            }
-            app.pages[app.current].write_overlay(&mut out);
-            if app.caps.sync_output {
-                out.push_str(insider_kitty::term::SYNC_END);
-            }
-            let backend = terminal.backend_mut();
-            backend.write_all(out.as_bytes())?;
-            backend.flush()?;
-            dirty = false;
-        }
-        for cmd in std::mem::take(&mut app.commands) {
-            // both sample at once (a speed change unless it pauses)
-            awaiting_frame |=
-                matches!(cmd, Command::Refresh) || matches!(cmd, Command::SetSpeed(s) if s != UpdateSpeed::Paused);
-            engine.send(cmd);
-        }
-        for (key, action) in std::mem::take(&mut app.process_actions) {
-            replies.push((key, action, engine.process_action(key, action)));
-        }
-        replies.retain(|(key, action, rx)| match rx.try_recv() {
-            Ok(result) => {
-                app.notice = Some(action_notice(*key, *action, &result));
-                dirty = true;
-                false
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => true,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => false,
-        });
-        if !app.out.is_empty() {
-            let backend = terminal.backend_mut();
-            backend.write_all(std::mem::take(&mut app.out).as_bytes())?;
-            backend.flush()?;
-        }
-
-        // graph clock deadline
-        let now = Instant::now();
-        next_tick = match (app.clock.is_running(), app.clock.tick_interval_ms()) {
-            (true, Some(ms)) => Some(next_tick.unwrap_or(now + Duration::from_secs_f64(ms / 1000.0))),
-            _ => None,
-        };
-        let wait = next_wait(&Waits {
-            now,
-            tick: next_tick,
-            last_frame,
-            interval: app.settings.update_speed.interval(),
-            awaiting_frame,
-            pending_replies: !replies.is_empty(),
-            animating: app.animating,
-        });
-        crossbeam_channel::select! {
-            recv(rx) -> ev => match ev {
-                Ok(ev) => {
-                    dirty |= dispatch(&mut app, &mut gfx, ev);
-                    while let Ok(ev) = rx.try_recv() {
-                        dirty |= dispatch(&mut app, &mut gfx, ev);
-                    }
-                }
-                // the input thread ends on a read error or a termination signal
-                Err(_) => break,
-            },
-            default(wait) => {}
-        }
-        if let Some(frame) = engine.try_recv() {
-            awaiting_frame = false;
-            last_frame = Some(Instant::now());
-            dirty |= app.on_frame(frame);
-        }
-        if let Some(t) = next_tick
-            && Instant::now() >= t
-        {
-            next_tick = None;
-            dirty |= app.clock.tick(clock.now_ns());
-        }
-        // a running animation redraws on its own frame period
-        dirty |= app.animating;
-        let resized = crate::term::take_resized() | std::mem::take(&mut app.resize_pending);
-        let now_size = crossterm::terminal::size()?;
-        if resized || now_size != size {
-            size = now_size;
-            if let Some(ws) = crate::term::winsize() {
-                app.caps.cell_px = ws.cell_px().or(app.caps.cell_px);
-            }
-            app.resize(size.0);
-            input.set_pixel_cell(app.caps.use_pixel_mouse().then_some(app.caps.cell_px).flatten());
-            gfx.invalidate_placements();
-            terminal.autoresize()?;
-            dirty = true;
-        }
-    }
-    let mut out = gfx.clear();
-    out.push_str(&crate::gfx::Gfx::delete_all());
-    let _ = terminal.backend_mut().write_all(out.as_bytes());
-    let _ = terminal.backend_mut().flush();
-    drop(input);
-    engine.shutdown();
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1311,66 +1122,43 @@ mod tests {
     fn idle_wait_deadlines() {
         let t0 = Instant::now();
         let ms = Duration::from_millis;
-        let base = Waits {
+        let idle = Waits {
             now: t0 + ms(100),
             tick: None,
-            last_frame: Some(t0),
-            interval: Some(ms(500)),
-            awaiting_frame: false,
-            pending_replies: false,
             animating: false,
         };
-        // next sample expected 400 ms from now
-        assert_eq!(next_wait(&base), IDLE_MAX.min(ms(400)));
+        // frames and replies wake the loop themselves: nothing pending waits for the idle cap
+        assert_eq!(next_wait(&idle), IDLE_MAX);
         // the graph tick is sooner
         assert_eq!(
             next_wait(&Waits {
                 tick: Some(t0 + ms(116)),
-                ..base
+                ..idle
             }),
             ms(16)
         );
         // a tick already due: no wait
-        assert_eq!(next_wait(&Waits { tick: Some(t0), ..base }), Duration::ZERO);
-        // paused and nothing pending: the idle cap only
-        let idle = Waits { interval: None, ..base };
-        assert_eq!(next_wait(&idle), IDLE_MAX);
-        // a late sample, an awaited frame or replies poll
+        assert_eq!(next_wait(&Waits { tick: Some(t0), ..idle }), Duration::ZERO);
+        // a far tick: capped
         assert_eq!(
             next_wait(&Waits {
-                now: t0 + ms(900),
-                ..base
-            }),
-            FRAME_POLL
-        );
-        assert_eq!(
-            next_wait(&Waits {
-                last_frame: None,
-                ..base
-            }),
-            FRAME_POLL
-        );
-        assert_eq!(
-            next_wait(&Waits {
-                awaiting_frame: true,
+                tick: Some(t0 + ms(2000)),
                 ..idle
-            }),
-            FRAME_POLL
-        );
-        assert_eq!(
-            next_wait(&Waits {
-                pending_replies: true,
-                ..idle
-            }),
-            FRAME_POLL
-        );
-        // slow speed: capped
-        assert_eq!(
-            next_wait(&Waits {
-                interval: Some(ms(2000)),
-                ..base
             }),
             IDLE_MAX
+        );
+        // animating: the frame period, unless the tick is sooner
+        let anim = Waits {
+            animating: true,
+            ..idle
+        };
+        assert_eq!(next_wait(&anim), ANIMATION_FRAME);
+        assert_eq!(
+            next_wait(&Waits {
+                tick: Some(t0 + ms(110)),
+                ..anim
+            }),
+            ms(10)
         );
     }
 
@@ -1381,10 +1169,6 @@ mod tests {
         let idle = Waits {
             now: t0,
             tick: None,
-            last_frame: Some(t0),
-            interval: None,
-            awaiting_frame: false,
-            pending_replies: false,
             animating: false,
         };
         let mut o = Odometer::new(0.0);
@@ -1422,10 +1206,6 @@ mod tests {
         let idle = Waits {
             now: t0,
             tick: None,
-            last_frame: Some(t0),
-            interval: None,
-            awaiting_frame: false,
-            pending_replies: false,
             animating: false,
         };
         let mut g = Gauges::new();
@@ -1478,7 +1258,9 @@ mod tests {
         assert!(g.is_empty() && !g.is_moving());
     }
 
+    // shared-memory uploads are unix only; the TUI never runs elsewhere
     #[test]
+    #[cfg(unix)]
     fn graphics_replies_go_to_the_image_layer() {
         use insider_kitty::Reply;
         use insider_kitty::graphics::{ImageManager, Medium};

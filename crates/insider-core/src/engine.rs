@@ -144,6 +144,9 @@ impl Clock for ManualClock {
     }
 }
 
+/// Called on the sampler thread after a frame is published or a process-action reply is sent.
+pub type WakeFn = Arc<dyn Fn() + Send + Sync>;
+
 #[derive(Clone)]
 pub struct EngineConfig {
     pub speed: UpdateSpeed,
@@ -151,6 +154,7 @@ pub struct EngineConfig {
     pub retention_ns: u64,
     pub derive: DeriveOptions,
     pub clock: Arc<dyn Clock>,
+    pub wake: Option<WakeFn>,
 }
 
 impl Default for EngineConfig {
@@ -160,6 +164,7 @@ impl Default for EngineConfig {
             retention_ns: DEFAULT_RETENTION_NS,
             derive: DeriveOptions::default(),
             clock: Arc::new(MonotonicClock::new()),
+            wake: None,
         }
     }
 }
@@ -257,6 +262,7 @@ impl Engine {
             latest: Arc::clone(&latest),
             cancel: Arc::clone(&cancel),
             generation: 0,
+            wake: config.wake,
         };
         let thread = thread::Builder::new()
             .name("insider-sampler".into())
@@ -351,6 +357,7 @@ struct Sampler {
     latest: Arc<Mutex<Option<Frame>>>,
     cancel: Arc<AtomicBool>,
     generation: u64,
+    wake: Option<WakeFn>,
 }
 
 enum Wake {
@@ -400,6 +407,7 @@ impl Sampler {
                         });
                     // the UI may have stopped waiting; that is not an error
                     let _ = reply.send(result);
+                    self.notify();
                     true
                 }
             };
@@ -518,6 +526,14 @@ impl Sampler {
             Err(TrySendError::Full(frame)) => *slot = Some(frame),
             // a closed receiver is not fatal: the engine handle may still send commands
             Err(TrySendError::Disconnected(_)) => {}
+        }
+        drop(slot);
+        self.notify();
+    }
+
+    fn notify(&self) {
+        if let Some(wake) = &self.wake {
+            wake();
         }
     }
 }
@@ -873,6 +889,48 @@ mod tests {
         while engine.frames.recv_timeout(WAIT).is_ok() {}
         let rx = engine.process_action(ProcKey { pid: 1, start_time: 1 }, ProcessAction::Resume);
         assert_eq!(rx.recv_timeout(WAIT).expect("reply"), Err(State::Unavailable));
+    }
+
+    fn waking(clock: &ManualClock) -> (EngineConfig, mpsc::Receiver<()>) {
+        let (tx, rx) = mpsc::channel();
+        let config = EngineConfig {
+            wake: Some(Arc::new(move || {
+                let _ = tx.send(());
+            })),
+            ..paused(clock)
+        };
+        (config, rx)
+    }
+
+    #[test]
+    fn wake_called_after_frame_published() {
+        let clock = ManualClock::new(1);
+        let (config, woke) = waking(&clock);
+        let engine = Engine::start(Box::new(FakeProvider::new([sample(0, 0)])), config).unwrap();
+        assert!(woke.try_recv().is_err());
+        engine.refresh();
+        woke.recv_timeout(WAIT).expect("wake");
+        // the frame is already there when the wake runs
+        assert_eq!(engine.try_recv().expect("frame").snapshot.generation, 1);
+        engine.shutdown();
+        assert!(woke.try_recv().is_err(), "one wake per frame");
+    }
+
+    #[test]
+    fn wake_called_after_action_reply() {
+        let clock = ManualClock::new(1);
+        let (config, woke) = waking(&clock);
+        let provider = FakeProvider::new([sample(0, 0)]);
+        provider.handle().push_action_result(Err(State::AccessDenied));
+        let engine = Engine::start(Box::new(provider), config).unwrap();
+        let rx = engine.process_action(ProcKey { pid: 3, start_time: 30 }, ProcessAction::Kill);
+        woke.recv_timeout(WAIT).expect("reply wake");
+        // the reply is already sent when its wake runs
+        assert_eq!(rx.try_recv(), Ok(Err(State::AccessDenied)));
+        // the refresh after the action wakes again for its frame
+        woke.recv_timeout(WAIT).expect("frame wake");
+        assert_eq!(engine.try_recv().expect("frame").snapshot.generation, 1);
+        engine.shutdown();
     }
 
     #[test]

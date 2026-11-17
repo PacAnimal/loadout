@@ -7,6 +7,7 @@ use insider_kitty::{Caps, KeyEvent, MouseEvent, MouseKind};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 
+use crate::frontend::{Effect, Overlay};
 use crate::gfx::{GraphView, Slots};
 use crate::keymap::Binding;
 use crate::settings::Settings;
@@ -76,8 +77,8 @@ pub struct EventCtx<'a> {
     pub notice: Option<String>,
     /// queued by [`EventCtx::process_action`]; the app sends them to the engine and shows the result
     pub process_actions: Vec<(ProcKey, ProcessAction)>,
-    /// raw escape output (e.g. OSC 52) the loop writes after the event
-    pub out: String,
+    /// effects (e.g. a clipboard copy) the front end carries out after the event
+    pub effects: Vec<Effect>,
 }
 
 impl<'a> EventCtx<'a> {
@@ -89,7 +90,7 @@ impl<'a> EventCtx<'a> {
             navigation: None,
             notice: None,
             process_actions: Vec::new(),
-            out: String::new(),
+            effects: Vec::new(),
         }
     }
 
@@ -126,8 +127,10 @@ pub trait Page {
     fn selected_target(&self, _settings: &crate::settings::Settings) -> Option<Target> {
         None
     }
-    /// escape sequences written after the draw (e.g. OSC 66 sized text over cells left `Skip`)
-    fn write_overlay(&self, _out: &mut String) {}
+    /// drawn by the front end after the draw (e.g. sized text over cells left `Skip`)
+    fn overlays(&self) -> Vec<Overlay> {
+        Vec::new()
+    }
     /// the last draw left an animation running (a fading glow, a counting readout): redraw soon
     fn animating(&self) -> bool {
         false

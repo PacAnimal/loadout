@@ -18,6 +18,7 @@ use insider_kitty::tty::{Tty, WinSize};
 use insider_kitty::{keyboard, mouse, signals};
 
 use crate::gfx::Gfx;
+use crate::tui::LoopEvent;
 
 static RESTORE: Mutex<String> = Mutex::new(String::new());
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -152,7 +153,8 @@ pub struct Input {
 
 impl Input {
     /// `pixel_cell`: cell size for SGR-pixel mouse conversion, `None` when pixel mouse is off.
-    pub fn start(tx: Sender<Event>, pixel_cell: Option<(u16, u16)>) -> io::Result<Self> {
+    /// Ends with [`LoopEvent::Closed`] on a read error or hang-up.
+    pub fn start(tx: Sender<LoopEvent>, pixel_cell: Option<(u16, u16)>) -> io::Result<Self> {
         let mut tty = Tty::open()?;
         let stop = Arc::new(AtomicBool::new(false));
         let cell = Arc::new(AtomicU32::new(pack(pixel_cell)));
@@ -178,10 +180,13 @@ impl Input {
                     Ok(0) if pending => parser.flush(),
                     Ok(0) => continue,
                     Ok(n) => parser.feed(&buf[..n]),
-                    Err(_) => break,
+                    Err(_) => {
+                        let _ = tx.send(LoopEvent::Closed);
+                        break;
+                    }
                 };
                 for e in events {
-                    if tx.send(e).is_err() {
+                    if tx.send(LoopEvent::Input(e)).is_err() {
                         return;
                     }
                 }

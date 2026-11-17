@@ -163,6 +163,104 @@ pub struct Slots {
     /// cell size in device px when known
     pub cell_px: Option<(u16, u16)>,
     pub items: Vec<ImageSlot>,
+    /// eased value axes; the app moves its persistent set in for a draw and back out after
+    pub scales: GraphScales,
+}
+
+/// Time constant of the value-axis ease.
+pub const SCALE_TAU_S: f64 = 0.5;
+/// An axis end within this share of the target span snaps to it.
+const SCALE_SNAP: f64 = 0.001;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Scale {
+    shown: AxisRange,
+    target: AxisRange,
+    touched: bool,
+}
+
+/// Shown value axis per graph key, chasing the target range (`throughput_range`, the memory window)
+/// with `1 - e^(-dt/τ)` on the engine clock instead of jumping when the peak changes. A graph's
+/// first draw snaps, so nothing grows in from zero.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GraphScales {
+    items: HashMap<String, Scale>,
+    last_ns: Option<u64>,
+    dt: f64,
+}
+
+impl GraphScales {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Starts a draw at engine time `now_ns`.
+    pub fn begin_frame(&mut self, now_ns: u64) {
+        self.dt = self.last_ns.map_or(0.0, |l| now_ns.saturating_sub(l) as f64 / 1e9);
+        self.last_ns = Some(now_ns);
+        for s in self.items.values_mut() {
+            s.touched = false;
+        }
+    }
+
+    /// Forgets graphs not drawn this frame; they snap when they come back.
+    pub fn end_frame(&mut self) {
+        self.items.retain(|_, s| s.touched);
+    }
+
+    /// The axis to draw for `key` this frame, given the `target` and the plot height in px
+    /// (device px for images, braille dots for the fallback). A non-finite target is drawn as is
+    /// but never tracked, so it cannot keep the app animating.
+    pub fn follow(&mut self, key: &str, target: AxisRange, plot_px: f64) -> AxisRange {
+        if !(target.min.is_finite() && target.max.is_finite()) {
+            self.items.remove(key);
+            return target;
+        }
+        let dt = self.dt;
+        let Some(s) = self.items.get_mut(key) else {
+            self.items.insert(
+                key.to_string(),
+                Scale {
+                    shown: target,
+                    target,
+                    touched: true,
+                },
+            );
+            return target;
+        };
+        let k = 1.0 - (-dt / SCALE_TAU_S).exp();
+        let span = (target.max - target.min).abs().max(f64::MIN_POSITIVE);
+        // under half a pixel of the plot is invisible, and every eased step re-rasterises
+        let half_px = if plot_px > 0.0 { span / plot_px / 2.0 } else { 0.0 };
+        let tol = (SCALE_SNAP * span).max(half_px);
+        let ease = |shown: f64, to: f64| {
+            let next = shown + (to - shown) * k;
+            if (to - next).abs() <= tol || !next.is_finite() {
+                to
+            } else {
+                next
+            }
+        };
+        s.shown = AxisRange::new(ease(s.shown.min, target.min), ease(s.shown.max, target.max));
+        s.target = target;
+        s.touched = true;
+        s.shown
+    }
+
+    /// Some axis has not reached its target yet.
+    pub fn is_moving(&self) -> bool {
+        self.items.values().any(|s| s.shown != s.target)
+    }
+
+    /// The axis drawn for `key` in the last frame.
+    pub fn shown(&self, key: &str) -> Option<AxisRange> {
+        self.items.get(key).map(|s| s.shown)
+    }
+
+    /// The target axis `key` chases.
+    pub fn target(&self, key: &str) -> Option<AxisRange> {
+        self.items.get(key).map(|s| s.target)
+    }
 }
 
 impl Slots {
@@ -171,6 +269,7 @@ impl Slots {
             images: images && cell_px.is_some(),
             cell_px,
             items: Vec::new(),
+            scales: GraphScales::default(),
         }
     }
 
@@ -323,42 +422,15 @@ fn strip_place(strip: &Strip, i: usize, steps: u32, area: Rect, cell: (u16, u16)
     (u16::try_from(col).unwrap_or(u16::MAX), place)
 }
 
-/// Owns the kitty image ids and produces the escape output after each draw.
-#[derive(Debug)]
-pub struct Gfx {
-    manager: ImageManager,
-    placed: HashMap<String, Placed>,
-    scroll: HashMap<String, Scroll>,
-    /// strip plans by (multiplier, plot px, scale bits), least recently used first
+/// Strip plans by (multiplier, plot px, scale bits), least recently used first.
+#[derive(Debug, Default)]
+pub struct StripPlans {
     plans: Vec<((u32, u32, u32), Arc<StripPlan>)>,
-    replace_all: bool,
-    theme_hash: u64,
 }
 
-impl Gfx {
-    pub fn new(manager: ImageManager) -> Self {
-        Self {
-            manager,
-            placed: HashMap::new(),
-            scroll: HashMap::new(),
-            plans: Vec::new(),
-            replace_all: false,
-            theme_hash: 0,
-        }
-    }
-
-    /// After a resize or full clear the terminal dropped placements: place everything again.
-    pub fn invalidate_placements(&mut self) {
-        self.replace_all = true;
-    }
-
-    /// Graph-clock state of an uploaded graph, for tests and diagnostics.
-    pub fn scroll(&self, key: &str) -> Option<&Scroll> {
-        self.scroll.get(key)
-    }
-
+impl StripPlans {
     /// Strip plan for a plot, built once at the longest reach any sample interval needs.
-    fn plan(&mut self, multiplier: u32, plot_px: u32, scale: f32) -> Arc<StripPlan> {
+    pub fn get(&mut self, multiplier: u32, plot_px: u32, scale: f32) -> Arc<StripPlan> {
         let key = (multiplier.clamp(4, 63), plot_px, scale.to_bits());
         if let Some(i) = self.plans.iter().position(|(k, _)| *k == key) {
             let hit = self.plans.remove(i);
@@ -373,6 +445,213 @@ impl Gfx {
         }
         self.plans.push((key, plan.clone()));
         plan
+    }
+}
+
+/// Hash of the palette; part of every slot hash, so a theme change re-rasterises.
+pub fn theme_hash(theme: &Theme) -> u64 {
+    let mut h = DefaultHasher::new();
+    format!("{:?}", theme.palette).hash(&mut h);
+    h.finish()
+}
+
+/// Device px of a cell rect.
+pub fn slot_px(area: Rect, cell: (u16, u16)) -> (u32, u32) {
+    (
+        u32::from(area.width) * u32::from(cell.0),
+        u32::from(area.height) * u32::from(cell.1),
+    )
+}
+
+/// Slots worth an image: non-empty areas.
+pub fn visible_slots(slots: &Slots) -> Vec<&ImageSlot> {
+    slots
+        .items
+        .iter()
+        .filter(|s| s.area.width > 0 && s.area.height > 0)
+        .collect()
+}
+
+/// The image of a graph still covers the graph clock: same scale and `shown` within its reach.
+pub fn scroll_covers(scroll: Option<&Scroll>, slot: &ImageSlot, scale: f32) -> bool {
+    match &slot.render {
+        Render::Graph(g) => scroll
+            .is_some_and(|sc| sc.ns_per_pixel == g.view.ns_per_pixel && sc.offset(g.view.shown_ns, scale).is_some()),
+        Render::Meter(_) => true,
+    }
+}
+
+/// Rasterises one slot at `w`×`h` device px. A graph gets its overscan and the [`Scroll`] that
+/// maps it to the graph clock; a meter is drawn at its size.
+pub fn rasterize_slot(
+    slot: &ImageSlot,
+    theme: &Theme,
+    (w, h): (u32, u32),
+    scale: f32,
+    plans: &mut StripPlans,
+) -> (RgbaImage, Option<Scroll>) {
+    match &slot.render {
+        Render::Graph(g) => {
+            let over = overscan_px(g, w, scale);
+            let plan = plans.get(g.view.multiplier, w, scale);
+            let img = rasterize_graph(g, theme, w + over, h, scale, f64::from(over) / f64::from(scale));
+            let sc = Scroll {
+                shown0: g.view.shown_ns,
+                ns_per_pixel: g.view.ns_per_pixel,
+                overscan_px: over,
+                plot_px: w,
+                reach: plan.reach.min(over),
+                placed: vec![u32::MAX; plan.strips.len()],
+                plan,
+            };
+            (img, Some(sc))
+        }
+        Render::Meter(m) => (rasterize_meter(m, theme, w, h, scale), None),
+    }
+}
+
+/// Clock steps of a graph image at the current `shown`; the reach once it ran out.
+pub fn scroll_steps(sc: &Scroll, g: &GraphData, scale: f32) -> u32 {
+    sc.offset(g.view.shown_ns, scale).unwrap_or(sc.reach)
+}
+
+/// One horizontal run of an image shown in a slot, in device px: `width` columns from source x
+/// `src_x` land at `dst_x` from the slot's left edge (full height).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Blit {
+    pub dst_x: u32,
+    pub src_x: u32,
+    pub width: u32,
+}
+
+/// The source rectangles kitty shows for a slot: one per strip of a graph (what [`Gfx::sync`]
+/// places), the whole image for a meter.
+pub fn blits(slot: &ImageSlot, img: &RgbaImage, scroll: Option<&Scroll>, scale: f32) -> Vec<Blit> {
+    match (&slot.render, scroll) {
+        (Render::Graph(g), Some(sc)) => {
+            let steps = scroll_steps(sc, g, scale);
+            sc.plan
+                .strips
+                .iter()
+                .map(|s| Blit {
+                    dst_x: s.x0,
+                    src_x: s.x0 + s.offset(steps),
+                    width: s.width(),
+                })
+                .collect()
+        }
+        _ => vec![Blit {
+            dst_x: 0,
+            src_x: 0,
+            width: img.width,
+        }],
+    }
+}
+
+#[derive(Debug)]
+struct Cached {
+    hash: u64,
+    image: RgbaImage,
+    scroll: Option<Scroll>,
+}
+
+/// One slot image ready to blit: the slot's cell rect, the raster and its source runs.
+#[derive(Clone, Copy, Debug)]
+pub struct SlotImage<'a> {
+    pub area: Rect,
+    pub image: &'a RgbaImage,
+    pub blits: &'a [Blit],
+}
+
+/// Rasterised slot images for a front end that blits pixels itself (the GUI). Same rasters, cache
+/// keys and scroll offsets as [`Gfx`], without the kitty protocol.
+#[derive(Debug, Default)]
+pub struct Rasters {
+    cache: HashMap<String, Cached>,
+    plans: StripPlans,
+    blits: Vec<(Rect, String, Vec<Blit>)>,
+}
+
+impl Rasters {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Brings the cache in line with `slots` at `cell` device px per cell.
+    pub fn sync(&mut self, slots: &Slots, theme: &Theme, cell: (u16, u16)) {
+        self.blits.clear();
+        if !slots.images {
+            self.cache.clear();
+            return;
+        }
+        let th = theme_hash(theme);
+        let scale = slots.scale();
+        let items = visible_slots(slots);
+        self.cache.retain(|k, _| items.iter().any(|s| &s.key == k));
+        for slot in items {
+            let px = slot_px(slot.area, cell);
+            let hash = slot.fingerprint(px, scale) ^ th;
+            let fresh = self
+                .cache
+                .get(&slot.key)
+                .is_some_and(|c| c.hash == hash && scroll_covers(c.scroll.as_ref(), slot, scale));
+            if !fresh {
+                let (image, scroll) = rasterize_slot(slot, theme, px, scale, &mut self.plans);
+                self.cache.insert(slot.key.clone(), Cached { hash, image, scroll });
+            }
+            if let Some(c) = self.cache.get(&slot.key) {
+                let b = blits(slot, &c.image, c.scroll.as_ref(), scale);
+                self.blits.push((slot.area, slot.key.clone(), b));
+            }
+        }
+    }
+
+    /// Images of the last [`Rasters::sync`], in slot order.
+    pub fn images(&self) -> Vec<SlotImage<'_>> {
+        self.blits
+            .iter()
+            .filter_map(|(area, key, blits)| {
+                self.cache.get(key).map(|c| SlotImage {
+                    area: *area,
+                    image: &c.image,
+                    blits,
+                })
+            })
+            .collect()
+    }
+}
+
+/// Owns the kitty image ids and produces the escape output after each draw.
+#[derive(Debug)]
+pub struct Gfx {
+    manager: ImageManager,
+    placed: HashMap<String, Placed>,
+    scroll: HashMap<String, Scroll>,
+    plans: StripPlans,
+    replace_all: bool,
+    theme_hash: u64,
+}
+
+impl Gfx {
+    pub fn new(manager: ImageManager) -> Self {
+        Self {
+            manager,
+            placed: HashMap::new(),
+            scroll: HashMap::new(),
+            plans: StripPlans::default(),
+            replace_all: false,
+            theme_hash: 0,
+        }
+    }
+
+    /// After a resize or full clear the terminal dropped placements: place everything again.
+    pub fn invalidate_placements(&mut self) {
+        self.replace_all = true;
+    }
+
+    /// Graph-clock state of an uploaded graph, for tests and diagnostics.
+    pub fn scroll(&self, key: &str) -> Option<&Scroll> {
+        self.scroll.get(key)
     }
 
     /// Escape output that brings the screen in line with `slots` and `theme`.
@@ -399,25 +678,12 @@ impl Gfx {
                 return out;
             }
         };
-        let theme_hash = {
-            let mut h = DefaultHasher::new();
-            format!("{:?}", theme.palette).hash(&mut h);
-            h.finish()
-        };
+        let theme_hash = theme_hash(theme);
         let theme_changed = theme_hash != self.theme_hash;
         self.theme_hash = theme_hash;
         let scale = slots.scale();
-        let px = |a: Rect| {
-            (
-                u32::from(a.width) * u32::from(cell.0),
-                u32::from(a.height) * u32::from(cell.1),
-            )
-        };
-        let items: Vec<&ImageSlot> = slots
-            .items
-            .iter()
-            .filter(|s| s.area.width > 0 && s.area.height > 0)
-            .collect();
+        let px = |a: Rect| slot_px(a, cell);
+        let items = visible_slots(slots);
         let next: Vec<(String, u64, Rect)> = items
             .iter()
             .map(|s| (s.key.clone(), s.fingerprint(px(s.area), scale) ^ theme_hash, s.area))
@@ -433,13 +699,7 @@ impl Gfx {
         let mut upload: HashSet<&str> = plan.upload.iter().map(String::as_str).collect();
         let mut place: HashSet<&str> = plan.place.iter().map(String::as_str).collect();
         for slot in &items {
-            let Render::Graph(g) = &slot.render else {
-                continue;
-            };
-            let covered = self.scroll.get(&slot.key).is_some_and(|sc| {
-                sc.ns_per_pixel == g.view.ns_per_pixel && sc.offset(g.view.shown_ns, scale).is_some()
-            });
-            if !covered {
+            if !scroll_covers(self.scroll.get(&slot.key), slot, scale) {
                 upload.insert(&slot.key);
             }
         }
@@ -447,25 +707,7 @@ impl Gfx {
             if !upload.contains(key.as_str()) {
                 continue;
             }
-            let (w, h) = px(*area);
-            let (img, scroll) = match &slot.render {
-                Render::Graph(g) => {
-                    let over = overscan_px(g, w, scale);
-                    let plan = self.plan(g.view.multiplier, w, scale);
-                    let img = rasterize_graph(g, theme, w + over, h, scale, f64::from(over) / f64::from(scale));
-                    let sc = Scroll {
-                        shown0: g.view.shown_ns,
-                        ns_per_pixel: g.view.ns_per_pixel,
-                        overscan_px: over,
-                        plot_px: w,
-                        reach: plan.reach.min(over),
-                        placed: vec![u32::MAX; plan.strips.len()],
-                        plan,
-                    };
-                    (img, Some(sc))
-                }
-                Render::Meter(m) => (rasterize_meter(m, theme, w, h, scale), None),
-            };
+            let (img, scroll) = rasterize_slot(slot, theme, px(*area), scale, &mut self.plans);
             let id = match self.placed.get(key) {
                 Some(p) => p.id,
                 None => self.manager.alloc(),
@@ -511,7 +753,7 @@ impl Gfx {
             let id = p.id;
             match (&slot.render, self.scroll.get_mut(key)) {
                 (Render::Graph(g), Some(sc)) => {
-                    let steps = sc.offset(g.view.shown_ns, scale).unwrap_or(sc.reach);
+                    let steps = scroll_steps(sc, g, scale);
                     for (i, strip) in sc.plan.strips.iter().enumerate() {
                         let x = strip.x0 + strip.offset(steps);
                         if !all && sc.placed[i] == x {
@@ -726,7 +968,17 @@ impl<'a> GraphWidget<'a> {
             // the label is a caption on its own row above the graph, not a box over the image
             f.render_widget(Paragraph::new(Span::styled(self.label.clone(), theme.label())), row);
         }
-        let data = self.data(history, view, slots.dip_width(area.width));
+        let mut data = self.data(history, view, slots.dip_width(area.width));
+        if let Some(target) = data.series.first().map(|s| s.range) {
+            let plot_px = match slots.cell_px.filter(|_| slots.images) {
+                Some((_, ch)) => f64::from(area.height) * f64::from(ch),
+                None => f64::from(area.height) * 4.0,
+            };
+            let shown = slots.scales.follow(&self.key, target, plot_px);
+            for s in &mut data.series {
+                s.range = shown;
+            }
+        }
         if slots.images {
             let buf = f.buffer_mut();
             for y in area.top()..area.bottom() {
@@ -929,6 +1181,124 @@ mod tests {
 
     fn placed(id: u32, hash: u64, area: Rect) -> Placed {
         Placed { id, hash, area }
+    }
+
+    /// Eases `key` from 0..1 to `to` in steps of `step_ns` for `total_ns`; returns every shown max.
+    /// Eases `key` from 0..1 to `to` on a plot `px` high; returns every shown max.
+    fn ease_on(to: f64, step_ns: u64, total_ns: u64, px: f64) -> Vec<f64> {
+        let mut s = GraphScales::new();
+        let mut now = 1_000_000_000;
+        s.begin_frame(now);
+        assert_eq!(
+            s.follow("g", AxisRange::new(0.0, 1.0), px),
+            AxisRange::new(0.0, 1.0),
+            "first draw snaps"
+        );
+        s.end_frame();
+        let mut out = Vec::new();
+        let end = now + total_ns;
+        while now < end {
+            now = (now + step_ns).min(end);
+            s.begin_frame(now);
+            out.push(s.follow("g", AxisRange::new(0.0, to), px).max);
+            s.end_frame();
+        }
+        out
+    }
+
+    /// Like [`ease_on`] on a plot so tall that only the relative snap applies.
+    fn ease(to: f64, step_ns: u64, total_ns: u64) -> Vec<f64> {
+        ease_on(to, step_ns, total_ns, 1e9)
+    }
+
+    #[test]
+    fn graph_scale_eases_toward_the_target() {
+        let shown = ease(100.0, 33_000_000, 10_000_000_000);
+        assert!(
+            shown[0] > 1.0 && shown[0] < 100.0,
+            "moves but does not jump: {}",
+            shown[0]
+        );
+        assert!(
+            shown.windows(2).all(|w| w[1] >= w[0] && w[1] <= 100.0),
+            "monotonic, never past it"
+        );
+        assert_eq!(*shown.last().unwrap(), 100.0, "converges and snaps");
+        // one second: 1 - e^(-2) of the way
+        let want = 1.0 + 99.0 * (1.0 - (-1.0 / SCALE_TAU_S).exp());
+        let one = ease(100.0, 1_000_000_000, 1_000_000_000)[0];
+        assert!((one - want).abs() < 1e-9, "{one} vs {want}");
+        // frame-rate independent: 30 frames of a 30th of a second land where one 1 s step does
+        let thirty = *ease(100.0, 1_000_000_000 / 30, 1_000_000_000).last().unwrap();
+        assert!((thirty - one).abs() < 0.01, "{thirty} vs {one}");
+        // and it shrinks the same way
+        let down = ease(0.5, 33_000_000, 10_000_000_000);
+        assert!(down.windows(2).all(|w| w[1] <= w[0]));
+        assert_eq!(*down.last().unwrap(), 0.5);
+    }
+
+    #[test]
+    fn graph_scale_snaps_first_draw_and_after_absence() {
+        let mut s = GraphScales::new();
+        s.begin_frame(0);
+        s.follow("a", AxisRange::new(0.0, 10.0), 100.0);
+        s.end_frame();
+        assert!(!s.is_moving());
+        s.begin_frame(33_000_000);
+        let a = s.follow("a", AxisRange::new(0.0, 20.0), 100.0);
+        assert!(a.max > 10.0 && a.max < 20.0 && s.is_moving());
+        s.end_frame();
+        // a graph not drawn for a frame is forgotten and snaps when it returns
+        s.begin_frame(66_000_000);
+        s.end_frame();
+        assert_eq!(s.shown("a"), None);
+        s.begin_frame(99_000_000);
+        assert_eq!(s.follow("a", AxisRange::new(0.0, 50.0), 1e9), AxisRange::new(0.0, 50.0));
+        // within 0.1 % snaps, however tall the plot
+        s.begin_frame(132_000_000);
+        assert_eq!(
+            s.follow("a", AxisRange::new(0.0, 50.04), 1e9),
+            AxisRange::new(0.0, 50.04)
+        );
+        assert!(!s.is_moving());
+    }
+
+    #[test]
+    fn graph_scale_snaps_under_half_a_pixel() {
+        let px = 100.0;
+        let shown = ease_on(2.0, 33_000_000, 10_000_000_000, px);
+        let snapped = shown.iter().position(|&v| v == 2.0).expect("snaps");
+        // the step before the snap was more than half a pixel of the 0..2 span away, the snap less
+        let half_px = 2.0 / px / 2.0;
+        assert!(snapped > 0 && 2.0 - shown[snapped - 1] > half_px, "{shown:?}");
+        let k = 1.0 - (-0.033 / SCALE_TAU_S).exp();
+        assert!((2.0 - shown[snapped - 1]) * (1.0 - k) <= half_px);
+        // far sooner than the 0.1 % snap alone, exactly when the remaining (1-k)^n falls under half a pixel
+        let relative = ease(2.0, 33_000_000, 10_000_000_000);
+        let relative_at = relative.iter().position(|&v| v == 2.0).unwrap();
+        assert!(snapped < relative_at, "{snapped} vs {relative_at}");
+        let want = (1..).find(|&n| (1.0 - k).powi(n) <= half_px).unwrap() - 1;
+        assert_eq!(snapped as i32, want);
+    }
+
+    #[test]
+    fn graph_scale_never_tracks_non_finite_targets() {
+        let mut s = GraphScales::new();
+        s.begin_frame(0);
+        s.follow("a", AxisRange::new(0.0, 10.0), 100.0);
+        s.end_frame();
+        for (i, bad) in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY].into_iter().enumerate() {
+            s.begin_frame(33_000_000 * (i as u64 + 1));
+            let r = s.follow("a", AxisRange::new(0.0, bad), 100.0);
+            assert!(r.max == bad || (r.max.is_nan() && bad.is_nan()), "drawn as given");
+            s.end_frame();
+            assert!(!s.is_moving(), "{bad} does not animate");
+            assert_eq!(s.shown("a"), None);
+        }
+        // a finite target afterwards snaps like a first draw
+        s.begin_frame(200_000_000);
+        assert_eq!(s.follow("a", AxisRange::new(0.0, 7.0), 100.0), AxisRange::new(0.0, 7.0));
+        assert!(!s.is_moving());
     }
 
     #[test]

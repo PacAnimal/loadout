@@ -21,6 +21,7 @@ use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph, Wrap};
 
+use crate::frontend::{Effect, Overlay};
 use crate::keymap::{self, Action, Binding, Chord, Context};
 use crate::page::{Ctx, EventCtx, ListNav, Page, PageEvent, Target};
 use crate::settings::{self, Settings};
@@ -474,7 +475,7 @@ impl Processes {
         }) else {
             return;
         };
-        ctx.out.push_str(&insider_kitty::term::clipboard_copy(&row));
+        ctx.effects.push(Effect::Clipboard(row));
         ctx.notice = Some("Copied process row".into());
     }
 
@@ -1101,17 +1102,16 @@ impl Page for Processes {
         self.animating
     }
 
-    fn write_overlay(&self, out: &mut String) {
-        for l in &self.links {
-            out.push_str(&format!("\x1b[{};{}H\x1b[0m", l.y + 1, l.x + 1));
-            if let Some(Color::Rgb(r, g, b)) = l.style.fg {
-                out.push_str(&format!("\x1b[38;2;{r};{g};{b}m"));
-            }
-            if let Some(Color::Rgb(r, g, b)) = l.style.bg {
-                out.push_str(&format!("\x1b[48;2;{r};{g};{b}m"));
-            }
-            out.push_str(&insider_kitty::term::hyperlink(&l.url, None, &l.text));
-            out.push_str("\x1b[0m");
-        }
+    fn overlays(&self) -> Vec<Overlay> {
+        self.links
+            .iter()
+            .map(|l| Overlay::Link {
+                col: l.x,
+                row: l.y,
+                text: l.text.clone(),
+                url: l.url.clone(),
+                style: l.style,
+            })
+            .collect()
     }
 }

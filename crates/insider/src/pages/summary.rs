@@ -14,6 +14,7 @@ use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
 
+use crate::frontend::Overlay;
 use crate::gfx::{GraphView, GraphWidget, MeterWidget, RangeKind};
 use crate::keymap::{Action, Binding, Chord, Context};
 use crate::odometer::Profile;
@@ -65,15 +66,15 @@ impl Focus {
     }
 }
 
-/// OSC 66 readout written after the draw over cells left to the terminal.
+/// Sized readout overlaid after the draw over cells left to the terminal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SizedReadout {
     col: u16,
     row: u16,
     scale: u8,
     text: String,
-    /// colours from [`Theme::bold_sgr`]
-    sgr: String,
+    /// from [`Theme::bold_on_base`]
+    style: Style,
 }
 
 #[derive(Debug, Default)]
@@ -244,7 +245,7 @@ impl Summary {
                         row: area.y,
                         scale: rh as u8,
                         text,
-                        sgr: t.bold_sgr(t.palette.title_top),
+                        style: t.bold_on_base(t.palette.title_top),
                     });
                 } else {
                     let lit = t.highlight().fg.unwrap_or(Color::Reset);
@@ -683,14 +684,17 @@ impl Page for Summary {
         self.animating
     }
 
-    fn write_overlay(&self, out: &mut String) {
-        use insider_kitty::term::{TextSize, sized_text};
-        let Some(r) = &self.readout else {
-            return;
-        };
-        out.push_str(&format!("\x1b[{};{}H{}", r.row + 1, r.col + 1, r.sgr));
-        out.push_str(&sized_text(&TextSize::scaled(r.scale), &r.text));
-        out.push_str("\x1b[0m");
+    fn overlays(&self) -> Vec<Overlay> {
+        self.readout
+            .iter()
+            .map(|r| Overlay::Text {
+                col: r.col,
+                row: r.row,
+                scale: r.scale,
+                text: r.text.clone(),
+                style: r.style,
+            })
+            .collect()
     }
 }
 
@@ -890,13 +894,9 @@ pub fn block_lines(text: &str, half: bool, lit: Color, ghost: Color, bg: Color) 
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-    use std::time::Duration;
-
     use insider_core::arith::NS_PER_SEC;
-    use insider_core::engine::ManualClock;
     use insider_core::raw::{CpuStatic, CpuTime, CpuTimes, Memory, NetIfRecord, ProcStatus, ProcessRecord, SystemInfo};
-    use insider_core::{Engine, EngineConfig, FakeProvider, History, RawSample, UpdateSpeed, Value};
+    use insider_core::{History, RawSample, Value};
     use insider_kitty::{Caps, Event, KeyEvent, Modifiers, MouseEvent};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -973,26 +973,7 @@ mod tests {
 
     /// one engine frame (with the history at that point) per sample after the first, one second apart
     fn frames(samples: Vec<RawSample>) -> Vec<(EngineFrame, History)> {
-        let clock = ManualClock::new(NS_PER_SEC);
-        let config = EngineConfig {
-            speed: UpdateSpeed::Paused,
-            clock: Arc::new(clock.clone()),
-            ..EngineConfig::default()
-        };
-        let n = samples.len();
-        let engine = Engine::start(Box::new(FakeProvider::new(samples)), config).unwrap();
-        let wait = Duration::from_secs(10);
-        engine.refresh();
-        engine.recv_timeout(wait).expect("frame 1");
-        let mut out = Vec::new();
-        for _ in 1..n {
-            clock.advance(NS_PER_SEC);
-            engine.refresh();
-            let f = engine.recv_timeout(wait).expect("frame");
-            out.push((f, engine.history().read().clone()));
-        }
-        engine.shutdown();
-        out
+        crate::testkit::frames(samples, NS_PER_SEC, NS_PER_SEC)
     }
 
     /// CPU 42 % and nothing received, then CPU 90 % and 1 MiB/s received
@@ -1430,20 +1411,21 @@ mod tests {
             ..Caps::default()
         };
         let (p, _, t) = page_with_frame(120, 40, &caps);
-        let mut out = String::new();
-        p.write_overlay(&mut out);
-        assert!(out.contains("\x1b]66;s=5; 42%"), "{out:?}");
+        let text = |o: &[Overlay]| match o {
+            [Overlay::Text { scale, text, style, .. }] => (*scale, text.clone(), *style),
+            other => panic!("{other:?}"),
+        };
+        let (scale, readout, style) = text(&p.overlays());
+        assert!(scale == 5 && readout.starts_with(" 42%"), "{scale} {readout:?}");
         assert!(!screen(&t).contains('█'));
         // default bg on the translucent path, the explicit panel bg without osc 11
-        assert!(!out.contains(";48;2;"), "{out:?}");
+        assert_eq!(style.bg, None);
         let (p, _, _) = page_with_theme(120, 40, &caps, &Theme::default().with_explicit_bg(true));
-        let mut out = String::new();
-        p.write_overlay(&mut out);
-        assert!(out.contains(";48;2;28;8;3m\x1b]66;s=5; 42%"), "{out:?}");
+        let (scale, readout, style) = text(&p.overlays());
+        assert!(scale == 5 && readout.starts_with(" 42%"), "{scale} {readout:?}");
+        assert_eq!(style.bg, Some(Color::Rgb(28, 8, 3)));
         let (p, _, _) = page_with_frame(120, 40, &Caps::default());
-        let mut out = String::new();
-        p.write_overlay(&mut out);
-        assert!(out.is_empty());
+        assert!(p.overlays().is_empty());
     }
 
     #[test]

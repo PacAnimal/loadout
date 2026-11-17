@@ -1,12 +1,5 @@
-use std::sync::Arc;
-use std::time::Duration;
-
-use insider_core::engine::ManualClock;
-use insider_core::raw::{
-    CpuCaches, CpuClock, CpuStatic, CpuTime, CpuTimes, DiskKind, DiskRecord, Memory, NetIfRecord, NetKind, SystemInfo,
-    VolumeRecord,
-};
-use insider_core::{Engine, EngineConfig, FakeProvider, Frame as EngineFrame, History, RawSample, UpdateSpeed, Value};
+use insider_core::raw::NetKind;
+use insider_core::{Frame as EngineFrame, History, RawSample, Value};
 use insider_kitty::{Caps, KeyEvent, Modifiers, MouseButton};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -14,100 +7,10 @@ use ratatui::backend::TestBackend;
 use super::*;
 use crate::gfx::Slots;
 use crate::keymap::{self, Action};
-
-const SEC: u64 = 1_000_000_000;
-
-fn disk(id: &str, read: u64, busy: u64) -> DiskRecord {
-    DiskRecord {
-        id: id.into(),
-        model: Value::ok(format!("APPLE SSD {id}")),
-        capacity: Value::ok(500 << 30),
-        kind: Value::ok(DiskKind::Ssd),
-        system: Value::ok(id == "disk0"),
-        read_bytes: Value::ok(read),
-        write_bytes: Value::ok(read / 2),
-        reads: Value::ok(read / 4096),
-        writes: Value::ok(read / 8192),
-        read_time_ns: Value::ok(read),
-        write_time_ns: Value::ok(read),
-        busy_time_ns: Value::ok(busy),
-        ..DiskRecord::default()
-    }
-}
-
-fn iface(name: &str, kind: NetKind, rx: u64) -> NetIfRecord {
-    NetIfRecord {
-        name: name.into(),
-        display_name: Value::ok(format!("{name} adapter")),
-        kind: Value::ok(kind),
-        up: Value::ok(true),
-        mac: Value::ok("aa:bb:cc:dd:ee:ff".into()),
-        ipv4: Value::ok(vec!["192.168.1.20".into()]),
-        ipv6: Value::ok(vec!["fe80::1".into()]),
-        link_speed_bps: Value::ok(1_000_000_000),
-        rx_bytes: Value::ok(rx),
-        tx_bytes: Value::ok(rx / 3),
-        ..NetIfRecord::default()
-    }
-}
+use crate::testkit::{self, SEC};
 
 fn sample(k: u64, disks: &[&str], nets: &[(&str, NetKind)]) -> RawSample {
-    let cpu = |i: u64| {
-        Value::ok(CpuTime {
-            busy: k * (20 + 10 * i),
-            kernel: k * 5,
-            total: k * 100,
-        })
-    };
-    RawSample {
-        cpu_times: Value::ok(CpuTimes {
-            per_cpu: (0..4).map(cpu).collect(),
-            aggregate: Value::not_supported(),
-        }),
-        cpu_static: Value::ok(CpuStatic {
-            logical_count: Value::ok(4),
-            physical_count: Value::ok(4),
-            class_hint: vec![Value::ok(2), Value::ok(2), Value::ok(1), Value::ok(1)],
-            model: Value::ok("Test CPU M9".into()),
-            caches: CpuCaches {
-                l1i: Value::ok(128 << 10),
-                l1d: Value::ok(64 << 10),
-                l2: Value::ok(16 << 20),
-                ..CpuCaches::default()
-            },
-            ..CpuStatic::default()
-        }),
-        cpu_clock: Value::ok(CpuClock {
-            current_hz: Value::ok(3_200_000_000),
-            ..CpuClock::default()
-        }),
-        memory: Value::ok(Memory {
-            total: Value::ok(16 << 30),
-            available: Value::ok(6 << 30),
-            app: Value::ok(7 << 30),
-            cached: Value::ok(3 << 30),
-            compressed: Value::ok(1 << 30),
-            wired: Value::ok(2 << 30),
-            swap_used: Value::ok(1 << 29),
-            swap_total: Value::ok(2 << 30),
-            kernel_level: Value::ok(0),
-            ..Memory::default()
-        }),
-        disks: Value::ok(disks.iter().map(|d| disk(d, (k * 50) << 20, k * 300_000_000)).collect()),
-        volumes: Value::ok(vec![VolumeRecord {
-            id: "vol0".into(),
-            disk_id: Value::ok("disk0".into()),
-            capacity: Value::ok(490 << 30),
-            boot: true,
-            ..VolumeRecord::default()
-        }]),
-        net_ifs: Value::ok(nets.iter().map(|(n, kind)| iface(n, *kind, k * (3 << 20))).collect()),
-        system: Value::ok(SystemInfo {
-            uptime_s: Value::ok(93_784),
-            ..SystemInfo::default()
-        }),
-        ..RawSample::default()
-    }
+    testkit::device_sample(k, disks, nets)
 }
 
 struct World {
@@ -117,22 +20,9 @@ struct World {
 
 /// Two engine ticks from a FakeProvider, 1 s apart, so rates exist.
 fn world(disks: &[&str], nets: &[(&str, NetKind)]) -> World {
-    let clock = ManualClock::new(10 * SEC);
-    let provider = FakeProvider::new([sample(1, disks, nets), sample(2, disks, nets)]);
-    let config = EngineConfig {
-        speed: UpdateSpeed::Paused,
-        clock: Arc::new(clock.clone()),
-        ..EngineConfig::default()
-    };
-    let engine = Engine::start(Box::new(provider), config).unwrap();
-    let wait = Duration::from_secs(10);
-    engine.refresh();
-    engine.recv_timeout(wait).expect("frame 1");
-    clock.advance(SEC);
-    engine.refresh();
-    let frame = engine.recv_timeout(wait).expect("frame 2");
-    let history = engine.history().read().clone();
-    engine.shutdown();
+    let (frame, history) = testkit::frames(vec![sample(1, disks, nets), sample(2, disks, nets)], 10 * SEC, SEC)
+        .pop()
+        .unwrap();
     World { frame, history }
 }
 
@@ -594,4 +484,71 @@ fn composition_cells_sum() {
     assert_eq!(split_cells(&[1, 1, 2], 8), vec![2, 2, 4]);
     assert_eq!(split_cells(&[1, 1, 1], 10).iter().sum::<u16>(), 10);
     assert_eq!(split_cells(&[0, 0], 5), vec![0, 0]);
+}
+
+#[test]
+fn throughput_graph_rescales_smoothly_then_settles() {
+    // idle, then a 64 MiB/s receive spike: the network graph's axis eases up instead of jumping
+    let nets = [("en0", NetKind::Wifi)];
+    let spike = |k: u64| {
+        let mut s = sample(k, &[], &nets);
+        for f in &mut s.net_ifs.value {
+            let rx = if k < 3 { 0 } else { 64 << 20 };
+            f.rx_bytes = Value::ok(rx);
+            f.tx_bytes = Value::ok(0);
+        }
+        s
+    };
+    let mut frames = testkit::frames((1..=3).map(spike).collect(), 10 * SEC, SEC).into_iter();
+    let (fr1, hist1) = frames.next().unwrap();
+    let (fr2, hist2) = frames.next().unwrap();
+    let key = "performance.network.";
+    let settings = Settings {
+        performance_selected_device_kind: "network".into(),
+        ..Settings::default()
+    };
+    let mut app = crate::app::App::new(settings, Caps::default(), Some("performance"));
+    let draw = |app: &mut crate::app::App, hist: &History| {
+        let mut t = Terminal::new(TestBackend::new(160, 48)).unwrap();
+        t.draw(|f| app.draw(f, hist)).unwrap();
+    };
+    let ts1 = fr1.snapshot.timestamp_ns;
+    app.on_frame(fr1);
+    app.now_ns = ts1;
+    draw(&mut app, &hist1);
+    let before = app.scales.shown(key).expect("network graph drawn");
+    assert_eq!(Some(before), app.scales.target(key), "first draw snaps");
+    let ts2 = fr2.snapshot.timestamp_ns;
+    app.on_frame(fr2);
+    app.now_ns = ts2;
+    draw(&mut app, &hist2);
+    let target = app.scales.target(key).unwrap();
+    assert!(
+        target.max > before.max * 2.0,
+        "the spike raises the target: {before:?} → {target:?}"
+    );
+    let ms = 1_000_000;
+    let mut prev = app.scales.shown(key).unwrap().max;
+    let mut moving = 0;
+    for i in 1..=300 {
+        app.now_ns = ts2 + i * 33 * ms;
+        draw(&mut app, &hist2);
+        let shown = app.scales.shown(key).unwrap().max;
+        assert!(
+            shown >= prev && shown <= target.max,
+            "frame {i}: {prev} → {shown} (target {})",
+            target.max
+        );
+        if shown < target.max {
+            moving += 1;
+            assert!(app.animating, "frame {i}: easing keeps the app animating");
+        }
+        prev = shown;
+        if !app.animating {
+            break;
+        }
+    }
+    assert!(moving > 3, "eased over several frames, not one jump ({moving})");
+    assert!(!app.animating, "settles");
+    assert_eq!(app.scales.shown(key), Some(target));
 }

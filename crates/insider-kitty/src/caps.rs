@@ -4,9 +4,13 @@ use crate::graphics;
 use crate::input::{Event, Parser, Reply};
 use crate::keyboard;
 use crate::term::{self, PointerShape};
+#[cfg(unix)]
 use crate::tty::Tty;
+#[cfg(unix)]
 use std::io;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
 /// Default total time to wait for replies.
 pub const DETECT_TIMEOUT: Duration = Duration::from_millis(200);
@@ -102,6 +106,26 @@ impl Env {
     }
 }
 
+/// Terminal size from `TIOCGWINSZ`; pixel fields are 0 when the terminal does not report them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WinSize {
+    pub cols: u16,
+    pub rows: u16,
+    pub px_width: u16,
+    pub px_height: u16,
+}
+
+impl WinSize {
+    /// Cell size in pixels, if the terminal reports pixel dimensions.
+    pub fn cell_px(&self) -> Option<(u16, u16)> {
+        if self.cols == 0 || self.rows == 0 {
+            return None;
+        }
+        let (w, h) = (self.px_width / self.cols, self.px_height / self.rows);
+        (w > 0 && h > 0).then_some((w, h))
+    }
+}
+
 impl Caps {
     /// Interprets replies to [`queries`] (in arrival order) together with env hints.
     pub fn from_replies(replies: &[Reply], env: &Env) -> Self {
@@ -173,7 +197,7 @@ impl Caps {
     }
 
     /// Fills `cell_px` / `window_px` from `TIOCGWINSZ` when the replies did not provide them.
-    pub fn apply_winsize(&mut self, ws: crate::tty::WinSize) {
+    pub fn apply_winsize(&mut self, ws: WinSize) {
         if self.cell_px.is_none() {
             self.cell_px = ws.cell_px();
         }
@@ -221,12 +245,14 @@ pub struct Detected {
 }
 
 /// Queries the terminal on `/dev/tty`. Call with raw mode on, inside the alternate screen.
+#[cfg(unix)]
 pub fn detect(timeout: Duration) -> io::Result<Detected> {
     let mut tty = Tty::open()?;
     detect_on(&mut tty, timeout, &Env::from_process())
 }
 
 /// Like [`detect`] on an already opened tty.
+#[cfg(unix)]
 pub fn detect_on(tty: &mut Tty, timeout: Duration, env: &Env) -> io::Result<Detected> {
     let shm = graphics::SharedMemory::create(&[0, 0, 0]).ok();
     let result = exchange(tty, timeout, &queries(shm.as_ref().map(|s| s.name())));
@@ -246,8 +272,10 @@ pub fn detect_on(tty: &mut Tty, timeout: Duration, env: &Env) -> io::Result<Dete
     Ok(Detected { caps, events, parser })
 }
 
+#[cfg(unix)]
 type Exchange = (Vec<Reply>, Vec<Event>, Parser);
 
+#[cfg(unix)]
 fn exchange(tty: &mut Tty, timeout: Duration, queries: &str) -> io::Result<Exchange> {
     tty.write_all(queries.as_bytes())?;
     let deadline = Instant::now() + timeout;
@@ -477,9 +505,28 @@ mod tests {
     }
 
     #[test]
+    fn cell_px_from_winsize() {
+        let ws = WinSize {
+            cols: 100,
+            rows: 50,
+            px_width: 1000,
+            px_height: 1100,
+        };
+        assert_eq!(ws.cell_px(), Some((10, 22)));
+        assert_eq!(WinSize::default().cell_px(), None);
+        let tiny = WinSize {
+            cols: 100,
+            rows: 50,
+            px_width: 50,
+            px_height: 1100,
+        };
+        assert_eq!(tiny.cell_px(), None);
+    }
+
+    #[test]
     fn winsize_fallback() {
         let mut c = Caps::default();
-        c.apply_winsize(crate::tty::WinSize {
+        c.apply_winsize(WinSize {
             cols: 100,
             rows: 50,
             px_width: 1000,
@@ -526,6 +573,7 @@ mod tests {
 
     /// Runs detection against a scripted terminal on the master side of a pty. The peer reads the whole
     /// query batch (up to the DA1 sentinel) before answering; the timeout only bounds a hang.
+    #[cfg(unix)]
     fn detect_with(reply: &'static [u8]) -> Detected {
         use std::io::{Read, Write};
         let (master, slave) = crate::tty::pty::open_pair().unwrap();
@@ -552,6 +600,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn pty_detection_kitty() {
         // 'q' is user input typed while the replies arrive
         let replies: &[u8] = b"\x1b[10;3R\x1b[10;3R\x1b[?0u\x1b_Gi=31;OK\x1b\\\x1b_Gi=32;OK\x1b\\\x1b[6;20;10t\x1b[4;480;800tq\x1b[?2026;2$y\x1b[?1016;2$y\x1b]22;1\x1b\\\x1bP>|kitty(0.42.0)\x1b\\\x1b[?62;22c";
@@ -572,6 +621,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn pty_detection_da1_only() {
         let d = detect_with(b"\x1b[?1;2c");
         assert_eq!(
@@ -587,6 +637,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn pty_silent_terminal_gives_no_answer() {
         let (master, slave) = crate::tty::pty::open_pair().unwrap();
         let mut tty = Tty::from_file(slave);

@@ -50,15 +50,15 @@ impl Theme {
         self.explicit_bg.then(|| self.bg_rgb())
     }
 
-    /// raw sgr for bold `fg` text on the base background, for escapes written outside ratatui
-    pub fn bold_sgr(&self, fg: Rgba) -> String {
+    /// bold `fg` text on the base background, for overlays drawn outside ratatui; no bg when the
+    /// base is the terminal default
+    pub fn bold_on_base(&self, fg: Rgba) -> Style {
         let [r, g, b, _] = fg.to_rgba8();
-        let mut s = format!("\x1b[0;1;38;2;{r};{g};{b}");
-        if let Some([r, g, b]) = self.bg_explicit() {
-            s.push_str(&format!(";48;2;{r};{g};{b}"));
+        let s = Style::new().fg(Color::Rgb(r, g, b)).add_modifier(Modifier::BOLD);
+        match self.bg_explicit() {
+            Some([r, g, b]) => s.bg(Color::Rgb(r, g, b)),
+            None => s,
         }
-        s.push('m');
-        s
     }
 
     /// the panel colour the terminal default background is set to
@@ -178,11 +178,12 @@ mod tests {
         assert_eq!(t.selection().bg, Theme::default().selection().bg);
         assert_eq!(t.bg_explicit(), Some([0x1c, 0x08, 0x03]));
         let fg = t.palette.title_top;
-        assert_eq!(t.bold_sgr(fg), "\x1b[0;1;38;2;255;224;184;48;2;28;8;3m");
+        let bold = Style::new().fg(Color::Rgb(255, 224, 184)).add_modifier(Modifier::BOLD);
+        assert_eq!(t.bold_on_base(fg), bold.bg(Color::Rgb(28, 8, 3)));
         let t = t.with_explicit_bg(false);
         assert_eq!(t.bg(), Color::Reset);
         assert_eq!(t.bg_explicit(), None);
-        assert_eq!(t.bold_sgr(fg), "\x1b[0;1;38;2;255;224;184m");
+        assert_eq!(t.bold_on_base(fg), bold);
     }
 
     #[test]

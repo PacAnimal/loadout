@@ -3,6 +3,7 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::ffi::CString;
 use std::fmt::Write as _;
 use std::io;
@@ -206,8 +207,7 @@ pub fn delete(d: Delete) -> String {
 }
 
 fn unique_suffix() -> String {
-    // SAFETY: getpid has no preconditions.
-    let pid = unsafe { libc::getpid() };
+    let pid = std::process::id();
     format!("{pid}-{}", SEQ.fetch_add(1, Ordering::Relaxed))
 }
 
@@ -226,6 +226,12 @@ impl SharedMemory {
         Self::create_named(&name, data)
     }
 
+    #[cfg(not(unix))]
+    pub fn create_named(_name: &str, _data: &[u8]) -> io::Result<Self> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+
+    #[cfg(unix)]
     pub fn create_named(name: &str, data: &[u8]) -> io::Result<Self> {
         let cname = CString::new(name).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         let flags = libc::O_CREAT | libc::O_EXCL | libc::O_RDWR;
@@ -273,6 +279,7 @@ impl SharedMemory {
 }
 
 /// Unlinks a shared-memory name; a missing object (already taken by the terminal) is fine.
+#[cfg(unix)]
 fn unlink_name(name: &str) {
     if let Ok(c) = CString::new(name) {
         // SAFETY: c is a valid nul-terminated string.
@@ -280,6 +287,10 @@ fn unlink_name(name: &str) {
     }
 }
 
+#[cfg(not(unix))]
+fn unlink_name(_name: &str) {}
+
+#[cfg(unix)]
 fn write_fd(fd: libc::c_int, data: &[u8]) -> io::Result<()> {
     let len = data.len().max(1);
     // SAFETY: fd is an open shm descriptor.
@@ -604,6 +615,7 @@ mod tests {
         assert_eq!(shm_probe(32, "/x"), "\x1b_Gi=32,s=1,v=1,a=q,t=s,f=24;L3g=\x1b\\");
     }
 
+    #[cfg(unix)]
     fn shm_exists(name: &str) -> bool {
         let c = CString::new(name).unwrap();
         // SAFETY: c is a valid nul-terminated string; the fd is closed right away.
@@ -620,6 +632,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn manager_shm_unlinks_rejected_and_leftover_objects() {
         let mut m = ImageManager::new(Medium::SharedMemory);
         let id = m.alloc();

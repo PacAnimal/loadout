@@ -5,7 +5,8 @@ use insider_core::raw::ProcessAction;
 use insider_core::value::State;
 
 use super::processes::read_start_time;
-use crate::unix::{action_error, errno, identity, nice_for, signal_for};
+use crate::identity::identity;
+use crate::unix::{action_error, errno, nice_for, signal_for};
 
 /// Signal range accepted for `Signal(n)`.
 const SIGNAL_RANGE: std::ops::RangeInclusive<i32> = 1..=64;
