@@ -447,8 +447,18 @@ fn device_rect(r: PlotRect, scale: f32, width: u32, height: u32) -> Option<IntRe
     IntRect::from_ltrb(x0 as i32, y0 as i32, x1 as i32, y1 as i32)
 }
 
-// mask covering the plot rect in device px.
+// mask covering the plot rect in device px. `None`
+// also when it covers the whole image (a scrolled graph's plot fills its raster): such a mask clips
+// nothing and only makes every masked stroke about twice as slow
 fn plot_mask(width: u32, height: u32, plot: PlotRect, scale: f32) -> Option<Mask> {
+    let s = f64::from(scale);
+    let covers = plot.x * s <= 0.0
+        && plot.y * s <= 0.0
+        && (plot.x + plot.w) * s >= f64::from(width)
+        && (plot.y + plot.h) * s >= f64::from(height);
+    if covers {
+        return None;
+    }
     let mut mask = Mask::new(width, height)?;
     let r = tiny_skia::Rect::from_xywh(plot.x as f32, plot.y as f32, plot.w as f32, plot.h as f32)?;
     mask.fill_path(
@@ -1312,6 +1322,59 @@ mod tests {
         spec.overscan = 20.0;
         spec.series = vec![SeriesSpec::new(points, AxisRange::PERCENT)];
         spec
+    }
+
+    #[test]
+    fn a_plot_filling_the_image_needs_no_mask() {
+        // a scrolled graph's plot covers its whole raster: no mask, and the pixels a full mask gives
+        let (points, shown) = big_graph_points();
+        let spec = big_spec(&points, shown);
+        let (w, h) = (300u32, 120u32);
+        let whole = PlotRect::new(0.0, 0.0, 300.0, 120.0);
+        assert!(plot_mask(w, h, whole, 1.0).is_none());
+        assert!(plot_mask(w, h, PlotRect::new(0.0, 0.0, 600.0, 240.0), 0.5).is_none());
+        // a fractional edge short of the image keeps the mask
+        assert!(plot_mask(w, h, PlotRect::new(0.0, 0.0, 199.9, 80.0), 1.5).is_some());
+        let inset = plot_mask(w, h, PlotRect::new(4.0, 0.0, 296.0, 120.0), 1.0).expect("a plot inside the image");
+        assert!(inset.data().contains(&0));
+        let geo = GraphGeometry {
+            plot: whole,
+            ..spec.geometry(w, h, 1.0)
+        };
+        let path = to_skia_path(&build_series_path(&points, AxisRange::PERCENT, &geo).cmds).unwrap();
+        let full = {
+            let mut m = Mask::new(w, h).unwrap();
+            m.data_mut().fill(255);
+            m
+        };
+        let stroke = Stroke {
+            width: 1.0,
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Stroke::default()
+        };
+        let c = Palette::phosphor().series[0];
+        let draw = |mask: Option<&Mask>| {
+            let mut pm = Pixmap::new(w, h).unwrap();
+            pm.stroke_path(
+                &path,
+                &paint(c, BlendMode::SourceOver),
+                &stroke,
+                Transform::identity(),
+                mask,
+            );
+            pm
+        };
+        // tiny-skia's masked pipeline rounds edge coverage a little differently: a few levels at most
+        let (a, b) = (draw(None), draw(Some(&full)));
+        let worst = a
+            .data()
+            .iter()
+            .zip(b.data())
+            .map(|(p, q)| p.abs_diff(*q))
+            .max()
+            .unwrap();
+        assert!(worst <= 4, "worst channel difference {worst}");
     }
 
     #[test]
