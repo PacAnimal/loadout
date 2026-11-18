@@ -24,9 +24,10 @@ set -euo pipefail
 
 DESKTOP_ARG="${1:-sway}"
 [ "$DESKTOP_ARG" = sway ] || { echo "usage: $0 sway (parity needs sway's compositing and IPC)" >&2; exit 2; }
-# room for the 100x32 grid at scale 2: 1200x800 logical px
+# room at scale 2 for the GUI's own first size (1280x800 logical): a window wider than its output is clamped
+# by sway and goes on asking for that size, so it never holds still at kitty's
 # shellcheck disable=SC2034 # read by desktop_start in lib.sh
-SCREEN_W=2400 SCREEN_H=1600
+SCREEN_W=2800 SCREEN_H=1800
 e2e_init sway "kitty/gui parity"
 trap e2e_cleanup EXIT
 
