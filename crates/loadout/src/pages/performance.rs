@@ -543,7 +543,7 @@ fn hint<'a>(t: &Theme, key: &str, text: String) -> Vec<Span<'a>> {
 impl Performance {
     fn view(&self, ctx: &Ctx) -> GraphView {
         GraphView {
-            dashed_secondary: self.kernel || ctx.view.dashed_secondary,
+            filled_secondary: self.kernel,
             ..ctx.view
         }
     }

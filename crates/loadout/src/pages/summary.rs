@@ -267,9 +267,9 @@ impl Summary {
         let graph_y = inner.y + side.height;
         let graph_h = inner.bottom().saturating_sub(graph_y);
         if graph_h >= 2 {
-            // utilisation solid, kernel time drawn as the secondary (broken) line
+            // utilisation the line, kernel time the secondary series filled below its own line
             let view = GraphView {
-                dashed_secondary: true,
+                filled_secondary: true,
                 ..ctx.view
             };
             // unlabelled: the card is titled CPU, and the row goes to the graph
@@ -1095,6 +1095,26 @@ mod tests {
         }
         // full-height digits at this size: 5 rows of block pixels
         assert!(s.lines().filter(|l| l.contains('█')).count() >= 5, "{s}");
+    }
+
+    #[test]
+    fn kernel_time_is_filled_below_its_line() {
+        let (mut app, hist) = app_with_frame();
+        app_render(&mut app, &hist, 200, 60);
+        let slot = app
+            .slots
+            .items
+            .iter()
+            .find(|s| s.key == "summary.cpu.graph")
+            .expect("the CPU graph");
+        let crate::gfx::Render::Graph(g) = &slot.render else {
+            panic!("a graph")
+        };
+        assert_eq!(
+            (g.series[0].filled, g.series[1].filled),
+            (false, true),
+            "utilisation a line, kernel filled"
+        );
     }
 
     #[test]

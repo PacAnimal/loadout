@@ -169,7 +169,6 @@ pub struct Settings {
     pub graph_scroll: GraphScroll,
     pub visual_bloom_level: u32,
     pub color_keyed_graphs: bool,
-    pub dashed_summary_graph_lines: bool,
     pub highlight_process_updates: bool,
     pub show_self_in_reports: bool,
     pub per_core_cpu_statistics: bool,
@@ -210,7 +209,6 @@ impl Default for Settings {
             graph_scroll: GraphScroll::Efficient,
             visual_bloom_level: 7,
             color_keyed_graphs: false,
-            dashed_summary_graph_lines: false,
             highlight_process_updates: true,
             show_self_in_reports: false,
             per_core_cpu_statistics: false,
@@ -257,6 +255,7 @@ const KNOWN_KEYS: [&str; 33] = [
     "visualBloomLevel",
     "visualBloom",
     "colorKeyedGraphs",
+    // retired: no dashed graph lines; known, so an old file's value is dropped on save
     "dashedSummaryGraphLines",
     "highlightProcessUpdates",
     "showSelfInReports",
@@ -408,7 +407,6 @@ impl Settings {
             Some(None) => r.type_error("windowOpacity", "a number"),
         }
         r.bool("colorKeyedGraphs", &mut s.color_keyed_graphs);
-        r.bool("dashedSummaryGraphLines", &mut s.dashed_summary_graph_lines);
         r.bool("highlightProcessUpdates", &mut s.highlight_process_updates);
         r.bool("showSelfInReports", &mut s.show_self_in_reports);
         r.bool("perCoreCpuStatistics", &mut s.per_core_cpu_statistics);
@@ -553,7 +551,6 @@ impl Settings {
         put("visualBloomLevel", self.visual_bloom_level.into());
         put("visualBloom", (self.visual_bloom_level > 1).into());
         put("colorKeyedGraphs", self.color_keyed_graphs.into());
-        put("dashedSummaryGraphLines", self.dashed_summary_graph_lines.into());
         put("highlightProcessUpdates", self.highlight_process_updates.into());
         put("showSelfInReports", self.show_self_in_reports.into());
         put("perCoreCpuStatistics", self.per_core_cpu_statistics.into());
@@ -625,7 +622,6 @@ pub enum Item {
     TemperatureUnit,
     NetworkThroughputUnit,
     ColorKeyedGraphs,
-    DashedSummaryGraphLines,
     SmoothGraphCurves,
     CompressedGraphTime,
     GraphHistoryMultiplier,
@@ -659,7 +655,6 @@ pub const GROUPS: [(&str, &[Item]); 4] = [
         "Graphs",
         &[
             Item::ColorKeyedGraphs,
-            Item::DashedSummaryGraphLines,
             Item::SmoothGraphCurves,
             Item::CompressedGraphTime,
             Item::GraphHistoryMultiplier,
@@ -726,7 +721,6 @@ impl Item {
             Item::TemperatureUnit => "Temperature unit",
             Item::NetworkThroughputUnit => "Network throughput unit",
             Item::ColorKeyedGraphs => "Color keyed graphs",
-            Item::DashedSummaryGraphLines => "Dashed lines on summary graphs",
             Item::SmoothGraphCurves => "Smooth graph curves",
             Item::CompressedGraphTime => "Compress older history",
             Item::GraphHistoryMultiplier => "History multiplier",
@@ -761,7 +755,6 @@ impl Item {
                 ThroughputUnit::Bits => "Bits/s".into(),
             },
             Item::ColorKeyedGraphs => on_off(s.color_keyed_graphs),
-            Item::DashedSummaryGraphLines => on_off(s.dashed_summary_graph_lines),
             Item::SmoothGraphCurves => on_off(s.smooth_graph_curves),
             Item::CompressedGraphTime => on_off(s.compressed_graph_time),
             Item::GraphHistoryMultiplier => format!("{}×", s.graph_history_multiplier),
@@ -812,7 +805,6 @@ impl Item {
                 )
             }
             Item::ColorKeyedGraphs => flip(&mut s.color_keyed_graphs),
-            Item::DashedSummaryGraphLines => flip(&mut s.dashed_summary_graph_lines),
             Item::SmoothGraphCurves => flip(&mut s.smooth_graph_curves),
             Item::CompressedGraphTime => flip(&mut s.compressed_graph_time),
             Item::GraphHistoryMultiplier => {
@@ -1209,6 +1201,13 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_dashed_lines_setting_is_dropped() {
+        let l = load_text(r#"{"schemaVersion":12,"dashedSummaryGraphLines":true}"#);
+        assert!(l.errors.is_empty(), "{:?}", l.errors);
+        assert!(l.settings.to_json().get("dashedSummaryGraphLines").is_none());
+    }
+
+    #[test]
     fn window_opacity_is_kittys_by_default_and_kept_in_range() {
         assert_eq!(Settings::default().window_opacity, 85);
         assert_eq!(Settings::default().to_json()["windowOpacity"], 0.85);
@@ -1284,6 +1283,6 @@ mod tests {
         assert_eq!(Item::GraphScroll.value(&s), "Smooth");
         Item::GraphScroll.adjust(&mut s, 1);
         assert_eq!(Item::GraphScroll.value(&s), "Efficient — 20/sec");
-        assert_eq!(Item::all().count(), 23);
+        assert_eq!(Item::all().count(), 22);
     }
 }

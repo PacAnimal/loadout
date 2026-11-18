@@ -187,7 +187,7 @@ impl App {
             multiplier: timex::history_multiplier(s.compressed_graph_time, s.graph_history_multiplier),
             smooth: s.smooth_graph_curves,
             bloom: self.bloom(),
-            dashed_secondary: s.dashed_summary_graph_lines,
+            filled_secondary: false,
             color_keyed: s.color_keyed_graphs,
         }
     }

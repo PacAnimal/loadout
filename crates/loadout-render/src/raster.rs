@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 
 use tiny_skia::{
     BlendMode, FillRule, GradientStop, IntRect, IntSize, LineCap, LineJoin, LinearGradient, Mask, Paint, PathBuilder,
-    Pixmap, Point, SpreadMode, Stroke, StrokeDash, Transform,
+    Pixmap, Point, SpreadMode, Stroke, Transform,
 };
 
 use crate::color::{GROUND_ALPHA, Palette, Rgba, skin_positional, vfd_positional};
@@ -91,8 +91,8 @@ pub struct SeriesSpec<'a> {
     pub glow_color: Option<Rgba>,
     /// Glow strength g of this graph style; 0 disables the underlay.
     pub glow_strength: f32,
-    /// `dashedSummaryGraphLines`.
-    pub dashed: bool,
+    /// Opacity of a fill from the line down to the plot floor; `None` draws the line alone.
+    pub area: Option<f32>,
     /// Draw the end-of-line marker.
     pub marker: bool,
     /// Opt-in downward bloom line instead of the plain glow underlay.
@@ -107,7 +107,7 @@ impl<'a> SeriesSpec<'a> {
             color: None,
             glow_color: None,
             glow_strength: 1.0,
-            dashed: false,
+            area: None,
             marker: true,
             downward_bloom: None,
         }
@@ -262,6 +262,48 @@ fn to_skia_path(cmds: &[PathCmd]) -> Option<tiny_skia::Path> {
             ),
         }
     }
+    pb.finish()
+}
+
+/// The area under a series path down to `floor_y`: each unbroken run of the line closed to the floor.
+fn to_skia_area(cmds: &[PathCmd], floor_y: f64) -> Option<tiny_skia::Path> {
+    let mut pb = PathBuilder::new();
+    let floor = floor_y as f32;
+    let mut run: Option<(f32, f32)> = None;
+    let close = |pb: &mut PathBuilder, run: Option<(f32, f32)>, last_x: f32| {
+        if let Some((x0, _)) = run {
+            pb.line_to(last_x, floor);
+            pb.line_to(x0, floor);
+            pb.close();
+        }
+    };
+    let mut last_x = 0.0f32;
+    for c in cmds {
+        match *c {
+            PathCmd::MoveTo(x, y) => {
+                close(&mut pb, run, last_x);
+                pb.move_to(x as f32, y as f32);
+                run = Some((x as f32, y as f32));
+                last_x = x as f32;
+            }
+            PathCmd::LineTo(x, y) => {
+                pb.line_to(x as f32, y as f32);
+                last_x = x as f32;
+            }
+            PathCmd::CubicTo { c1, c2, to } => {
+                pb.cubic_to(
+                    c1.0 as f32,
+                    c1.1 as f32,
+                    c2.0 as f32,
+                    c2.1 as f32,
+                    to.0 as f32,
+                    to.1 as f32,
+                );
+                last_x = to.0 as f32;
+            }
+        }
+    }
+    close(&mut pb, run, last_x);
     pb.finish()
 }
 
@@ -531,18 +573,34 @@ pub fn render_graph_into(
         if !hc && let Some(glow) = glow_pass(s, spec.bloom, line_w) {
             draw_glow(&mut pm, &path, glow_color, glow, scale, clip_rect);
         }
-        let mut stroke = Stroke {
+        let stroke = Stroke {
             width: line_w,
             line_cap: LineCap::Round,
             line_join: LineJoin::Round,
             ..Stroke::default()
         };
-        let mut c = line_color;
-        if s.dashed {
-            stroke.dash = StrokeDash::new(vec![3.0 * line_w, 3.0 * line_w], 0.0);
-            c = c.with_alpha(c.a * 0.88);
+        // a secondary series is filled down to the floor rather than dashed as
+        // dashedSummaryGraphLines would (dashes drawn in time are squeezed where older history is compressed,
+        // and dashes look broken)
+        if let Some(alpha) = s.area
+            && let Some(area) = to_skia_area(&built.cmds, plot.y + plot.h)
+        {
+            let fill = line_color.with_alpha(line_color.a * alpha);
+            pm.fill_path(
+                &area,
+                &paint(fill, BlendMode::SourceOver),
+                FillRule::Winding,
+                ts,
+                clip.as_ref(),
+            );
         }
-        pm.stroke_path(&path, &paint(c, BlendMode::SourceOver), &stroke, ts, clip.as_ref());
+        pm.stroke_path(
+            &path,
+            &paint(line_color, BlendMode::SourceOver),
+            &stroke,
+            ts,
+            clip.as_ref(),
+        );
         // the marker: only when the newest point is in the plot.
         // an overscanned image is scrolled between samples, so its newest point lies right of
         // the plot; a marker there slides into view at the right edge and vanishes at every upload.
@@ -1742,6 +1800,33 @@ mod tests {
         hc.high_contrast = true;
         let a = render_graph(&spec, &hc, 100, 40, 1.0);
         assert_eq!(px(&a, 50, 26), ground(hc.graph_bg));
+    }
+
+    #[test]
+    fn an_area_series_is_filled_below_its_line_only() {
+        let pal = Palette::phosphor();
+        let shown = 1000 * NPP;
+        let pts = flat_series(50.0, 20, shown);
+        let draw = |area: Option<f32>| {
+            let mut spec = bare_spec(shown);
+            spec.bloom = 0.0;
+            let mut s = SeriesSpec::new(&pts, AxisRange::PERCENT);
+            s.marker = false;
+            s.area = area;
+            spec.series.push(s);
+            render_graph(&spec, &pal, 100, 40, 1.0)
+        };
+        let (plain, filled) = (draw(None), draw(Some(0.5)));
+        // the line at y = 20: below it the fill, above it the ground as without one
+        for y in [26, 32, 37] {
+            assert!(
+                brightness(px(&filled, 50, y)) > brightness(px(&plain, 50, y)) + 20,
+                "y {y}"
+            );
+        }
+        for y in [3, 10, 15] {
+            assert_eq!(px(&filled, 50, y), px(&plain, 50, y), "y {y}");
+        }
     }
 
     #[test]

@@ -38,7 +38,8 @@ pub struct GraphView {
     pub multiplier: u32,
     pub smooth: bool,
     pub bloom: f32,
-    pub dashed_secondary: bool,
+    /// secondary series drawn filled down to the floor, in the ramp's deeper colour
+    pub filled_secondary: bool,
     pub color_keyed: bool,
 }
 
@@ -50,7 +51,7 @@ impl Default for GraphView {
             multiplier: 4,
             smooth: true,
             bloom: 0.6,
-            dashed_secondary: false,
+            filled_secondary: false,
             color_keyed: false,
         }
     }
@@ -71,7 +72,8 @@ pub struct SeriesData {
     /// visible window of the history series (plus one older point), copied out of the lock
     pub points: VecDeque<Point>,
     pub range: AxisRange,
-    pub dashed: bool,
+    /// filled down to the floor ([`GraphView::filled_secondary`])
+    pub filled: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -121,13 +123,13 @@ impl ImageSlot {
                     v.ns_per_pixel,
                     v.multiplier,
                     v.smooth,
-                    v.dashed_secondary,
+                    v.filled_secondary,
                     v.color_keyed,
                 )
                     .hash(&mut h);
                 v.bloom.to_bits().hash(&mut h);
                 for s in &g.series {
-                    s.dashed.hash(&mut h);
+                    s.filled.hash(&mut h);
                     hash_f64(&mut h, s.range.min);
                     hash_f64(&mut h, s.range.max);
                     match s.points.back() {
@@ -1405,6 +1407,9 @@ impl Gfx {
     }
 }
 
+/// Opacity of a filled secondary series' area.
+const SECONDARY_AREA: f32 = 0.3;
+
 fn graph_spec<'a>(g: &'a GraphData, theme: &Theme, overscan: f64) -> GraphSpec<'a> {
     let mut spec = GraphSpec::new(g.view.shown_ns, g.view.ns_per_pixel);
     spec.multiplier = g.view.multiplier;
@@ -1417,7 +1422,11 @@ fn graph_spec<'a>(g: &'a GraphData, theme: &Theme, overscan: f64) -> GraphSpec<'
         .enumerate()
         .map(|(i, s)| {
             let mut ss = SeriesSpec::new(&s.points, s.range);
-            ss.dashed = s.dashed;
+            if s.filled {
+                // a deeper tone of the ramp than the main line, its area under it
+                ss.color = Some(theme.palette.ramp[2]);
+                ss.area = Some(SECONDARY_AREA);
+            }
             if g.view.color_keyed {
                 ss.color = Some(theme.palette.series[i % theme.palette.series.len()]);
             }
@@ -1529,7 +1538,7 @@ impl<'a> GraphWidget<'a> {
                 label: label.clone(),
                 points: series_points(history, id, view, width_dip),
                 range: AxisRange::PERCENT,
-                dashed: i > 0 && view.dashed_secondary,
+                filled: i > 0 && view.filled_secondary,
             })
             .collect();
         let range = match self.range {
@@ -2054,7 +2063,7 @@ mod tests {
                     Point::value(100_000_000_000, 30.0),
                 ]),
                 range: AxisRange::PERCENT,
-                dashed: false,
+                filled: false,
             }],
             view,
         };
@@ -2118,7 +2127,7 @@ mod tests {
             let view = GraphView {
                 shown_ns: shown,
                 ns_per_pixel: NPP,
-                dashed_secondary: true,
+                filled_secondary: true,
                 bloom: 0.0,
                 ..GraphView::default()
             };
@@ -2233,7 +2242,7 @@ mod tests {
                     label: "cpu".into(),
                     points,
                     range: AxisRange::PERCENT,
-                    dashed: false,
+                    filled: false,
                 }],
                 view: GraphView {
                     shown_ns: shown,
@@ -2343,7 +2352,7 @@ mod tests {
                 label: "cpu".into(),
                 points,
                 range: AxisRange::PERCENT,
-                dashed: false,
+                filled: false,
             }],
             view: GraphView {
                 shown_ns: shown,
@@ -3584,7 +3593,7 @@ mod tests {
                     label: "cpu".into(),
                     points,
                     range: AxisRange::PERCENT,
-                    dashed: false,
+                    filled: false,
                 }],
                 view: GraphView {
                     shown_ns: shown,
@@ -4106,7 +4115,7 @@ mod tests {
                     min: f64::NAN,
                     max: 1.0,
                 },
-                dashed: false,
+                filled: false,
             }],
             view: GraphView {
                 shown_ns: 3,
@@ -4136,7 +4145,7 @@ mod tests {
                 label: "x".into(),
                 points: VecDeque::from([Point::value(1, 5.0), Point::value(3, 70.0)]),
                 range: AxisRange::PERCENT,
-                dashed: false,
+                filled: false,
             }],
             view: GraphView {
                 shown_ns: 3,
