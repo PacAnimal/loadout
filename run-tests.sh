@@ -131,7 +131,16 @@ run_mac() {
 	echo "── Mac-native checks (fmt, clippy, test) ──────────────────────────"
 	cargo fmt --all --check || return 1
 	cargo clippy --workspace --all-targets -- -D warnings || return 1
-	cargo test --workspace
+	# Metal presents nothing to a locked console, so tests/gui_smoke.rs may skip its GPU window runs then, but
+	# only when told to here, where the skip is announced; read first, as grep -q under pipefail would SIGPIPE ioreg
+	local root
+	root="$(/usr/sbin/ioreg -n Root -d1)" || return 1
+	if grep -qE '"CGSSessionScreenIsLocked" ?= ?Yes|"IOConsoleLocked" ?= ?Yes' <<<"$root"; then
+		echo "   note: the screen is locked, so the GPU window smoke tests are skipped (unlock to cover them)"
+		INSIDER_ALLOW_LOCKED_SKIP=1 cargo test --workspace
+	else
+		cargo test --workspace
+	fi
 }
 
 run_linux() {
@@ -283,7 +292,7 @@ win_desktop_smoke() {
 		mkdir -p "$dst" || return 1
 		# into a file first, so a dropped link fails here instead of half-extracting; missing files are skipped
 		if ! win_ssh "[ ! -d '$WIN_DIR/test-output/$src' ] || { cd '$WIN_DIR/test-output/$src' &&
-			tar cf - --ignore-failed-read dump.txt stderr.txt rc.txt canvas.png window.png window.txt close.err 2>/dev/null; }" \
+			tar cf - --ignore-failed-read dump.txt stderr.txt rc.txt canvas.png canvas-ref.png canvas-prev.png canvas-before.png canvas-after.png window.png window.txt window-clip.txt close.err agent.log 2>/dev/null; }" \
 			> "$dst/artifacts.tar"; then
 			echo "   could not copy the GUI smoke artifacts of $src back to $dst" >&2
 			return 1

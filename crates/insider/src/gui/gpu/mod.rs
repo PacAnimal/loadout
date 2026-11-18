@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
@@ -78,34 +78,54 @@ pub fn backends() -> wgpu::Backends {
     primary_backends() | wgpu::Backends::GL
 }
 
-fn instance(backends: wgpu::Backends) -> wgpu::Instance {
-    wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends,
-        ..wgpu::InstanceDescriptor::new_without_display_handle()
+/// Which process-wide instance: the primary backends, or GL alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Backends {
+    Primary,
+    Gl,
+}
+
+/// The process-wide wgpu instance for `which`, made on first use and never dropped. Renderers,
+/// devices and surfaces come and go; the instance does not, because dropping the last one makes the
+/// Vulkan loader unload the driver (on Windows NVIDIA's nvoglv64.dll), and a driver worker thread
+/// another instance just started then runs freed code: an access violation seen with parallel GPU
+/// tests on an NVIDIA T550, and possible in the GUI whenever its renderer is dropped.
+fn instance(which: Backends) -> &'static wgpu::Instance {
+    static PRIMARY: OnceLock<wgpu::Instance> = OnceLock::new();
+    static GL: OnceLock<wgpu::Instance> = OnceLock::new();
+    let (cell, backends) = match which {
+        Backends::Primary => (&PRIMARY, primary_backends()),
+        Backends::Gl => (&GL, wgpu::Backends::GL),
+    };
+    cell.get_or_init(|| {
+        wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        })
     })
 }
 
 /// Opens a device with `try_open` on the primary backends' instance, and only when that fails on a
 /// GL instance; the error names every adapter seen.
-fn open_any<T>(mut try_open: impl FnMut(&wgpu::Instance) -> io::Result<T>) -> io::Result<T> {
-    let primary = instance(primary_backends());
-    let first = match try_open(&primary) {
+fn open_any<T>(mut try_open: impl FnMut(&'static wgpu::Instance) -> io::Result<T>) -> io::Result<T> {
+    let primary = instance(Backends::Primary);
+    let first = match try_open(primary) {
         Ok(v) => return Ok(v),
         Err(e) => e,
     };
-    let seen = adapters_report(&primary);
-    let gl = instance(wgpu::Backends::GL);
-    try_open(&gl).map_err(|e| {
+    let seen = adapters_report(primary);
+    let gl = instance(Backends::Gl);
+    try_open(gl).map_err(|e| {
         io::Error::other(format!(
             "{first}; adapters: {seen}; GL: {e}, adapters: {}",
-            adapters_report(&gl)
+            adapters_report(gl)
         ))
     })
 }
 
 /// A device on the best adapter `instance` offers that can present to `surface` (any, without one):
 /// a real GPU when there is one, else the fallback (software) adapter — lavapipe, llvmpipe, WARP.
-pub fn open(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>) -> io::Result<Device> {
+fn open(instance: &'static wgpu::Instance, surface: Option<&wgpu::Surface<'_>>) -> io::Result<Device> {
     let request = |fallback: bool| {
         pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
@@ -133,6 +153,7 @@ pub fn open(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>) -> i
     let f = failed.clone();
     device.set_device_lost_callback(move |reason, msg| f.set(format!("gpu device lost ({reason:?}): {msg}")));
     Ok(Device {
+        instance,
         adapter,
         device,
         queue,
@@ -142,7 +163,7 @@ pub fn open(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>) -> i
 }
 
 /// Every adapter `instance` sees, for a report when none could be opened.
-pub fn adapters_report(instance: &wgpu::Instance) -> String {
+fn adapters_report(instance: &wgpu::Instance) -> String {
     let all = pollster::block_on(instance.enumerate_adapters(backends()));
     if all.is_empty() {
         return "no adapters".into();
@@ -157,6 +178,8 @@ pub fn adapters_report(instance: &wgpu::Instance) -> String {
 }
 
 pub struct Device {
+    /// the process-wide instance the device came from ([`instance`]), which outlives it
+    instance: &'static wgpu::Instance,
     pub adapter: wgpu::Adapter,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
@@ -551,6 +574,11 @@ impl Renderer {
 
     pub fn info(&self) -> &wgpu::AdapterInfo {
         &self.gpu.info
+    }
+
+    /// The process-wide instance this renderer's device came from.
+    pub fn instance(&self) -> &'static wgpu::Instance {
+        self.gpu.instance
     }
 
     /// Why this renderer stopped working (an uncaptured GPU error, a lost device), if it did. Polls
@@ -1165,6 +1193,28 @@ mod tests {
         let c = r.read_back().unwrap();
         assert_eq!(c.get(10, 10), Some([255, 255, 255]), "the mask that fits");
         assert_eq!(c.get(50, 10), Some([0, 255, 0]), "the fill after it");
+    }
+
+    #[test]
+    fn every_renderer_shares_the_process_wide_instance() {
+        // the instance is made once and kept: dropping a renderer never drops it, so the driver it
+        // loaded stays loaded (see `instance`)
+        let a = crate::gui::golden::test_renderer();
+        let b = crate::gui::golden::test_renderer();
+        assert!(std::ptr::eq(a.instance(), b.instance()), "one instance for both");
+        let kept = a.instance();
+        drop(a);
+        drop(b);
+        let c = crate::gui::golden::test_renderer();
+        assert!(
+            std::ptr::eq(kept, c.instance()),
+            "the same instance after the others were dropped"
+        );
+        assert!(
+            std::ptr::eq(c.instance(), instance(Backends::Primary))
+                || std::ptr::eq(c.instance(), instance(Backends::Gl)),
+            "one of the two process-wide instances"
+        );
     }
 
     #[test]

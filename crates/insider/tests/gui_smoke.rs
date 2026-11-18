@@ -54,8 +54,50 @@ struct Run<'a> {
     stderr: Option<&'a str>,
 }
 
+/// True when `ioreg` reports the console session locked; false when it does not or can't be read.
+fn screen_locked() -> bool {
+    let Ok(out) = Command::new("/usr/sbin/ioreg").args(["-n", "Root", "-d1"]).output() else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    ["\"CGSSessionScreenIsLocked\"", "\"IOConsoleLocked\""]
+        .iter()
+        .any(|key| says_yes(&text, key))
+}
+
+/// Some `key ?= ?Yes` in `text` (the same match as run-tests.sh's regex).
+fn says_yes(text: &str, key: &str) -> bool {
+    text.match_indices(key).any(|(i, _)| {
+        let rest = &text[i + key.len()..];
+        let rest = rest.strip_prefix(' ').unwrap_or(rest);
+        rest.strip_prefix('=')
+            .map(|r| r.strip_prefix(' ').unwrap_or(r))
+            .is_some_and(|r| r.starts_with("Yes"))
+    })
+}
+
+/// Metal hands out no drawables to a locked console, so a GPU window never presents there: skips
+/// when `INSIDER_ALLOW_LOCKED_SKIP=1`, fails otherwise (a captured skip would look like a pass).
+fn skip_gpu_when_locked() -> bool {
+    if !screen_locked() {
+        return false;
+    }
+    assert!(
+        std::env::var("INSIDER_ALLOW_LOCKED_SKIP").as_deref() == Ok("1"),
+        "the macOS screen is locked; unlock it, or set INSIDER_ALLOW_LOCKED_SKIP=1 to skip the GPU window tests"
+    );
+    eprintln!("skipped: the macOS screen is locked (Metal presents nothing to a locked console)");
+    true
+}
+
 #[test]
 fn gui_opens_draws_and_exits_on_sigterm() {
+    if skip_gpu_when_locked() {
+        return;
+    }
     // graphics-accelerated on the Mac by default: wgpu on Metal
     run_gui(&Run {
         name: "auto",
@@ -81,6 +123,9 @@ fn forced_cpu_renderer_still_draws() {
 
 #[test]
 fn a_gpu_lost_at_runtime_falls_back_to_the_cpu_painter() {
+    if skip_gpu_when_locked() {
+        return;
+    }
     // the device is destroyed after three frames on Metal: the same window goes on with the CPU
     // painter (softbuffer), keeps presenting, and its screenshots are the CPU canvas
     run_gui(&Run {

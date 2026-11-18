@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # GUI smoke test of the built insider.exe, run ON the Windows box (cygwin bash, as SYSTEM) after lane.sh.
-# SYSTEM's ssh session lives in session 0, which has no visible desktop, so insider runs in the desktop
-# user's own session through a one-off Interactive scheduled task (no password needed for that logon type):
-# run.cmd starts insider.exe with a scratch APPDATA and the INSIDER_GUI_DUMP / INSIDER_GUI_SHOT seams, and
-# agent.ps1 beside it closes the window on request, since only that session can see its windows.
+# SYSTEM's ssh session lives in session 0, which has no visible desktop, so insider runs in a session of the
+# desktop user chosen on purpose: launch.ps1 picks their Active (connected) session if there is one, else
+# their most recently disconnected one, and starts run.cmd there as that user (CreateProcessAsUser with their
+# session token; no password needed). run.cmd starts insider.exe with a scratch APPDATA and the
+# INSIDER_GUI_DUMP / INSIDER_GUI_SHOT seams, and agent.ps1 beside it captures and closes the window on
+# request, since only that session can see its windows.
 # Two runs: the default one (the GPU renderer), then one with INSIDER_GUI_FAIL_GPU_AFTER, where the GPU device is
 # destroyed after a few frames and the same window must go on with the CPU painter (softbuffer).
 # Everything lands in test-output/win-gui/ (the second run's files in test-output/win-gui-fallback/).
@@ -36,21 +38,27 @@ cleanup() {
 	local rc=$?
 	[ -n "${dir:-}" ] || exit "$rc"
 	if [ ! -e "$dir/rc.txt" ]; then
-		psh "Stop-ScheduledTask -TaskName '$task' -ErrorAction SilentlyContinue
-			Get-CimInstance Win32_Process | Where-Object { \$_.ProcessId -ne \$PID -and (\$_.ExecutablePath -ieq '$winexe' -or \$_.CommandLine -like '*$winagent*') } |
+		# agent.ps1's tail tells what it last did (or why it is no longer there)
+		if [ -s "$dir/agent.log" ]; then
+			echo "   gui smoke: agent.log (last lines):" >&2
+			tail -n 15 "$dir/agent.log" | tr -d '\r' | sed 's/^/     /' >&2
+		fi
+		touch "$dir/agent.stop" 2>/dev/null || true
+		# the cmd.exe launch.ps1 started (pid ${launched:-none}), and insider and the agent by their paths
+		# -1 when nothing was launched yet: no process has that id (0 is the System Idle Process)
+		psh "Get-CimInstance Win32_Process | Where-Object { \$_.ProcessId -ne \$PID -and (\$_.ProcessId -eq ${launched:--1} -or \$_.ExecutablePath -ieq '$winexe' -or \$_.CommandLine -like '*$winagent*') } |
 				ForEach-Object { Write-Host \"   gui smoke: killing leftover pid \$(\$_.ProcessId) (\$(\$_.Name))\"; Stop-Process -Id \$_.ProcessId -Force -ErrorAction SilentlyContinue }" || true
 	fi
-	psh "Unregister-ScheduledTask -TaskName '$task' -Confirm:\$false -ErrorAction SilentlyContinue" || true
 	exit "$rc"
 }
 
 # a leftover from an interrupted run would hold files open in either run's directory; it is ours by the
-# same paths, and its task by the name prefix
+# same paths (and an older version's scheduled task by its name prefix)
 for d in "$base" "$base-fallback"; do
-	e="$(cygpath -w "$d/insider.exe")" a="$(cygpath -w "$d/agent.ps1")"
+	e="$(cygpath -w "$d/insider.exe")" a="$(cygpath -w "$d/agent.ps1")" c="$(cygpath -w "$d/run.cmd")"
 	psh "Get-ScheduledTask -TaskName 'insider-gui-smoke-*' -ErrorAction SilentlyContinue | Unregister-ScheduledTask -Confirm:\$false
-		Get-CimInstance Win32_Process | Where-Object { \$_.ProcessId -ne \$PID -and (\$_.ExecutablePath -ieq '$e' -or \$_.CommandLine -like '*$a*') } |
-		ForEach-Object { Stop-Process -Id \$_.ProcessId -Force -ErrorAction SilentlyContinue }" || fail "could not clear a previous run's task or processes"
+		Get-CimInstance Win32_Process | Where-Object { \$_.ProcessId -ne \$PID -and (\$_.ExecutablePath -ieq '$e' -or \$_.CommandLine -like '*$a*' -or \$_.CommandLine -like '*$c*') } |
+		ForEach-Object { Stop-Process -Id \$_.ProcessId -Force -ErrorAction SilentlyContinue }" || fail "could not clear a previous run's processes"
 done
 # one run of insider.exe in the desktop session: $1 is gpu (the default renderer) or fallback (the GPU
 # device destroyed after 3 frames); its files go to $dir
@@ -60,7 +68,7 @@ case "$mode" in
 	gpu) dir="$base" ;;
 	*) dir="$base-fallback" ;;
 esac
-task="insider-gui-smoke-$$-$mode"
+launched=''
 winexe="$(cygpath -w "$dir/insider.exe")"
 wincmd="$(cygpath -w "$dir/run.cmd")"
 winagent="$(cygpath -w "$dir/agent.ps1")"
@@ -76,11 +84,13 @@ sed 's/\r*$/\r/' testing/windows/run.cmd > "$dir/run.cmd" || fail "could not wri
 icacls "$(cygpath -w "$dir")" /grant "${user}:(OI)(CI)M" /grant 'SYSTEM:(OI)(CI)F' /T /Q >/dev/null ||
 	fail "could not grant $user access to $dir"
 
-psh "\$a = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument '/c \"$wincmd\"'
-	\$p = New-ScheduledTaskPrincipal -UserId '$user' -LogonType Interactive
-	\$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
-	Register-ScheduledTask -TaskName '$task' -Action \$a -Principal \$p -Settings \$s -Force | Out-Null
-	Start-ScheduledTask -TaskName '$task'" || fail "could not register or start the scheduled task as $user"
+# in the session launch.ps1 chooses: the user's Active one, else their latest disconnected one
+launch="$(powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$(cygpath -w "$PWD/testing/windows/launch.ps1")" \
+	"$user" "cmd.exe /c \"$wincmd\"" "$(cygpath -w "$dir")" | tr -d '\r')" ||
+	fail "could not start run.cmd in a session of $user: $launch"
+session="$(sed -n 's/^session //p' <<<"$launch")"
+launched="$(sed -n 's/^pid \([0-9][0-9]*\)$/\1/p' <<<"$launch")"
+[ -n "$session" ] && [ -n "$launched" ] || fail "launch.ps1 did not report the session and pid: $launch"
 
 # insider replaces dump.txt and canvas.png by renaming over them, which Windows refuses while a reader holds
 # the file without delete sharing; cygwin's tools open with read, write and delete sharing, so these polls
@@ -103,7 +113,7 @@ wait_for() {
 	local end=$((SECONDS + secs))
 	until "$@"; do
 		if [ "$SECONDS" -ge "$end" ]; then
-			psh "Get-ScheduledTaskInfo -TaskName '$task' | Format-List LastRunTime, LastTaskResult" >&2 || true
+			echo "   run.cmd was started as pid $launched in session $session" >&2
 			[ ! -e "$dir/dump.txt" ] || { echo "   last dump:" >&2; cat "$dir/dump.txt" >&2; }
 			fail "no $what within ${secs}s"
 		fi
@@ -113,7 +123,9 @@ wait_for() {
 # the same, but an insider that has already exited ends the wait at once
 up_and() { running; "$@"; }
 
-echo "==> gui smoke $mode (task $task as $user)"
+echo "==> gui smoke $mode (as $user, run.cmd pid $launched)"
+read -r sid sstate <<<"$session"
+echo "   session $sid ($sstate)"
 wait_for 90 "dump showing display win32, frame >= 2 and PAGES" up_and shows_pages
 first="$(frame)"
 wait_for 30 "frame after $first (the window stopped redrawing)" up_and later_frame
@@ -149,16 +161,36 @@ powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$(cygpa
 
 # the window as the desktop shows it, when it can be observed: a screen copy needs a connected (Active)
 # session; in a disconnected one (the usual case) it is skipped, and said so
-rm -f "$dir/capture.ok" "$dir/capture.err" "$dir/window.txt"
+# a capture whose frames changed too little since the reference (compare-shot.ps1 exits 2) is taken again
+for attempt in 1 2 3; do
+rm -f "$dir/capture.ok" "$dir/capture.err" "$dir/window.txt" "$dir/window-clip.txt"
 touch "$dir/capture.req" || fail "could not request the window capture"
-wait_for 30 "capture answer from agent.ps1" up_and any capture.ok capture.err
+wait_for 60 "capture answer from agent.ps1" up_and any capture.ok capture.err
 [ ! -e "$dir/capture.err" ] || fail "could not capture the window: $(cat "$dir/capture.err")"
 why="$(tr -d '\r' < "$dir/window.txt")"
+case "$why" in captured\ *) ;; *) break ;; esac
+echo "   window capture: $why"
+# insider's own frames (a reference >= 2 s older, then three around the screen copy), compared with the
+# screen over the clipped region: the screen must show what insider drew lately, not merely something
+read -r cx cy cw ch < <(tr -d '\r' < "$dir/window-clip.txt") || fail "agent.ps1 wrote no window-clip.txt"
+crc=0
+cmp="$(powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$(cygpath -w "$PWD/testing/windows/compare-shot.ps1")" \
+	"$(cygpath -w "$dir/window.png")" "$(cygpath -w "$dir/canvas-ref.png")" "$(cygpath -w "$dir/canvas-prev.png")" \
+	"$(cygpath -w "$dir/canvas-before.png")" "$(cygpath -w "$dir/canvas-after.png")" \
+	"$cx" "$cy" "$cw" "$ch" 2>&1 | tr -d '\r')" || crc=$?
+[ "$crc" = 2 ] || break
+echo "   capture $attempt: $cmp; capturing again"
+done
 case "$why" in
 	captured\ *)
-		powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$(cygpath -w "$PWD/testing/windows/check-shot.ps1")" \
-			"$(cygpath -w "$dir/window.png")" "$pxw" "$pxh" || fail "window.png (a screen copy of the window) failed its check"
-		echo "   window capture: $why: not blank"
+		[ "$crc" = 0 ] || fail "the window on screen does not match insider's frame: $cmp"
+		echo "   window matches insider's frame: $cmp"
+		printf '%s\r\nmatch: %s\r\n' "$why" "$cmp" > "$dir/window.txt"
+		;;
+	'session disconnected')
+		# launch.ps1 chose this session as Active; a disconnect since then is the only way here
+		[ "$sstate" = Disconnected ] || echo "   (session $sid was Active at launch and has since disconnected)"
+		echo "   window capture skipped: $why"
 		;;
 	*) echo "   window capture skipped: $why" ;;
 esac
@@ -182,7 +214,6 @@ else
 	fi
 	echo "   closed gracefully, rc 0, stderr reports the switch to the CPU painter"
 fi
-psh "Unregister-ScheduledTask -TaskName '$task' -Confirm:\$false -ErrorAction SilentlyContinue" || true
 }
 
 trap cleanup EXIT

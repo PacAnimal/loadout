@@ -20,12 +20,12 @@ use std::time::Instant;
 
 use insider_kitty::term::PointerShape;
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalSize, PhysicalSize};
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{KeyEvent, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::ModifiersState;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use winit::window::{CursorIcon, Window, WindowId};
+use winit::window::{CursorIcon, Fullscreen, Window, WindowAttributes, WindowId};
 
 use crate::app::{ANIMATION_FRAME, App, Waits, next_wait};
 use crate::frontend::Effect;
@@ -280,6 +280,70 @@ fn output(window: &Arc<Window>, screen: &mut Screen) -> io::Result<(Output, Stri
     Ok((cpu_output(window)?, "cpu".into()))
 }
 
+/// The attributes of insider's window when it opens.
+fn window_attributes() -> WindowAttributes {
+    Window::default_attributes()
+        .with_title("insider")
+        .with_inner_size(LogicalSize::new(1280.0, 800.0))
+        .with_min_inner_size(LogicalSize::new(480.0, 300.0))
+}
+
+/// Whether the switch to the CPU painter needs a new window: on win32 a window that has had a DXGI
+/// flip-model swapchain does not show GDI blits (softbuffer's presents) any more, even with the
+/// swapchain gone, so the window would freeze. Elsewhere softbuffer attaches to the same window (and
+/// on Wayland a new window could not be put back where the old one was).
+fn replaces_window(display: &str) -> bool {
+    display == "win32"
+}
+
+/// What a replacement window carries over from the one it replaces.
+#[derive(Clone, Debug, PartialEq)]
+struct WindowState {
+    title: String,
+    inner: PhysicalSize<u32>,
+    position: Option<PhysicalPosition<i32>>,
+    maximized: bool,
+    fullscreen: Option<Fullscreen>,
+    focused: bool,
+    cursor: CursorIcon,
+}
+
+impl WindowState {
+    fn of(window: &Window, cursor: CursorIcon) -> Self {
+        WindowState {
+            title: window.title(),
+            inner: window.inner_size(),
+            position: window.outer_position().ok(),
+            maximized: window.is_maximized(),
+            fullscreen: window.fullscreen(),
+            focused: window.has_focus(),
+            cursor,
+        }
+    }
+}
+
+/// A window like the one `state` was taken from: same title, place, size (in device px, so the grid
+/// stays), maximised or fullscreen state, focus and pointer.
+fn replacement_attributes(state: &WindowState) -> WindowAttributes {
+    let attrs = window_attributes()
+        .with_title(state.title.clone())
+        .with_inner_size(state.inner)
+        .with_maximized(state.maximized)
+        .with_fullscreen(state.fullscreen.clone())
+        .with_active(state.focused)
+        .with_cursor(state.cursor);
+    match state.position {
+        Some(p) => attrs.with_position(p),
+        None => attrs,
+    }
+}
+
+/// Whether an event for window `id` is for the live window `current`: a replaced window's last
+/// events (its `Destroyed` above all) are not.
+fn for_current(current: WindowId, id: WindowId) -> bool {
+    current == id
+}
+
 fn cpu_output(window: &Arc<Window>) -> io::Result<Output> {
     let context = softbuffer::Context::new(window.clone()).map_err(gui_error)?;
     let surface = Surface::new(&context, window.clone()).map_err(gui_error)?;
@@ -289,6 +353,10 @@ fn cpu_output(window: &Arc<Window>) -> io::Result<Output> {
 /// A live window with its app and engine.
 struct Running {
     window: Arc<Window>,
+    /// a window replaced by [`Running::window`], dropped (destroyed) outside its own events
+    retired: Option<Arc<Window>>,
+    /// the pointer shape last set, carried over to a replacement window
+    cursor: CursorIcon,
     output: Output,
     /// the dump's renderer line
     renderer: String,
@@ -405,7 +473,10 @@ impl Running {
                         self.dirty = true;
                     }
                 }
-                Effect::Pointer(shape) => self.window.set_cursor(cursor_icon(shape)),
+                Effect::Pointer(shape) => {
+                    self.cursor = cursor_icon(shape);
+                    self.window.set_cursor(self.cursor);
+                }
             }
         }
     }
@@ -423,22 +494,41 @@ impl Running {
         Ok(())
     }
 
-    /// Switches to the CPU painter and softbuffer when the GPU renderer failed; logged once.
-    fn fall_back_if_gpu_failed(&mut self) -> io::Result<()> {
-        if let Some(reason) = self.screen.fall_back_if_failed() {
-            eprintln!("insider: gui renderer cpu ({reason})");
-            // the wgpu surface (on Windows its DXGI swapchain) goes before softbuffer attaches to the
-            // same window: a window still holding a flip-model swapchain may not show GDI blits
-            self.output = Output::None;
+    /// Switches to the CPU painter and softbuffer when the GPU renderer failed; logged once. Where
+    /// the window cannot show softbuffer's presents after the GPU's ([`replaces_window`]), softbuffer
+    /// goes to a new window like it, and the old one is retired.
+    fn fall_back_if_gpu_failed(&mut self, event_loop: &ActiveEventLoop) -> io::Result<()> {
+        let Some(reason) = self.screen.fall_back_if_failed() else {
+            return Ok(());
+        };
+        eprintln!("insider: gui renderer cpu ({reason})");
+        // the wgpu surface (on Windows its DXGI swapchain) goes first
+        self.output = Output::None;
+        if replaces_window(self.display) {
+            let state = WindowState::of(&self.window, self.cursor);
+            let window = Arc::new(
+                event_loop
+                    .create_window(replacement_attributes(&state))
+                    .map_err(gui_error)?,
+            );
+            self.output = cpu_output(&window)?;
+            if state.focused {
+                window.focus_window();
+            }
+            self.retired = Some(std::mem::replace(&mut self.window, window));
+            // the pointer and its buttons are the new window's to report
+            self.release_buttons();
+            self.relayout();
+        } else {
             self.output = cpu_output(&self.window)?;
-            self.renderer = "cpu".into();
-            self.exposed = true;
         }
+        self.renderer = "cpu".into();
+        self.exposed = true;
         Ok(())
     }
 
-    fn redraw(&mut self, dump: Option<&Path>, shot: Option<&Path>) -> io::Result<()> {
-        self.fall_back_if_gpu_failed()?;
+    fn redraw(&mut self, event_loop: &ActiveEventLoop, dump: Option<&Path>, shot: Option<&Path>) -> io::Result<()> {
+        self.fall_back_if_gpu_failed(event_loop)?;
         self.app.now_ns = self.session.now_ns();
         let changed = {
             let history = self.session.history();
@@ -542,11 +632,7 @@ struct Gui {
 
 impl Gui {
     fn start(&mut self, event_loop: &ActiveEventLoop) -> io::Result<Running> {
-        let attrs = Window::default_attributes()
-            .with_title("insider")
-            .with_inner_size(LogicalSize::new(1280.0, 800.0))
-            .with_min_inner_size(LogicalSize::new(480.0, 300.0));
-        let window = Arc::new(event_loop.create_window(attrs).map_err(gui_error)?);
+        let window = Arc::new(event_loop.create_window(window_attributes()).map_err(gui_error)?);
         let display = window.window_handle().map_or("other", |h| display_name(&h.as_raw()));
         eprintln!("insider: gui display {display}");
         let fonts = Fonts::load()?;
@@ -581,6 +667,8 @@ impl Gui {
         app.resize(screen.grid().0);
         Ok(Running {
             window,
+            retired: None,
+            cursor: CursorIcon::Default,
             output,
             renderer,
             screen,
@@ -630,11 +718,14 @@ impl ApplicationHandler<UserEvent> for Gui {
         }
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         let (dump, shot) = (self.dump.clone(), self.shot.clone());
         let Some(r) = self.running.as_mut() else {
             return;
         };
+        if !for_current(r.window.id(), id) {
+            return;
+        }
         if exposes(&event) {
             r.exposed = true;
             r.window.request_redraw();
@@ -643,7 +734,7 @@ impl ApplicationHandler<UserEvent> for Gui {
             WindowEvent::CloseRequested | WindowEvent::Destroyed => event_loop.exit(),
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => r.relayout(),
             WindowEvent::RedrawRequested => {
-                if let Err(e) = r.redraw(dump.as_deref(), shot.as_deref()) {
+                if let Err(e) = r.redraw(event_loop, dump.as_deref(), shot.as_deref()) {
                     self.fail(event_loop, e);
                 }
             }
@@ -685,6 +776,8 @@ impl ApplicationHandler<UserEvent> for Gui {
         let Some(r) = self.running.as_mut() else {
             return;
         };
+        // a replaced window goes here, outside its own events
+        r.retired = None;
         r.dirty |= r.session.pump(&mut r.app);
         r.dirty |= r.session.tick(&mut r.app);
         // kitty's in-band resize only; the window reports its own size
@@ -879,6 +972,54 @@ mod tests {
         assert!(
             !skip_present("other", true, false, false, 1),
             "an unknown display always presents"
+        );
+    }
+
+    #[test]
+    fn only_win32_replaces_the_window_on_fallback() {
+        assert!(replaces_window("win32"));
+        for d in ["x11", "wayland", "appkit", "other"] {
+            assert!(!replaces_window(d), "{d}");
+        }
+    }
+
+    #[test]
+    fn a_replacement_window_carries_the_old_ones_state() {
+        let state = WindowState {
+            title: "insider".into(),
+            inner: PhysicalSize::new(2560, 1600),
+            position: Some(PhysicalPosition::new(62, -7)),
+            maximized: true,
+            fullscreen: None,
+            focused: true,
+            cursor: CursorIcon::Pointer,
+        };
+        let a = replacement_attributes(&state);
+        assert_eq!(a.title, "insider");
+        assert_eq!(a.inner_size, Some(PhysicalSize::new(2560, 1600).into()));
+        assert_eq!(a.position, Some(PhysicalPosition::new(62, -7).into()));
+        assert!(a.maximized);
+        assert!(a.active);
+        assert_eq!(a.min_inner_size, window_attributes().min_inner_size);
+        assert_eq!(a.cursor, CursorIcon::Pointer.into());
+        let a = replacement_attributes(&WindowState {
+            position: None,
+            maximized: false,
+            focused: false,
+            ..state
+        });
+        assert_eq!(a.position, None);
+        assert!(!a.maximized);
+        assert!(!a.active);
+    }
+
+    #[test]
+    fn events_of_a_replaced_window_are_ignored() {
+        let (old, new) = (WindowId::from(1), WindowId::from(2));
+        assert!(for_current(new, new));
+        assert!(
+            !for_current(new, old),
+            "the old window's Destroyed must not end the GUI"
         );
     }
 

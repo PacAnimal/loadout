@@ -4,16 +4,38 @@
 #                unlocked, and insider's window is in front, else window.txt saying why it was skipped;
 #                answered with capture.ok, or capture.err when the window could not be shown in front
 #   close.req    close the window: answered with close.ok or close.err
+#   agent.stop   stop at once (gui-smoke.sh's cleanup)
+# It runs until insider has exited (run.cmd writes rc.txt), insider.exe is gone for a grace period, or
+# agent.stop appears, and logs what it did, every error with its stack, and why it stopped to agent.log.
 $ErrorActionPreference = 'Stop'
 $dir = $PSScriptRoot
 $exe = Join-Path $dir 'insider.exe'
-$deadline = (Get-Date).AddMinutes(5)
 
 function Here($name) { Join-Path $dir $name }
+function Log($msg) {
+	[System.IO.File]::AppendAllText((Here 'agent.log'), "$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss.fff')) $msg`r`n")
+}
+function Fault($what, $err) {
+	Log "$what failed: $err`r`n$($err.ScriptStackTrace)"
+}
 function Answer($name, $text) {
 	Set-Content -LiteralPath (Here "$name.tmp") -Value $text
 	Move-Item -Force -LiteralPath (Here "$name.tmp") -Destination (Here $name)
 }
+# Insider's next frame as `name` (INSIDER_GUI_SHOT writes canvas.png on request; run.cmd points it here),
+# waited for by a deadline poll, not a sleep: the frame insider presents right after the request.
+function Shot($name) {
+	$shot = Here 'canvas.png'
+	Remove-Item -Force -LiteralPath $shot -ErrorAction SilentlyContinue
+	Answer 'canvas.png.req' 'agent'
+	$until = (Get-Date).AddSeconds(10)
+	while (-not (Test-Path -LiteralPath $shot) -or (Test-Path -LiteralPath (Here 'canvas.png.req'))) {
+		if ((Get-Date) -ge $until) { throw "insider served no screenshot within 10 s (for $name)" }
+		Start-Sleep -Milliseconds 20
+	}
+	Move-Item -Force -LiteralPath $shot -Destination (Here $name)
+}
+
 # The `frame:` count of insider's dump (run.cmd points INSIDER_GUI_DUMP here); -1 while it has none.
 # Opened sharing read, write AND delete, and closed at once: insider replaces dump.txt by renaming over it,
 # which Windows refuses while any reader holds it open without delete sharing (Get-Content's default). A
@@ -32,10 +54,31 @@ function Frame {
 	} finally { $r.Dispose() }
 }
 
+# insider.exe running from this directory, or $null
+function Running {
+	Get-Process -Name insider -ErrorAction SilentlyContinue | Where-Object { $_.Path -ieq $exe } | Select-Object -First 1
+}
 function Insider {
-	$p = Get-Process -Name insider | Where-Object { $_.Path -ieq $exe } | Select-Object -First 1
+	$p = Running
 	if (-not $p) { throw "no insider.exe is running from $exe" }
 	$p
+}
+
+# Insider's window: its process's one visible, unowned top-level window, found by enumerating them, not by
+# Process.MainWindowHandle, which is cached and goes stale when insider replaces its window (on the switch
+# to the CPU painter). While a replaced window is still there (two of them), or before the first one is,
+# it polls until a deadline; never a sleep standing in for the condition.
+function Window($p) {
+	$until = (Get-Date).AddSeconds(10)
+	while ($true) {
+		$found = @([InsiderWin]::TopWindows([uint32]$p.Id))
+		if ($found.Count -eq 1) { return $found[0] }
+		if ((Get-Date) -ge $until) {
+			$all = ($found | ForEach-Object { "$_ $([InsiderWin]::Describe($_))" }) -join '; '
+			throw "insider.exe pid $($p.Id) has $($found.Count) visible top-level windows after 10 s, not one: $all"
+		}
+		Start-Sleep -Milliseconds 50
+	}
 }
 
 Add-Type -AssemblyName System.Drawing
@@ -54,8 +97,36 @@ public static class InsiderWin {
 	[DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
 	[DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT p);
 	[DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr h, uint flags);
+	[StructLayout(LayoutKind.Sequential)] public struct MONITORINFO { public int cbSize; public RECT rcMonitor, rcWork; public uint dwFlags; }
+	[DllImport("user32.dll")] public static extern IntPtr MonitorFromWindow(IntPtr h, uint flags);
+	[DllImport("user32.dll")] public static extern bool GetMonitorInfo(IntPtr m, ref MONITORINFO mi);
 	[DllImport("user32.dll")] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
 	[DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+	public delegate bool EnumProc(IntPtr h, IntPtr arg);
+	[DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc f, IntPtr arg);
+	[DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+	[DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr h, uint cmd);
+	[DllImport("user32.dll", SetLastError = true)] public static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
+	[DllImport("user32.dll")] public static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+
+	[DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int index);
+
+	// the visible top-level windows of process pid that no other window owns, that are not tool windows
+	// and have a client area: an app window, not a helper (winit's own "Winit Thread Event Target" is
+	// visible, but has no client area)
+	public static IntPtr[] TopWindows(uint pid) {
+		var found = new System.Collections.Generic.List<IntPtr>();
+		EnumWindows((h, arg) => {
+			uint owner;
+			GetWindowThreadProcessId(h, out owner);
+			if (owner != pid || !IsWindowVisible(h) || GetWindow(h, 4 /* GW_OWNER */) != IntPtr.Zero) return true;
+			if ((GetWindowLong(h, -20 /* GWL_EXSTYLE */) & 0x80 /* WS_EX_TOOLWINDOW */) != 0) return true;
+			RECT r;
+			if (GetClientRect(h, out r) && r.Right > r.Left && r.Bottom > r.Top) found.Add(h);
+			return true;
+		}, IntPtr.Zero);
+		return found.ToArray();
+	}
 	[DllImport("user32.dll", SetLastError = true)] public static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint access);
 	[DllImport("user32.dll")] public static extern bool SwitchDesktop(IntPtr desk);
 	[DllImport("user32.dll")] public static extern bool CloseDesktop(IntPtr desk);
@@ -68,7 +139,7 @@ public static class InsiderWin {
 	// WTS_CONNECTSTATE_CLASS of a session: 0 = WTSActive (a connected desktop)
 	public static int State(int session) {
 		IntPtr buf; int n;
-		if (!WTSQuerySessionInformation(IntPtr.Zero, session, 14 /* WTSConnectState */, out buf, out n)) return -1;
+		if (!WTSQuerySessionInformation(IntPtr.Zero, session, 8 /* WTSConnectState */, out buf, out n)) return -1;
 		try { return Marshal.ReadInt32(buf); } finally { WTSFreeMemory(buf); }
 	}
 
@@ -86,7 +157,9 @@ public static class InsiderWin {
 		GetWindowText(h, s, s.Capacity);
 		uint pid;
 		GetWindowThreadProcessId(h, out pid);
-		return "'" + s + "' (pid " + pid + ")";
+		var c = new StringBuilder(256);
+		GetClassName(h, c, c.Capacity);
+		return "'" + s + "' (class " + c + ", pid " + pid + ")";
 	}
 }
 '@
@@ -104,8 +177,8 @@ function Capture {
 	if ([InsiderWin]::State($session) -ne 0) { Answer 'window.txt' 'session disconnected'; return }
 	$logonui = Get-Process -Name LogonUI -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $session }
 	if ([InsiderWin]::Locked() -or $logonui) { Answer 'window.txt' 'session locked'; return }
-	$h = $p.MainWindowHandle
-	if ($h -eq [IntPtr]::Zero) { throw "insider.exe pid $($p.Id) has no main window" }
+	$h = Window $p
+	Log "capture: insider pid $($p.Id), window $h"
 	# in front: restored, raised (a topmost round trip raises it even when the foreground lock refuses
 	# SetForegroundWindow to a background process); then a frame presented after the raise is awaited
 	$before = Frame
@@ -128,37 +201,128 @@ function Capture {
 	if (-not [InsiderWin]::ClientToScreen($h, [ref]$pt)) { throw 'ClientToScreen failed' }
 	$w = $r.Right - $r.Left; $hgt = $r.Bottom - $r.Top
 	if ($w -le 0 -or $hgt -le 0) { throw "the window's client area is ${w}x${hgt}" }
-	# a covered window cannot be evidence: the window under the client centre must be insider's
-	$centre = New-Object InsiderWin+POINT
-	$centre.X = $pt.X + [int]($w / 2); $centre.Y = $pt.Y + [int]($hgt / 2)
-	$top = [InsiderWin]::GetAncestor([InsiderWin]::WindowFromPoint($centre), 2)  # GA_ROOT
-	if ($top -ne $h) {
-		$what = "covered: the window at the client centre is $([InsiderWin]::Describe($top)), not insider's"
-		Answer 'window.txt' $what
-		throw "insider's window could not be brought to the front ($what)"
+	# only what the desktop really shows of the client area: on the monitor and clear of the taskbar
+	# (its work area); off-screen parts would read black and the taskbar would read as content
+	$mi = New-Object InsiderWin+MONITORINFO
+	$mi.cbSize = [System.Runtime.InteropServices.Marshal]::SizeOf($mi)
+	$mon = [InsiderWin]::MonitorFromWindow($h, 2)  # MONITOR_DEFAULTTONEAREST
+	if (-not [InsiderWin]::GetMonitorInfo($mon, [ref]$mi)) { throw 'GetMonitorInfo failed' }
+	$work = $mi.rcWork
+	$x0 = [math]::Max($pt.X, $work.Left); $y0 = [math]::Max($pt.Y, $work.Top)
+	$x1 = [math]::Min($pt.X + $w, $work.Right); $y1 = [math]::Min($pt.Y + $hgt, $work.Bottom)
+	$cw = $x1 - $x0; $ch = $y1 - $y0
+	$share = if ($cw -gt 0 -and $ch -gt 0) { [math]::Round(100.0 * $cw * $ch / ($w * $hgt), 1) } else { 0 }
+	$clip = "client ${w}x${hgt} at $($pt.X),$($pt.Y); work area $($work.Left),$($work.Top)-$($work.Right),$($work.Bottom); visible ${cw}x${ch} at client $($x0 - $pt.X),$($y0 - $pt.Y) ($share %)"
+	if ($share -lt 50) {
+		Answer 'window.txt' "too little on screen: $clip"
+		throw "under half of insider's client area is on screen clear of the taskbar ($clip)"
 	}
-	$bmp = New-Object System.Drawing.Bitmap $w, $hgt
-	try {
-		$g = [System.Drawing.Graphics]::FromImage($bmp)
-		try { $g.CopyFromScreen($pt.X, $pt.Y, 0, 0, $bmp.Size) } finally { $g.Dispose() }
-		$bmp.Save((Here 'window.tmp.png'), [System.Drawing.Imaging.ImageFormat]::Png)
-	} finally { $bmp.Dispose() }
+	# a covered window cannot be evidence: insider's window must be the one under the centre and under
+	# each corner of the visible part (inset a few pixels from its edges)
+	$inset = 8
+	# each coordinate in parentheses: in a list the comma binds tighter than + and -
+	$probes = @(
+		@([int](($x0 + $x1) / 2), [int](($y0 + $y1) / 2)),
+		@(($x0 + $inset), ($y0 + $inset)), @(($x1 - 1 - $inset), ($y0 + $inset)),
+		@(($x0 + $inset), ($y1 - 1 - $inset)), @(($x1 - 1 - $inset), ($y1 - 1 - $inset)))
+	foreach ($q in $probes) {
+		$at = New-Object InsiderWin+POINT
+		$at.X = $q[0]; $at.Y = $q[1]
+		$top = [InsiderWin]::GetAncestor([InsiderWin]::WindowFromPoint($at), 2)  # GA_ROOT
+		if ($top -ne $h) {
+			$what = "covered: the window at $($at.X),$($at.Y) is $([InsiderWin]::Describe($top)), not insider's"
+			Answer 'window.txt' $what
+			throw "insider's window could not be brought to the front ($what)"
+		}
+	}
+	# insider's own frames around the screen copy: the live values (percentages, meters, process rows)
+	# change between frames, and the desktop may lag the latest present by a frame. So three shots, prev,
+	# before and after, with the copy between before and after. Insider writes the dump (its present count)
+	# before it serves a shot, so the count read after each shot is that shot's frame. The copy counts only
+	# when prev, before and after are at most one present apart each: then no other frame was presented in
+	# between, and the screen shows one of the three. Otherwise it is taken again, until a deadline (a poll,
+	# not a sleep).
+	# First a reference frame at least 2 s older than the copy: the sampler changes values every ~500 ms,
+	# so the screen must differ from it where insider's frames do (a frozen window would not); waited for
+	# by a poll on the clock and on the dump's frame count (frames presented since), up to a deadline.
+	Shot 'canvas-ref.png'
+	$refFrame = Frame
+	$refAt = Get-Date
+	$until = $refAt.AddSeconds(15)
+	while (((Get-Date) - $refAt).TotalSeconds -lt 2 -or (Frame) -le $refFrame) {
+		if ((Get-Date) -ge $until) { throw "insider presented no frame in 15 s after the reference frame $refFrame" }
+		Start-Sleep -Milliseconds 50
+	}
+	$until = (Get-Date).AddSeconds(30)
+	$tries = 0
+	while ($true) {
+		$tries++
+		Shot 'canvas-prev.png'
+		$prev = Frame
+		Shot 'canvas-before.png'
+		$shown = Frame
+		$bmp = New-Object System.Drawing.Bitmap $cw, $ch
+		try {
+			$g = [System.Drawing.Graphics]::FromImage($bmp)
+			try { $g.CopyFromScreen($x0, $y0, 0, 0, $bmp.Size) } finally { $g.Dispose() }
+			Shot 'canvas-after.png'
+			$now = Frame
+			if ($prev -ge 0 -and ($shown - $prev) -le 1 -and ($now - $shown) -le 1) {
+				$bmp.Save((Here 'window.tmp.png'), [System.Drawing.Imaging.ImageFormat]::Png)
+				break
+			}
+		} finally { $bmp.Dispose() }
+		if ((Get-Date) -ge $until) {
+			throw "no clean screen copy in $tries tries in 30 s (last: frames $prev, $shown, $now)"
+		}
+	}
+	# where window.png sits in those frames
+	Answer 'window-clip.txt' "$($x0 - $pt.X) $($y0 - $pt.Y) $cw $ch"
 	Move-Item -Force -LiteralPath (Here 'window.tmp.png') -Destination (Here 'window.png')
-	Answer 'window.txt' "captured ${w}x${hgt} (window raised to the front, input focus moved to it)"
+	Answer 'window.txt' "captured ${cw}x${ch} ($clip; window raised to the front, input focus moved to it; frames $prev, $shown, $now, try $tries; reference frame $refFrame, $([math]::Round(((Get-Date) - $refAt).TotalSeconds, 1)) s before)"
 }
 
-while ((Get-Date) -lt $deadline -and -not (Test-Path (Here 'rc.txt'))) {
-	if (Test-Path (Here 'capture.req')) {
-		Remove-Item -Force -LiteralPath (Here 'capture.req')
-		try { Capture; Answer 'capture.ok' 'done' } catch { Answer 'capture.err' "$_" }
+# insider.exe is gone for good when it has not been seen for this long: at the start (run.cmd starts it
+# after this script) a cold start may take a while; once it ran, a moment covers a process lookup that
+# missed it
+$startGrace = 60
+$grace = 5
+$seen = $false
+$lastSeen = Get-Date
+Log "agent pid $PID started in session $([System.Diagnostics.Process]::GetCurrentProcess().SessionId) for $exe"
+try {
+	while ($true) {
+		if (Test-Path (Here 'rc.txt')) { Log "stopping: insider exited (rc.txt: $((Get-Content -Raw (Here 'rc.txt')).Trim()))"; break }
+		if (Test-Path (Here 'agent.stop')) { Log 'stopping: agent.stop'; break }
+		if (Running) {
+			if (-not $seen) { Log 'insider.exe is running' }
+			$seen = $true; $lastSeen = Get-Date
+		} elseif (((Get-Date) - $lastSeen).TotalSeconds -ge $(if ($seen) { $grace } else { $startGrace })) {
+			Log "stopping: insider.exe $(if ($seen) { "gone for $grace s" } else { "not started within $startGrace s" })"
+			break
+		}
+		if (Test-Path (Here 'capture.req')) {
+			Remove-Item -Force -LiteralPath (Here 'capture.req')
+			Log 'capture.req'
+			try { Capture; Answer 'capture.ok' 'done'; Log 'capture.ok' } catch { Fault 'capture' $_; Answer 'capture.err' "$_" }
+		}
+		if (Test-Path (Here 'close.req')) {
+			Remove-Item -Force -LiteralPath (Here 'close.req')
+			Log 'close.req'
+			try {
+				$p = Insider
+				$h = Window $p
+				# WM_CLOSE to the window itself: what its close button sends
+				if (-not [InsiderWin]::PostMessage($h, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)) {
+					throw "PostMessage(WM_CLOSE) to window $h failed (error $([System.Runtime.InteropServices.Marshal]::GetLastWin32Error()))"
+				}
+				Answer 'close.ok' $p.Id
+				Log "close.ok: WM_CLOSE posted to window $h of pid $($p.Id)"
+			} catch { Fault 'close' $_; Answer 'close.err' "$_" }
+		}
+		Start-Sleep -Milliseconds 200
 	}
-	if (Test-Path (Here 'close.req')) {
-		try {
-			$p = Insider
-			if (-not $p.CloseMainWindow()) { throw "insider.exe pid $($p.Id) has no main window to close" }
-			Answer 'close.ok' $p.Id
-		} catch { Answer 'close.err' "$_" }
-		break
-	}
-	Start-Sleep -Milliseconds 200
+} catch {
+	Fault 'agent' $_
+	throw
 }
