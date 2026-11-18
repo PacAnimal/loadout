@@ -441,8 +441,6 @@ impl Running {
 
     /// New size or scale: metrics, grid, caps and the app's width.
     fn relayout(&mut self) {
-        #[cfg(target_os = "macos")]
-        titlebar::sync(&self.window);
         let scale = self.window.scale_factor();
         let px = self.px();
         let (cols, _) = self.screen.set_size(scale, px);
@@ -676,7 +674,7 @@ impl Gui {
         let display = window.window_handle().map_or("other", |h| display_name(&h.as_raw()));
         eprintln!("insider: gui display {display}");
         #[cfg(target_os = "macos")]
-        titlebar::sync(&window);
+        titlebar::keep_system_title_bar(&window);
         let fonts = Fonts::load()?;
         let size = window.inner_size();
         let px = (size.width, size.height);

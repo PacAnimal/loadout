@@ -111,6 +111,8 @@ pub struct Mask {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Key {
     ch: char,
+    /// the shaped glyph, 0 for `ch`'s own
+    glyph: u16,
     face: Face,
     px: u32,
     cell: (u16, u16),
@@ -119,6 +121,8 @@ struct Key {
 pub struct Fonts {
     regular: Font,
     bold: Font,
+    /// the same faces for shaping (regular, bold)
+    shapers: [rustybuzz::Face<'static>; 2],
     cache: RefCell<HashMap<Key, Rc<Mask>>>,
     /// cells measured as macOS kitty does (CoreText), else as kitty elsewhere (FreeType): this OS's
     /// by default; the goldens pin one so they hold on every OS
@@ -131,6 +135,10 @@ impl std::fmt::Debug for Fonts {
     }
 }
 
+fn shaper(bytes: &'static [u8]) -> io::Result<rustybuzz::Face<'static>> {
+    rustybuzz::Face::from_slice(bytes, 0).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "font"))
+}
+
 fn parse(bytes: &'static [u8]) -> io::Result<Font> {
     Font::from_bytes(bytes, FontSettings::default()).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
@@ -140,6 +148,7 @@ impl Fonts {
         Ok(Self {
             regular: parse(REGULAR)?,
             bold: parse(BOLD)?,
+            shapers: [shaper(REGULAR)?, shaper(BOLD)?],
             cache: RefCell::new(HashMap::new()),
             coretext: cfg!(target_os = "macos"),
         })
@@ -189,6 +198,23 @@ impl Fonts {
     /// Mask of a grid character placed relative to the cell top-left. Space and other blank
     /// characters give `None`; characters missing from the font give a hollow box.
     pub fn cell_glyph(&self, ch: char, bold: bool, m: &CellMetrics) -> Option<Rc<Mask>> {
+        self.shaped_glyph(ch, 0, bold, m)
+    }
+
+    /// The glyphs `text` shapes to in the regular or `bold` face, one per char, as kitty shapes a run
+    /// of cells (HarfBuzz, the font's default features: JetBrains Mono's contextual alternates and
+    /// ligatures); `None` when the run does not map one glyph to one char.
+    pub fn shape(&self, text: &str, bold: bool) -> Option<Vec<u16>> {
+        let mut buf = rustybuzz::UnicodeBuffer::new();
+        buf.push_str(text);
+        let out = rustybuzz::shape(&self.shapers[usize::from(bold)], &[], buf);
+        let glyphs: Vec<u16> = out.glyph_infos().iter().map(|g| g.glyph_id as u16).collect();
+        (glyphs.len() == text.chars().count()).then_some(glyphs)
+    }
+
+    /// [`Fonts::cell_glyph`] drawn as the shaped glyph `glyph` of its face (0: `ch`'s own). Box drawing
+    /// stays procedural, as kitty draws it.
+    pub fn shaped_glyph(&self, ch: char, glyph: u16, bold: bool, m: &CellMetrics) -> Option<Rc<Mask>> {
         if ch.is_whitespace() || ch.is_control() || ch == '\u{2800}' {
             return None;
         }
@@ -197,8 +223,11 @@ impl Fonts {
         } else {
             Face::Regular
         };
+        // a glyph shaped in the bold face means nothing in the regular one
+        let glyph = if bold == (face == Face::Bold) { glyph } else { 0 };
         let key = Key {
             ch,
+            glyph,
             face,
             px: m.px.to_bits(),
             cell: m.cell(),
@@ -210,7 +239,11 @@ impl Fonts {
             if !self.has_glyph(face, ch) {
                 return hollow_box(m);
             }
-            let (gm, data) = self.font(face).rasterize(ch, m.px);
+            let (gm, data) = if glyph == 0 {
+                self.font(face).rasterize(ch, m.px)
+            } else {
+                self.font(face).rasterize_indexed(glyph, m.px)
+            };
             Mask {
                 x: gm.xmin,
                 y: i32::from(m.baseline) - gm.ymin - gm.height as i32,
@@ -495,6 +528,25 @@ mod tests {
         let n = f.cached_len();
         f.cell_glyph('A', false, &m);
         assert_eq!(f.cached_len(), n, "cached");
+    }
+
+    #[test]
+    fn shaping_takes_the_fonts_contextual_glyphs() {
+        let f = Fonts::load().unwrap();
+        let colon = f.regular.lookup_glyph_index(':');
+        // as kitty shows a time: JetBrains Mono raises the colon between digits
+        let time = f.shape("0:00:06", false).unwrap();
+        assert_eq!(time.len(), 7);
+        assert_ne!(time[1], colon, "{time:?}");
+        assert_eq!(
+            f.shape("a: b", false).unwrap()[1],
+            colon,
+            "a colon after a letter stays"
+        );
+        let m = f.metrics(1.0);
+        let raised = f.shaped_glyph(':', time[1], false, &m).unwrap();
+        let plain = f.cell_glyph(':', false, &m).unwrap();
+        assert!(raised.y < plain.y, "{} vs {}", raised.y, plain.y);
     }
 
     #[test]

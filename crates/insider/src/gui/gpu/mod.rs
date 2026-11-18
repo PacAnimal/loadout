@@ -1085,7 +1085,7 @@ impl Renderer {
             return;
         };
         let frame_view = frame_view.clone();
-        let pipeline = self.blit_pipeline(format, present_alpha(alpha));
+        let pipeline = self.blit_pipeline(format, present_alpha(alpha, self.info().backend));
         let device = &self.gpu.device;
         if self.present_bind.as_ref().is_none_or(|(v, _)| *v != frame_view) {
             let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1212,7 +1212,12 @@ impl Presenter {
     /// Whether the window shows the frame's opacity: a translucent window on a surface that composites
     /// alpha. Known once the first frame configured the surface.
     pub fn translucent(&self) -> bool {
-        self.config.as_ref().is_some_and(|c| present_alpha(c.alpha_mode) != 0)
+        self.config.as_ref().is_some_and(|c| {
+            !matches!(
+                c.alpha_mode,
+                wgpu::CompositeAlphaMode::Opaque | wgpu::CompositeAlphaMode::Auto | wgpu::CompositeAlphaMode::Inherit
+            )
+        })
     }
 }
 
@@ -1226,10 +1231,13 @@ fn alpha_mode(offered: &[wgpu::CompositeAlphaMode], translucent: bool) -> wgpu::
     pick.or_else(|| offered.first().copied()).unwrap_or(M::Auto)
 }
 
-/// The present shader's `ALPHA` for a surface alpha mode: 0 opaque, 1 premultiplied, 2 straight.
-fn present_alpha(mode: wgpu::CompositeAlphaMode) -> u32 {
+/// The present shader's `ALPHA` for a surface alpha mode on `backend`: 0 opaque, 1 premultiplied,
+/// 2 straight. Core Animation composites a Metal layer's contents as premultiplied, whatever the mode
+/// is called (measured: straight colour came out divided by the alpha once more than kitty's).
+fn present_alpha(mode: wgpu::CompositeAlphaMode, backend: wgpu::Backend) -> u32 {
     match mode {
         wgpu::CompositeAlphaMode::PreMultiplied => 1,
+        wgpu::CompositeAlphaMode::PostMultiplied if backend == wgpu::Backend::Metal => 1,
         wgpu::CompositeAlphaMode::PostMultiplied => 2,
         _ => 0,
     }
@@ -1275,8 +1283,14 @@ mod tests {
         assert_eq!(alpha_mode(&[M::Opaque], true), M::Opaque);
         assert_eq!(alpha_mode(&[], true), M::Auto);
         assert_eq!(
-            [M::Opaque, M::Auto, M::Inherit, M::PreMultiplied, M::PostMultiplied].map(present_alpha),
+            [M::Opaque, M::Auto, M::Inherit, M::PreMultiplied, M::PostMultiplied]
+                .map(|m| present_alpha(m, wgpu::Backend::Vulkan)),
             [0, 0, 0, 1, 2]
+        );
+        assert_eq!(
+            [M::Opaque, M::PreMultiplied, M::PostMultiplied].map(|m| present_alpha(m, wgpu::Backend::Metal)),
+            [0, 1, 1],
+            "Core Animation composites premultiplied"
         );
     }
 

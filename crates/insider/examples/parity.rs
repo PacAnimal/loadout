@@ -6,6 +6,10 @@
 //!                   --cols N --rows M --origin X,Y --cell W,H [--gui-grid N,M] [--images SPEC] --pad P --scale S
 //!                   --backdrop RRGGBB --alpha A --bg RRGGBB --out DIR --name NAME
 //!   parity self-check (the compare options without --gui/--shot/--gui-text)
+//!   parity window   IMAGE OUT BACKDROP      a macOS window capture (straight RGBA, title bar on top): prints the
+//!                                           title bar's height, the rows its separator covers of the content,
+//!                                           and its colour; writes the content over BACKDROP
+//!   compare … [--chrome-top N]               N rows of window chrome over the content's top: not padding
 //!
 //! compare checks (0) the two screens' text, (a) geometry, (b) every text cell, (c) transparency, (d) the
 //! graph (image) cells, and (e) that the GUI's own shot is what reached the screen; prints the numbers, on
@@ -37,6 +41,8 @@ const MIN_IMAGE_CORR: f64 = 0.8;
 const MAX_IMAGE_MAD: f64 = 24.0;
 /// GUI shot against the window capture: per-channel tolerance and the share of pixels within it
 const TOL_SHOT: i32 = 6;
+/// Logical px of a macOS window's rounded bottom corners the padding check leaves out.
+const WINDOW_CORNER: i64 = 24;
 const MIN_SHOT_MATCH: f64 = 0.995;
 /// geometry search around kitty's grid, px
 const SEARCH: i64 = 3;
@@ -400,6 +406,8 @@ struct Params {
     /// the cells the graph images cover, from the GUI dump's `images:` line (`C,R WxH …` or `-`);
     /// without it a blank cell with ink counts as image
     images: Option<Vec<(i64, i64, i64, i64)>>,
+    /// rows of window chrome (macOS's title bar separator) over the content's top
+    chrome_top: i64,
     pad: i64,
     scale: i64,
     backdrop: Rgb,
@@ -462,12 +470,16 @@ fn solve(seen: Rgb, p: &Params) -> (String, f64) {
 }
 
 /// Mean colour and worst distance from `want` of the padding pixels (outside the grid's origin band).
-fn padding(img: &Img, g: Grid, want: Rgb) -> Option<(Rgb, i32, usize)> {
+/// The padding pixels, but for a `corner` px square at each bottom corner: macOS rounds a window's
+/// corners there, cutting them out of its capture. (mode, worst distance from `want`, pixels)
+fn padding(img: &Img, g: Grid, want: Rgb, (corner, chrome): (i64, i64)) -> Option<(Rgb, i32, usize)> {
+    let (w, h) = (img.w as i64, img.h as i64);
     let mut v = Vec::new();
-    for y in 0..img.h as i64 {
-        for x in 0..img.w as i64 {
-            if x < g.ox || y < g.oy {
-                v.push(img.px[(y * img.w as i64 + x) as usize]);
+    for y in 0..h {
+        for x in 0..w {
+            let rounded = y >= h - corner && (x < corner || x >= w - corner);
+            if (x < g.ox || y < g.oy) && !rounded && y >= chrome {
+                v.push(img.px[(y * w + x) as usize]);
             }
         }
     }
@@ -643,8 +655,9 @@ fn compare(
     );
 
     // (c) transparency: the default background is bg at alpha over the backdrop, in both
-    let kp = padding(k, kg, expect);
-    let gp = padding(g, gg, expect);
+    let chrome = (WINDOW_CORNER * p.scale, p.chrome_top);
+    let kp = padding(k, kg, expect, chrome);
+    let gp = padding(g, gg, expect, chrome);
     let pad_line = |name: &str, pp: Option<(Rgb, i32, usize)>, r: &mut Report| -> bool {
         match pp {
             Some((c, worst, n)) => {
@@ -857,7 +870,12 @@ fn wider(k: &Img, g: Grid) -> Img {
 fn self_check(k: &Img, kt: Option<&[Vec<char>]>, p: &Params) -> bool {
     // the thresholds are checked, not the theme: the default background is what kitty shows
     let mut own = p.clone();
-    if let Some((seen, _, _)) = padding(k, p.grid, composite(p.bg, p.alpha, p.backdrop)) {
+    if let Some((seen, ..)) = padding(
+        k,
+        p.grid,
+        composite(p.bg, p.alpha, p.backdrop),
+        (WINDOW_CORNER * p.scale, p.chrome_top),
+    ) {
         own.bg = hex(&solve(seen, p).0).unwrap_or(p.bg);
         println!(
             "self-check: kitty's default background {} (from its padding {})",
@@ -941,6 +959,7 @@ impl Opts {
             },
             gui_grid: self.opt("gui-grid").map(|_| self.pair("gui-grid")).transpose()?,
             images: self.opt("images").map(image_cells).transpose()?,
+            chrome_top: self.opt("chrome-top").map_or(Ok(0), |_| self.num("chrome-top"))?,
             pad: self.num("pad")?,
             scale: self.num("scale")?,
             backdrop: hex(self.get("backdrop")?)?,
@@ -950,8 +969,54 @@ impl Opts {
     }
 }
 
+/// A macOS window capture's title bar: the rows above the content, which starts where the middle
+/// column takes the opacity of the content's padding (the left column halfway down); the title bar is
+/// opaque, its separator line, drawn over the content's first row, neither. Returns (opaque rows,
+/// separator rows, mode colour of the opaque middle half).
+fn title_bar(img: &Img) -> Result<(usize, usize, Rgb), String> {
+    let alpha = img
+        .alpha
+        .as_ref()
+        .ok_or("the window capture has no alpha: is the window translucent?")?;
+    let at = |x: usize, y: usize| alpha[y * img.w + x];
+    let content = at(2, img.h / 2);
+    if content == 255 {
+        return Err("the content is opaque: the window shows no windowOpacity".into());
+    }
+    let x = img.w / 2;
+    let h = (0..img.h)
+        .find(|&y| at(x, y) == content)
+        .ok_or("no row with the content's opacity")?;
+    let opaque = (0..h).take_while(|&y| at(x, y) == 255).count();
+    let (x0, x1) = (img.w / 4, img.w * 3 / 4);
+    let colour = mode(
+        (0..opaque)
+            .flat_map(|y| (x0..x1).map(move |x| (x, y)))
+            .map(|(x, y)| img.px[y * img.w + x]),
+    );
+    Ok((opaque, h - opaque, colour))
+}
+
+/// The content below a title bar `top` rows tall, composited over `backdrop` as the desktop would.
+fn flatten(img: &Img, top: usize, backdrop: Rgb) -> Vec<Rgb> {
+    let alpha = img.alpha.as_deref();
+    (top * img.w..img.w * img.h)
+        .map(|i| composite(img.px[i], alpha.map_or(1.0, |a| f64::from(a[i]) / 255.0), backdrop))
+        .collect()
+}
+
 fn run(args: &[String]) -> Result<bool, String> {
     match args.first().map(String::as_str) {
+        Some("window") => {
+            let [_, img, out, backdrop] = args else {
+                return Err("usage: parity window IMAGE OUT BACKDROP".into());
+            };
+            let img = read_png(Path::new(img))?;
+            let (top, chrome, colour) = title_bar(&img)?;
+            write_png(Path::new(out), img.w, img.h - top, &flatten(&img, top, hex(backdrop)?))?;
+            println!("{top} {chrome} {}", hexs(colour).trim_start_matches('#'));
+            Ok(true)
+        }
         Some("calibrate") => {
             let [_, img, cols, rows, fg] = args else {
                 return Err("usage: parity calibrate IMAGE COLS ROWS FG".into());

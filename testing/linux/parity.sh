@@ -205,25 +205,38 @@ run_scale() {
 		GUI_PID="$SPAWNED" VIEW_PID="$SPAWNED"
 		wait_for "gui: a frame was presented" 30 gui_frame_above 0
 		wait_for "gui (pid $GUI_PID) is a window in sway" 15 window_px
-		wait_for "gui: its window is $want px" 15 at_size
-		wait_for "gui: dump reports $want px" 15 gui_size_is "$want"
 		gui_page() { [[ "$(gui_rows)" == *"$title"* ]]; }
-		wait_for "gui: shows $title" 15 gui_page
-		WANT_PX="$want" capture "$page-gui"
-		gui_rows >"$OUT_D/$page-gui.txt"
-		IMAGES="$(gui_header images)"
-		# a shot of a window that moved off the size since the capture is asked for again
-		rm -f "$WORK/shot.png"
-		touch "$WORK/shot.png.req"
-		shot_at_size() {
-			[ -s "$WORK/shot.png" ] && [ ! -e "$WORK/shot.png.req" ] || return 1
-			[ "$(identify -format '%wx%h' "$WORK/shot.png")" = "$want" ] && return 0
-			at_size
+		# the window's pixels, its text and its own shot, all at kitty's size: a window that moved off it
+		# meanwhile (winit may ask for its size again after the first configure) is taken again
+		# each try that does not hold says why in gui-take.log
+		gui_take() {
+			local log="$OUT_D/$page-gui-take.log" frame size
+			at_size || { echo "window ${WW:-?}x${WH:-?} at ${LX:-?},${LY:-?}, resized" >>"$log"; return 1; }
+			gui_size_is "$want" || { echo "dump: $(gui_header size)" >>"$log"; return 1; }
+			gui_page || { echo "dump shows no $title" >>"$log"; return 1; }
+			LAST_SUM=''
+			WANT_PX="$want" capture_once "$page-gui"
+			WANT_PX="$want" capture_once "$page-gui" || { echo "captures differ or ${WW}x${WH}" >>"$log"; return 1; }
+			# the text and the size it was drawn at from one read of the dump: one frame
+			frame="$(cat "$DUMP")"
+			size="$(sed -n 's/^size: //p' <<<"$frame")"
+			[[ $size =~ ^[0-9]+x[0-9]+\ ${want}\ scale ]] || { echo "dump moved: $size" >>"$log"; return 1; }
+			awk 'h && /^[a-z]+: / { next } { h = 0; print }' h=1 <<<"$frame" >"$WORK/gui.txt"
+			IMAGES="$(sed -n 's/^images: //p' <<<"$frame")"
 			rm -f "$WORK/shot.png"
 			touch "$WORK/shot.png.req"
-			false
+			local deadline=$((SECONDS + 10))
+			until [ -s "$WORK/shot.png" ] && [ ! -e "$WORK/shot.png.req" ]; do
+				[ "$SECONDS" -lt "$deadline" ] || { echo "no shot within 10 s" >>"$log"; return 1; }
+				sleep 0.2
+			done
+			size="$(identify -format '%wx%h' "$WORK/shot.png")"
+			[ "$size" = "$want" ] || { echo "shot $size" >>"$log"; return 1; }
+			window_px && [ "${WW}x${WH}" = "$want" ] || { echo "window moved to ${WW}x${WH}" >>"$log"; return 1; }
 		}
-		wait_for "gui: INSIDER_GUI_SHOT served at $want px" 30 shot_at_size
+		wait_for "gui: window, text and shot all at $want px" 60 gui_take
+		cp "$WORK/$page-gui.png" "$OUT_D/$page-gui.png"
+		cp "$WORK/gui.txt" "$OUT_D/$page-gui.txt"
 		cp "$WORK/shot.png" "$OUT_D/$page-shot.png"
 		stop_pids "$GUI_PID"
 		GUI_PID=''

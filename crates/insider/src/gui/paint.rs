@@ -390,7 +390,8 @@ struct Pen<'a> {
     look: Look,
 }
 
-/// Grid text of `style` at cell (col, row), one char per cell; for link overlays.
+/// Grid text of `style` at cell (col, row), one char per cell; for link overlays, which kitty draws as
+/// plain text (no underline).
 fn grid_text(ops: &mut Vec<Op>, (col, row): (u16, u16), text: &str, style: &Style, pen: Pen<'_>) {
     let Pen { fonts, m, look } = pen;
     let modifier = style.add_modifier;
@@ -415,7 +416,6 @@ fn grid_text(ops: &mut Vec<Op>, (col, row): (u16, u16), text: &str, style: &Styl
         if let Some(g) = fonts.cell_glyph(c, modifier.contains(Modifier::BOLD), m) {
             ops.push(glyph_op(x, y, g, fg, bg));
         }
-        underline(ops, x, y, u32::from(m.width), m, fg);
     }
 }
 
@@ -450,12 +450,46 @@ fn sized_text(ops: &mut Vec<Op>, (col, row, scale): (u16, u16, u8), text: &str, 
             alpha: bg_alpha(bg, look),
         });
     }
-    let bold = style.add_modifier.contains(Modifier::BOLD);
+    // the regular face even under SGR bold: kitty 0.49 draws OSC 66 text so (measured on macOS)
     for (i, c) in text.chars().enumerate() {
-        if let Some(g) = fonts.cell_glyph(c, bold, &big) {
+        if let Some(g) = fonts.cell_glyph(c, false, &big) {
             ops.push(glyph_op(x0 + i as i64 * i64::from(big.width), y0, g, fg, under));
         }
     }
+}
+
+/// The shaped glyph of each cell of row `y` (0: the char's own), shaping runs of cells in one face as
+/// kitty does; skipped and hidden cells end a run.
+fn row_glyphs(buf: &Buffer, y: u16, fonts: &Fonts) -> Vec<u16> {
+    let area = buf.area;
+    let mut out = vec![0; usize::from(area.width)];
+    let mut run = String::new();
+    let mut start = 0;
+    let mut bold = false;
+    let flush = |run: &mut String, start: usize, bold: bool, out: &mut Vec<u16>| {
+        if let Some(g) = fonts.shape(run, bold) {
+            out[start..start + g.len()].copy_from_slice(&g);
+        }
+        run.clear();
+    };
+    for x in area.left()..area.right() {
+        let c = &buf[(x, y)];
+        let i = usize::from(x - area.left());
+        if c.diff_option == CellDiffOption::Skip || c.modifier.contains(Modifier::HIDDEN) {
+            flush(&mut run, start, bold, &mut out);
+            start = i + 1;
+            continue;
+        }
+        let b = c.modifier.contains(Modifier::BOLD);
+        if b != bold {
+            flush(&mut run, start, bold, &mut out);
+            start = i;
+            bold = b;
+        }
+        run.push(c.symbol().chars().next().unwrap_or(' '));
+    }
+    flush(&mut run, start, bold, &mut out);
+    out
 }
 
 /// The drawing steps of one frame after the base fill and the images, in order: explicit cell
@@ -481,6 +515,7 @@ pub fn frame_ops(buf: &Buffer, overlays: &[Overlay], fonts: &Fonts, m: &CellMetr
         }
     }
     for y in area.top()..area.bottom() {
+        let glyphs = row_glyphs(buf, y, fonts);
         for x in area.left()..area.right() {
             let c = &buf[(x, y)];
             // skipped cells are the overlays' to draw
@@ -490,8 +525,9 @@ pub fn frame_ops(buf: &Buffer, overlays: &[Overlay], fonts: &Fonts, m: &CellMetr
             let (fg, bg, _) = cell_colors(c.fg, c.bg, c.modifier, look);
             let (px, py) = m.origin(x, y);
             let mut chars = c.symbol().chars();
+            let glyph = glyphs[usize::from(x - area.left())];
             if let Some(first) = chars.next()
-                && let Some(g) = fonts.cell_glyph(first, c.modifier.contains(Modifier::BOLD), m)
+                && let Some(g) = fonts.shaped_glyph(first, glyph, c.modifier.contains(Modifier::BOLD), m)
             {
                 ops.push(glyph_op(px, py, g, fg, bg));
             }
@@ -810,7 +846,7 @@ mod tests {
     }
 
     #[test]
-    fn link_overlay_is_underlined_text() {
+    fn link_overlay_is_plain_text() {
         let (fonts, m, mut canvas, mut buf) = setup(6, 1);
         for x in 0..4 {
             buf[(x, 0)].set_symbol("x").set_diff_option(CellDiffOption::Skip);
@@ -829,6 +865,8 @@ mod tests {
         }];
         paint(&mut canvas, &buf, &o, &[], &fonts, &m, Look::on(BG));
         let y = m.pad + underline_y(&m);
-        assert!((0..u32::from(4 * m.width)).all(|x| canvas.get(m.pad + x, y) == Some([0, 200, 0])));
+        let line = (0..u32::from(4 * m.width)).filter(|&x| canvas.get(m.pad + x, y) == Some([0, 200, 0]));
+        assert!(line.count() < usize::from(m.width), "no underline");
+        assert!(cell_px(&canvas, &m, 1, 0).contains(&[0, 200, 0]), "the text");
     }
 }

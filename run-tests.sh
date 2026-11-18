@@ -130,7 +130,7 @@ run_mac() {
 		echo "── Mac-native checks: skipped (this host is $(uname -s), not macOS) ──"
 		return "$LANE_SKIPPED"
 	fi
-	echo "── Mac-native checks (fmt, clippy, test) ──────────────────────────"
+	echo "── Mac-native checks (fmt, clippy, test, kitty/gui parity) ─────────"
 	cargo fmt --all --check || return 1
 	cargo clippy --workspace --all-targets -- -D warnings || return 1
 	# Metal presents nothing to a locked console, so tests/gui_smoke.rs may skip its GPU window runs then, but
@@ -138,10 +138,12 @@ run_mac() {
 	local root
 	root="$(/usr/sbin/ioreg -n Root -d1)" || return 1
 	if grep -qE '"CGSSessionScreenIsLocked" ?= ?Yes|"IOConsoleLocked" ?= ?Yes' <<<"$root"; then
-		echo "   note: the screen is locked, so the GPU window smoke tests are skipped (unlock to cover them)"
+		echo "   note: the screen is locked, so the GPU window smoke tests and the kitty/gui parity are skipped (unlock to cover them)"
 		INSIDER_ALLOW_LOCKED_SKIP=1 cargo test --workspace
 	else
-		cargo test --workspace
+		cargo test --workspace || return 1
+		# kitty with the reference config against the GUI, as windows on this display (testing/mac/parity.sh)
+		testing/mac/parity.sh
 	fi
 }
 
