@@ -272,7 +272,8 @@ impl Summary {
                 dashed_secondary: true,
                 ..ctx.view
             };
-            GraphWidget::new("summary.cpu.graph", "CPU")
+            // unlabelled: the card is titled CPU, and the row goes to the graph
+            GraphWidget::new("summary.cpu.graph", "")
                 .series(ids::CPU_TOTAL_UTILISATION, "Utilization")
                 .series(ids::CPU_TOTAL_KERNEL, "Kernel")
                 .render(
@@ -390,7 +391,8 @@ impl Summary {
             );
         }
         if graph.height >= 2 && graph.width > 0 {
-            GraphWidget::new("summary.mem.graph", "Memory")
+            // unlabelled: the card is titled Memory, and the row goes to the graph
+            GraphWidget::new("summary.mem.graph", "")
                 .series(ids::MEM_USED_PCT, "In use")
                 .render(f, graph, ctx.history, &ctx.view, ctx.slots, t);
         }

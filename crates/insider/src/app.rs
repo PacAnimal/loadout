@@ -65,8 +65,11 @@ pub struct App {
     pub pointer: PointerShape,
     /// area the sized wordmark overlay covers after the draw
     pub wordmark: Option<Rect>,
-    /// speed to return to when un-pausing
-    pub resume_speed: UpdateSpeed,
+    /// `p`: sampling paused for this session; never saved, `settings.update_speed` stays the speed to
+    /// resume at
+    pub paused: bool,
+    /// the sampling speed last given to the engine and the graph clock
+    speed_sent: UpdateSpeed,
     pub notice: Option<String>,
     pub quit: bool,
     /// a kitty in-band resize arrived; the loop re-reads sizes
@@ -124,10 +127,7 @@ impl App {
             settings.graph_pixels_per_update,
             settings.visual_frame_rate,
         );
-        let resume_speed = match settings.update_speed {
-            UpdateSpeed::Paused => UpdateSpeed::Medium,
-            s => s,
-        };
+        let speed_sent = settings.update_speed;
         Self {
             pages,
             current,
@@ -146,7 +146,8 @@ impl App {
             dragging_sidebar: false,
             pointer: PointerShape::Default,
             wordmark: None,
-            resume_speed,
+            paused: false,
+            speed_sent,
             notice: None,
             quit: false,
             resize_pending: false,
@@ -238,21 +239,34 @@ impl App {
         true
     }
 
+    /// The speed the engine samples at: paused for the session, else the saved one.
+    pub fn speed(&self) -> UpdateSpeed {
+        if self.paused {
+            UpdateSpeed::Paused
+        } else {
+            self.settings.update_speed
+        }
+    }
+
+    /// Gives the engine and the graph clock the current [`App::speed`] when it changed.
+    fn sync_speed(&mut self) {
+        let speed = self.speed();
+        if speed != self.speed_sent {
+            self.speed_sent = speed;
+            self.commands.push(Command::SetSpeed(speed));
+            self.clock.set_interval_ns(interval_ns(speed));
+        }
+    }
+
     /// Applies changed settings live, queues engine commands and saves.
     pub fn settings_changed(&mut self, old: &Settings) {
+        self.sync_speed();
         let s = &self.settings;
         if s == old {
             return;
         }
         if s.display_mode != old.display_mode {
             self.theme = theme_for(s, &self.caps);
-        }
-        if s.update_speed != old.update_speed {
-            self.commands.push(Command::SetSpeed(s.update_speed));
-            self.clock.set_interval_ns(interval_ns(s.update_speed));
-            if s.update_speed != UpdateSpeed::Paused {
-                self.resume_speed = s.update_speed;
-            }
         }
         if s.visual_frame_rate != old.visual_frame_rate {
             self.clock.set_fps(s.visual_frame_rate);
@@ -294,14 +308,18 @@ impl App {
             Action::GoPage(i) => self.go_page(*i),
             Action::Filter => self.overlay = Overlay::Filter,
             Action::Refresh => self.commands.push(Command::Refresh),
-            Action::Pause => {
-                self.settings.update_speed = match self.settings.update_speed {
-                    UpdateSpeed::Paused => self.resume_speed,
-                    _ => UpdateSpeed::Paused,
-                }
+            // a pause lasts for the session only; the saved speed is untouched, so insider never
+            // starts paused (with no data)
+            Action::Pause => self.paused = !self.paused,
+            // a new speed is a request to sample: it resumes too
+            Action::Faster => {
+                self.paused = false;
+                self.settings.update_speed = step_speed(self.settings.update_speed, true);
             }
-            Action::Faster => self.settings.update_speed = step_speed(self.settings.update_speed, true),
-            Action::Slower => self.settings.update_speed = step_speed(self.settings.update_speed, false),
+            Action::Slower => {
+                self.paused = false;
+                self.settings.update_speed = step_speed(self.settings.update_speed, false);
+            }
             Action::Tint => {
                 let i = DISPLAY_MODES
                     .iter()
@@ -682,11 +700,10 @@ impl App {
             ]);
             f.render_widget(Paragraph::new(line).style(theme.panel()), row);
         }
-        let paused = self.settings.update_speed == UpdateSpeed::Paused;
         let info = StatusInfo {
             frame: self.frame.as_ref(),
             speed: self.settings.update_speed,
-            paused,
+            paused: self.paused,
             uptime_visible: self.settings.uptime_visible,
         };
         chrome::draw_status(f, a.status, &info, &mut self.gauges, &theme);
@@ -909,6 +926,51 @@ mod tests {
     }
 
     #[test]
+    fn pause_is_for_the_session_only() {
+        let dir = std::env::temp_dir().join(format!("insider-pause-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("settings.json");
+        let mut a = App::new(
+            Settings {
+                update_speed: UpdateSpeed::Slow,
+                ..Settings::default()
+            },
+            Caps::default(),
+            None,
+        );
+        a.settings_path = Some(path.clone());
+        a.on_event(key('p'));
+        assert!(a.paused);
+        assert_eq!(a.speed(), UpdateSpeed::Paused);
+        assert_eq!(a.commands, vec![Command::SetSpeed(UpdateSpeed::Paused)]);
+        assert!(
+            render(&mut a, 160, 30).contains("PAUSED"),
+            "the status bar shows the pause"
+        );
+        // a save while paused (any setting change) writes the saved speed, not paused
+        a.on_event(key('t'));
+        let saved = Settings::load(&path);
+        assert_eq!(saved.settings.update_speed, UpdateSpeed::Slow);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap()).unwrap()["updateSpeed"],
+            "slow"
+        );
+        a.commands.clear();
+        a.on_event(key('p'));
+        assert!(!a.paused);
+        assert_eq!(a.speed(), UpdateSpeed::Slow, "sampling resumes at the saved speed");
+        assert_eq!(a.commands, vec![Command::SetSpeed(UpdateSpeed::Slow)]);
+        assert!(!render(&mut a, 160, 30).contains("PAUSED"));
+        // a new speed while paused resumes at it
+        a.on_event(key('p'));
+        a.commands.clear();
+        a.on_event(key('+'));
+        assert!(!a.paused);
+        assert_eq!(a.commands, vec![Command::SetSpeed(UpdateSpeed::Normal)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn start_page_precedence() {
         assert_eq!(
             App::new(Settings::default(), Caps::default(), Some("processes")).current,
@@ -1004,8 +1066,10 @@ mod tests {
         assert_eq!(a.settings.update_speed, UpdateSpeed::High);
         assert_eq!(a.commands, vec![Command::SetSpeed(UpdateSpeed::High)]);
         a.on_event(key('p'));
-        assert_eq!(a.settings.update_speed, UpdateSpeed::Paused);
+        assert!(a.paused);
+        assert_eq!(a.settings.update_speed, UpdateSpeed::High, "the saved speed stays");
         a.on_event(key('p'));
+        assert!(!a.paused);
         assert_eq!(a.settings.update_speed, UpdateSpeed::High);
         a.on_event(key('t'));
         assert_eq!(a.settings.display_mode, "mono");

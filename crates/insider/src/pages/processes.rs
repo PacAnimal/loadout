@@ -4,7 +4,7 @@ mod columns;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use insider_core::processes::{
     ProcKey, ProcRow, RankGlow, Sort, SortColumn, SortDirection, Tree, filter_rows, matches_filter, rows, sort_rows,
@@ -98,8 +98,10 @@ pub struct Processes {
     reveal: Option<ProcKey>,
     glow: RankGlow,
     glow_gen: Option<u64>,
-    /// sort the glow ranking was seeded under
-    glow_key: Option<Sort>,
+    /// sort (and whether frozen) the glow ranking was seeded under
+    glow_key: Option<(Sort, bool)>,
+    /// `f`: the row order is frozen; each process's place in it. Session only, never in settings.
+    frozen: Option<HashMap<ProcKey, usize>>,
     now_ns: u64,
     /// a glow was still fading at the last draw
     animating: bool,
@@ -169,6 +171,30 @@ fn with_ancestors<'a>(all: Vec<ProcRow<'a>>, filter: &str) -> Vec<ProcRow<'a>> {
     all.into_iter().zip(keep).filter_map(|(r, k)| k.then_some(r)).collect()
 }
 
+
+// keep updating: rows keep their places, new processes go at the end (in sort order among
+// themselves), exited ones drop out as they would. In tree mode it is the sibling order that holds
+// (the tree is built from the frozen list, children in list order). A new sort or the tree toggle
+// unfreezes.
+/// Updates the frozen places `ranks` for `sorted` (every row, filtered or not, in sort order, so a
+/// filter change moves nothing): rows gone lose their place, new rows get the next places in sort order.
+fn refreeze(ranks: &mut HashMap<ProcKey, usize>, sorted: &[ProcRow<'_>]) {
+    let present: HashSet<ProcKey> = sorted.iter().map(ProcRow::key).collect();
+    ranks.retain(|k, _| present.contains(k));
+    let mut next = ranks.values().max().map_or(0, |m| m + 1);
+    for r in sorted {
+        ranks.entry(r.key()).or_insert_with(|| {
+            next += 1;
+            next - 1
+        });
+    }
+}
+
+/// Puts `list` into the frozen order of `ranks` (stable: rows without a place keep their order, last).
+fn frozen_order(ranks: &HashMap<ProcKey, usize>, list: &mut [ProcRow<'_>]) {
+    list.sort_by_key(|r| ranks.get(&r.key()).copied().unwrap_or(usize::MAX));
+}
+
 fn hidden(s: &Settings, c: Col) -> bool {
     c != Col::Name && s.process_table_hidden_columns.iter().any(|h| h == c.id())
 }
@@ -232,6 +258,11 @@ impl Processes {
         self.matches
     }
 
+    /// Whether the row order is frozen (`f`).
+    pub fn frozen(&self) -> bool {
+        self.frozen.is_some()
+    }
+
     /// Rebuilds the display order from `frame`; returns the rows aligned with it.
     fn build<'f>(&mut self, frame: Option<&'f EngineFrame>, s: &Settings, filter: &str) -> Vec<ProcRow<'f>> {
         let Some(fr) = frame else {
@@ -251,10 +282,17 @@ impl Processes {
             .collect();
         // a new sort reorders everything; the next ranking only seeds the glow. The ranking is
         // over all rows, so a filter does not change it and does not reseed.
-        if self.glow_key != Some(sort) {
+        // freezing and unfreezing reorder at once too
+        let glow_key = (sort, self.frozen.is_some());
+        if self.glow_key != Some(glow_key) {
             self.glow.reseed();
-            self.glow_key = Some(sort);
+            self.glow_key = Some(glow_key);
             self.glow_gen = None;
+        }
+        if let Some(ranks) = &mut self.frozen {
+            let mut sorted = all.clone();
+            sort_rows(&mut sorted, sort, true);
+            refreeze(ranks, &sorted);
         }
         if self.glow_gen != Some(fr.derived.generation) {
             self.update_glow(&all, sort);
@@ -269,6 +307,9 @@ impl Processes {
         };
         self.matches = list.iter().filter(|r| matches_filter(r.record, filter)).count();
         sort_rows(&mut list, sort, true);
+        if let Some(ranks) = &self.frozen {
+            frozen_order(ranks, &mut list);
+        }
         let (list, order) = if tree_on {
             let tree = Tree::from_rows(&list);
             if let Some(k) = self.reveal
@@ -329,6 +370,11 @@ impl Processes {
     fn update_glow(&mut self, all: &[ProcRow<'_>], sort: Sort) {
         let mut ranked = all.to_vec();
         sort_rows(&mut ranked, sort, true);
+        // frozen, the ranking is the order shown: rows do not move, so nothing climbs; a newcomer
+        // goes to the end, out of the top window
+        if let Some(ranks) = &self.frozen {
+            frozen_order(ranks, &mut ranked);
+        }
         let keys: Vec<ProcKey> = ranked.iter().filter(|r| !r.is_exited()).map(ProcRow::key).collect();
         // the first ranking only seeds, so the first table does not light up
         self.glow.update(&keys, self.now_ns);
@@ -390,6 +436,8 @@ impl Processes {
         let Some(column) = col.sort() else {
             return;
         };
+        // a new sort re-sorts: no longer frozen
+        self.frozen = None;
         let cur = core_sort(s);
         let direction = if toggle && cur.column == column {
             match cur.direction {
@@ -534,6 +582,15 @@ impl Processes {
             "tree" => {
                 let on = !tree_enabled(ctx.settings);
                 set_tree(ctx.settings, on);
+                self.frozen = None;
+            }
+            "freeze" => {
+                self.frozen = match self.frozen {
+                    // the order shown now (on_event built it from the current frame); rows not shown
+                    // (collapsed, filtered out) get their places after them at the next build
+                    None => Some(self.order.iter().enumerate().map(|(i, e)| (e.key, i)).collect()),
+                    Some(_) => None,
+                };
             }
             "collapse" => {
                 let Some(e) = self.current() else {
@@ -639,6 +696,8 @@ impl Processes {
         let mut spans = Vec::new();
         for (i, &(c, x, w)) in cols.iter().enumerate() {
             let arrow = match (c.sort() == Some(sort.column), sort.direction) {
+                // frozen: the column no longer orders the rows
+                (true, _) if self.frozen.is_some() => " ■",
                 (true, SortDirection::Ascending) => " ▲",
                 (true, SortDirection::Descending) => " ▼",
                 _ => "",
@@ -943,6 +1002,7 @@ impl Page for Processes {
             b(&[Chord::ch('s')], "sort_next", "Processes: sort by next column"),
             b(&[Chord::ch('S')], "sort_prev", "Processes: sort by previous column"),
             b(&[Chord::ch('R')], "sort_reverse", "Processes: reverse sort direction"),
+            b(&[Chord::ch('f')], "freeze", "Processes: freeze / unfreeze row order"),
             b(&[Chord::ch('T')], "tree", "Processes: tree / flat view"),
             b(
                 &[Chord::key(K::Left)],
@@ -1059,6 +1119,10 @@ impl Page for Processes {
             if tree_enabled(ctx.settings) { "  Tree" } else { "  Flat" },
             t.accent(),
         ));
+        if self.frozen.is_some() {
+            // the page's own state, so on its info line (beside Sort) rather than the app's status bar
+            spans.push(Span::styled("  ■ ORDER FROZEN", t.warning()));
+        }
         if ctx.frame.is_none() {
             spans = vec![Span::styled("Waiting for first sample", t.label())];
         } else if ctx.frame.is_some_and(|fr| !fr.snapshot.processes.has_value()) {

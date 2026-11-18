@@ -364,7 +364,14 @@ impl Settings {
         let mut s = Settings::default();
         let mut r = Reader { obj, errors };
         // a bad or missing value loads as the default
-        r.token("updateSpeed", UpdateSpeed::from_key, &mut s.update_speed);
+        // insider never starts paused (a launch with no data looks broken).
+        // Older versions saved "paused" on `p`: it loads as the
+        // default, medium; pausing is a session state now (App::paused) and is never saved
+        r.token(
+            "updateSpeed",
+            |k| UpdateSpeed::from_key(k).filter(|s| *s != UpdateSpeed::Paused),
+            &mut s.update_speed,
+        );
         if r.get("visualFrameRate").is_some() {
             let mut fps = s.visual_frame_rate;
             r.uint("visualFrameRate", 0..=u64::from(u32::MAX), &mut fps);
@@ -801,7 +808,8 @@ impl Item {
                 s.graph_scroll = step_in(&[GraphScroll::Efficient, GraphScroll::Smooth], s.graph_scroll, delta)
             }
             Item::HighlightProcessUpdates => flip(&mut s.highlight_process_updates),
-            Item::UpdateSpeed => s.update_speed = step_in(&UpdateSpeed::ALL, s.update_speed, delta),
+            // only sampling speeds: a saved "paused" would start the next launch paused (`p` pauses)
+            Item::UpdateSpeed => s.update_speed = step_in(&SPEEDS, s.update_speed, delta),
             Item::DefaultPage => {
                 let cur = OFFERED_PAGES.iter().position(|p| *p == s.default_page).unwrap_or(0);
                 s.default_page = step_in(&OFFERED_PAGES, OFFERED_PAGES[cur], delta).into();
@@ -829,18 +837,20 @@ pub fn speed_label(speed: UpdateSpeed) -> String {
     }
 }
 
+/// The speeds a setting can hold, fastest first: every one but paused.
+pub const SPEEDS: [UpdateSpeed; 4] = [
+    UpdateSpeed::High,
+    UpdateSpeed::Medium,
+    UpdateSpeed::Normal,
+    UpdateSpeed::Slow,
+];
+
 /// One step along high … slow; stepping never pauses, and from paused it resumes at `slow`.
 pub fn step_speed(cur: UpdateSpeed, faster: bool) -> UpdateSpeed {
-    const RUN: [UpdateSpeed; 4] = [
-        UpdateSpeed::High,
-        UpdateSpeed::Medium,
-        UpdateSpeed::Normal,
-        UpdateSpeed::Slow,
-    ];
-    match RUN.iter().position(|s| *s == cur) {
+    match SPEEDS.iter().position(|s| *s == cur) {
         None => UpdateSpeed::Slow,
-        Some(i) if faster => RUN[i.saturating_sub(1)],
-        Some(i) => RUN[(i + 1).min(RUN.len() - 1)],
+        Some(i) if faster => SPEEDS[i.saturating_sub(1)],
+        Some(i) => SPEEDS[(i + 1).min(SPEEDS.len() - 1)],
     }
 }
 
@@ -1165,6 +1175,31 @@ mod tests {
         s.update_speed = UpdateSpeed::High;
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path).settings.update_speed, UpdateSpeed::High);
+    }
+
+    #[test]
+    fn a_saved_pause_loads_as_medium() {
+        let l = load_text(r#"{"schemaVersion":12,"updateSpeed":"paused"}"#);
+        assert_eq!(l.settings.update_speed, UpdateSpeed::Medium);
+        assert!(l.errors.is_empty(), "{:?}", l.errors);
+        assert_eq!(
+            load_text(r#"{"schemaVersion":12,"updateSpeed":"slow"}"#)
+                .settings
+                .update_speed,
+            UpdateSpeed::Slow
+        );
+    }
+
+    #[test]
+    fn the_speed_setting_never_offers_paused() {
+        let mut s = Settings::default();
+        let mut seen = Vec::new();
+        for _ in 0..SPEEDS.len() * 2 {
+            Item::UpdateSpeed.adjust(&mut s, 1);
+            seen.push(s.update_speed);
+        }
+        assert!(!seen.contains(&UpdateSpeed::Paused), "{seen:?}");
+        assert!(SPEEDS.iter().all(|v| seen.contains(v)), "{seen:?}");
     }
 
     #[test]

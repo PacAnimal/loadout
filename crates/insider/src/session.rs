@@ -29,7 +29,7 @@ impl Session {
     pub fn start(app: &App, wake: WakeFn) -> io::Result<Session> {
         let clock = Arc::new(MonotonicClock::new());
         let config = EngineConfig {
-            speed: app.settings.update_speed,
+            speed: app.speed(),
             derive: derive_options(&app.settings),
             clock: clock.clone(),
             wake: Some(wake),

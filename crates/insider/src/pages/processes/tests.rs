@@ -780,3 +780,219 @@ fn bindings_have_no_duplicates_or_global_clashes() {
         }
     }
 }
+
+fn freeze(p: &mut Processes, fr: &EngineFrame, s: &mut Settings) {
+    let mut ctx = EventCtx::new(Some(fr), s, "");
+    assert!(p.on_event(&PageEvent::Action("freeze"), &mut ctx));
+}
+
+/// pid and CPU text of each row in display order
+fn cpu_column(p: &mut Processes, fr: &EngineFrame, s: &Settings) -> Vec<(u32, String)> {
+    p.build(Some(fr), s, "")
+        .iter()
+        .map(|r| (r.key().pid, Col::Cpu.text(r)))
+        .collect()
+}
+
+#[test]
+fn frozen_order_holds_while_values_update() {
+    let rig = Rig::new();
+    let mut s = flat();
+    s.process_table_sort_column = "cpu".into();
+    let mut p = Processes::default();
+    let recs = |a: u64, b: u64, c: u64| {
+        vec![
+            rec(1, 0, "launchd", 10, a),
+            rec(20, 0, "Safari", 10, b),
+            rec(30, 0, "WebContent", 10, c),
+        ]
+    };
+    rig.tick(recs(0, 0, 0));
+    // 1 s later: 1 at 60 %, 20 at 30 %, 30 at 10 %
+    let fr = rig.tick(recs(600_000_000, 300_000_000, 100_000_000));
+    p.build(Some(&fr), &s, "");
+    assert_eq!(pids(&p), vec![1, 20, 30]);
+    freeze(&mut p, &fr, &mut s);
+    assert!(p.frozen());
+    // the ranking flips: 30 busiest, 1 idle
+    let fr = rig.tick(recs(600_000_000, 500_000_000, 1_000_000_000));
+    let cpu = cpu_column(&mut p, &fr, &s);
+    assert_eq!(
+        cpu.iter().map(|c| c.0).collect::<Vec<_>>(),
+        vec![1, 20, 30],
+        "order held"
+    );
+    // the values did update (CPU is smoothed, so 20 and 30 swap places by value, not order)
+    let num = |t: &str| t.trim_end_matches('%').parse::<f64>().unwrap();
+    let pct = |pid: u32| num(&cpu.iter().find(|c| c.0 == pid).unwrap().1);
+    assert!(pct(30) > pct(20), "{cpu:?}");
+    // unfreezing re-sorts
+    freeze(&mut p, &fr, &mut s);
+    assert!(!p.frozen());
+    let cpu = cpu_column(&mut p, &fr, &s);
+    let shown: Vec<f64> = cpu.iter().map(|c| num(&c.1)).collect();
+    assert!(shown.windows(2).all(|w| w[0] >= w[1]), "sorted by CPU again: {cpu:?}");
+    assert_eq!(cpu.iter().map(|c| c.0).collect::<Vec<_>>(), vec![1, 30, 20]);
+}
+
+#[test]
+fn frozen_order_appends_new_and_drops_exited() {
+    let rig = Rig::new();
+    let mut s = flat();
+    let mut p = Processes::default();
+    let fr = rig.tick(three([300, 200, 100]));
+    p.build(Some(&fr), &s, "");
+    freeze(&mut p, &fr, &mut s);
+    // two newcomers, both bigger than everyone: appended at the end, in sort order between them
+    let mut recs = three([100, 200, 300]);
+    recs.push(rec(40, 0, "big", 900, 0));
+    recs.push(rec(50, 0, "bigger", 1000, 0));
+    let fr = rig.tick(recs);
+    p.build(Some(&fr), &s, "");
+    assert_eq!(pids(&p), vec![1, 20, 30, 50, 40]);
+    // 20 exits: it is shown as exited in its place, then drops out once gone, the rest holding
+    let recs = vec![
+        rec(1, 0, "launchd", 1, 0),
+        rec(30, 20, "WebContent", 3, 0),
+        rec(40, 0, "big", 900, 0),
+        rec(50, 0, "bigger", 1000, 0),
+    ];
+    let fr = rig.tick(recs.clone());
+    p.build(Some(&fr), &s, "");
+    let shown = pids(&p);
+    assert_eq!(
+        shown.iter().filter(|&&pid| pid != 20).copied().collect::<Vec<_>>(),
+        vec![1, 30, 50, 40]
+    );
+    for _ in 0..30 {
+        rig.tick(recs.clone());
+    }
+    let fr = rig.tick(recs);
+    p.build(Some(&fr), &s, "");
+    assert_eq!(pids(&p), vec![1, 30, 50, 40]);
+    assert!(p.frozen());
+}
+
+#[test]
+fn sorting_or_tree_toggle_unfreezes() {
+    let rig = Rig::new();
+    let fr = rig.tick(three([300, 200, 100]));
+    for action in ["sort_next", "sort_prev", "sort_reverse", "tree"] {
+        let mut s = flat();
+        let mut p = Processes::default();
+        p.build(Some(&fr), &s, "");
+        freeze(&mut p, &fr, &mut s);
+        let mut ctx = EventCtx::new(Some(&fr), &mut s, "");
+        p.on_event(&PageEvent::Action(action), &mut ctx);
+        assert!(!p.frozen(), "{action}");
+    }
+    // and it re-sorts: frozen at memory order, reversed sort shows ascending memory
+    let mut s = flat();
+    let mut p = Processes::default();
+    p.build(Some(&fr), &s, "");
+    freeze(&mut p, &fr, &mut s);
+    let mut ctx = EventCtx::new(Some(&fr), &mut s, "");
+    p.on_event(&PageEvent::Action("sort_reverse"), &mut ctx);
+    p.build(Some(&fr), &s, "");
+    assert_eq!(pids(&p), vec![30, 20, 1]);
+    // a header click too
+    let mut a = app_with(fr, Caps::default());
+    a.settings.process_tree_enabled = false;
+    render(&mut a, 200, 50);
+    a.on_event(key('f'));
+    let screen = render(&mut a, 200, 50);
+    let (x, y) = find(&screen, "PID").unwrap();
+    a.on_event(click(x, y));
+    assert!(!render(&mut a, 200, 50).contains("ORDER FROZEN"));
+}
+
+#[test]
+fn frozen_tree_keeps_sibling_order() {
+    let rig = Rig::new();
+    let mut s = Settings::default();
+    assert!(tree_enabled(&s));
+    let mut p = Processes::default();
+    let fam = |a: u64, b: u64, c: u64, extra: bool| {
+        let mut v = vec![
+            rec(1, 0, "launchd", 1, 0),
+            rec(20, 1, "a", a, 0),
+            rec(30, 1, "b", b, 0),
+            rec(31, 30, "b-child", 1, 0),
+            rec(40, 1, "c", c, 0),
+        ];
+        if extra {
+            v.push(rec(50, 1, "d", 9999, 0));
+            v.push(rec(32, 30, "b-child2", 9999, 0));
+        }
+        v
+    };
+    let fr = rig.tick(fam(300, 200, 100, false));
+    p.build(Some(&fr), &s, "");
+    assert_eq!(pids(&p), vec![1, 20, 30, 31, 40]);
+    freeze(&mut p, &fr, &mut s);
+    // siblings reverse their memory ranking and two newcomers arrive: siblings hold, children stay
+    // under their parents, a new child goes last among its siblings
+    let fr = rig.tick(fam(100, 200, 300, true));
+    p.build(Some(&fr), &s, "");
+    assert_eq!(pids(&p), vec![1, 20, 30, 31, 32, 40, 50]);
+    // collapse / expand still work
+    let mut ctx = EventCtx::new(Some(&fr), &mut s, "");
+    p.on_event(&PageEvent::Action("collapse_all"), &mut ctx);
+    p.build(Some(&fr), &s, "");
+    assert_eq!(pids(&p), vec![1]);
+    let mut ctx = EventCtx::new(Some(&fr), &mut s, "");
+    p.on_event(&PageEvent::Action("expand_all"), &mut ctx);
+    p.build(Some(&fr), &s, "");
+    assert_eq!(pids(&p), vec![1, 20, 30, 31, 32, 40, 50]);
+    assert!(p.frozen());
+}
+
+#[test]
+fn freeze_is_shown_and_never_saved() {
+    let rig = Rig::new();
+    let fr = rig.tick(three([300, 200, 100]));
+    let mut a = app_with(fr, Caps::default());
+    let before = a.settings.to_json();
+    let screen = render(&mut a, 200, 50);
+    assert!(!screen.contains("ORDER FROZEN"));
+    assert!(screen.contains("Memory ▼"));
+    a.on_event(key('f'));
+    let screen = render(&mut a, 200, 50);
+    assert!(screen.contains("ORDER FROZEN"), "{screen}");
+    assert!(screen.contains("Memory ■"), "the sort arrow shows the freeze");
+    assert_eq!(a.settings.to_json(), before, "nothing of the freeze is in the settings");
+    a.on_event(key('f'));
+    let screen = render(&mut a, 200, 50);
+    assert!(!screen.contains("ORDER FROZEN"));
+    assert!(screen.contains("Memory ▼"));
+}
+
+#[test]
+fn a_frozen_table_does_not_glow_for_moves() {
+    let rig = Rig::new();
+    let mut s = flat();
+    let mut p = Processes::default();
+    let many = |rev: bool| -> Vec<ProcessRecord> {
+        (1..=30u32)
+            .map(|i| {
+                let m = if rev { 31 - i } else { i };
+                rec(i * 10, 0, &format!("p{i}"), u64::from(m) * 1000, 0)
+            })
+            .collect()
+    };
+    let fr = rig.tick(many(false));
+    p.build(Some(&fr), &s, "");
+    let fr = rig.tick(many(false));
+    p.build(Some(&fr), &s, "");
+    freeze(&mut p, &fr, &mut s);
+    p.build(Some(&fr), &s, "");
+    // the ranking turns upside down: unfrozen, rows from the bottom would enter the top and glow
+    for _ in 0..2 {
+        let fr = rig.tick(many(true));
+        p.build(Some(&fr), &s, "");
+    }
+    let lit = (1..=30u32)
+        .filter(|&i| p.glow_alpha(&pk(i * 10), p.now_ns) > 0.0)
+        .count();
+    assert_eq!(lit, 0, "nothing moved, nothing glows");
+}
