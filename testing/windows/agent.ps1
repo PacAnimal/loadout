@@ -242,14 +242,15 @@ function Capture {
 	# when prev, before and after are at most one present apart each: then no other frame was presented in
 	# between, and the screen shows one of the three. Otherwise it is taken again, until a deadline (a poll,
 	# not a sleep).
-	# First a reference frame at least 2 s older than the copy: the sampler changes values every ~500 ms,
-	# so the screen must differ from it where insider's frames do (a frozen window would not); waited for
+	# First a reference frame at least 5 s older than the copy: the sampler changes values every ~500 ms,
+	# so the screen must differ from it where insider's frames do (a frozen window would not). 2 s often
+	# left fewer changed blocks than compare-shot.ps1 asks for (a capture again then); waited for
 	# by a poll on the clock and on the dump's frame count (frames presented since), up to a deadline.
 	Shot 'canvas-ref.png'
 	$refFrame = Frame
 	$refAt = Get-Date
 	$until = $refAt.AddSeconds(15)
-	while (((Get-Date) - $refAt).TotalSeconds -lt 2 -or (Frame) -le $refFrame) {
+	while (((Get-Date) - $refAt).TotalSeconds -lt 5 -or (Frame) -le $refFrame) {
 		if ((Get-Date) -ge $until) { throw "insider presented no frame in 15 s after the reference frame $refFrame" }
 		Start-Sleep -Milliseconds 50
 	}

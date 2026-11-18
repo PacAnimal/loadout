@@ -1,7 +1,7 @@
 # Compares a screen copy of insider's window (agent.ps1's window.png: the visible part of the client
 # area) with the same region of the frames insider wrote itself (INSIDER_GUI_SHOT), as SYSTEM.
 #   powershell.exe -File compare-shot.ps1 <window.png> <ref.png> <prev.png> <before.png> <after.png> <x> <y> <w> <h>
-# ref: insider's frame from at least 2 s before the screen copy (agent.ps1 takes it first);
+# ref: insider's frame from at least 5 s before the screen copy (agent.ps1 takes it first);
 # prev / before / after: insider's frames around the screen copy (agent.ps1 asks for all three; the copy
 # is taken while before's frame is the latest presented, so the desktop shows it or, lagging, prev's);
 # x, y, w, h: where window.png sits in them (agent.ps1's window-clip.txt).
@@ -19,7 +19,7 @@
 #
 # Most stable blocks are static chrome (labels, borders), which a frozen window (one stuck on an older
 # frame) shows as well. So the live blocks count apart: stable blocks whose mean differs from ref's by
-# more than the tolerance, i.e. what changed in the last 2 s or more. At least max(40, 0.2 % of all
+# more than the tolerance, i.e. what changed in the last 5 s or more. At least max(40, 0.2 % of all
 # blocks) must be live, and at least 98 % of them must match the screen. Exit code 2 (not 1) when only
 # the live count is short: nothing changed lately, and the caller may capture again.
 param([string]$Window, [string]$Ref, [string]$Prev, [string]$Before, [string]$After, [int]$X, [int]$Y, [int]$W, [int]$H)
@@ -114,26 +114,28 @@ public static class BlockCompare {
 }
 '@
 
+# (PowerShell names are case-insensitive: $ref would be the [string] parameter $Ref, which turns an
+# image assigned to it into a string)
 $win = Pixels $Window
-$ref = Pixels $Ref
+$refImg = Pixels $Ref
 $pre = Pixels $Prev
 $can = Pixels $Before
 $aft = Pixels $After
 if ($win.Width -ne $W -or $win.Height -ne $H) {
 	throw "window.png is $($win.Width)x$($win.Height), the clip says ${W}x${H}"
 }
-foreach ($f in @($ref, $pre, $can, $aft)) {
+foreach ($f in @($refImg, $pre, $can, $aft)) {
 	if ($X -lt 0 -or $Y -lt 0 -or ($X + $W) -gt $f.Width -or ($Y + $H) -gt $f.Height) {
 		throw "the clip ${W}x${H}+${X}+${Y} is outside insider's frame ($($f.Width)x$($f.Height))"
 	}
 }
 
-foreach ($f in @($ref, $pre, $aft)) {
+foreach ($f in @($refImg, $pre, $aft)) {
 	if ($f.Stride -ne $can.Stride) { throw "insider's frames differ in size ($($f.Width)x$($f.Height), $($can.Width)x$($can.Height))" }
 }
 # the canvas region's background: its most common colour on a sparse grid
 $bg = [BlockCompare]::Background($can.Bytes, $can.Stride, $X, $Y, $W, $H)
-$n = [BlockCompare]::Count($win.Bytes, $win.Stride, $ref.Bytes, $pre.Bytes, $can.Bytes, $aft.Bytes, $can.Stride,
+$n = [BlockCompare]::Count($win.Bytes, $win.Stride, $refImg.Bytes, $pre.Bytes, $can.Bytes, $aft.Bytes, $can.Stride,
 	$X, $Y, $W, $H, $Block, $Tolerance, $bg)
 $blocks = $n[0]; $content = $n[1]; $stable = $n[2]; $matched = $n[3]; $live = $n[4]; $liveMatched = $n[5]
 $liveMin = [math]::Max(40, [math]::Ceiling(0.002 * $blocks))

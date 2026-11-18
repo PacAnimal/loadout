@@ -161,8 +161,9 @@ powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$(cygpa
 
 # the window as the desktop shows it, when it can be observed: a screen copy needs a connected (Active)
 # session; in a disconnected one (the usual case) it is skipped, and said so
-# a capture whose frames changed too little since the reference (compare-shot.ps1 exits 2) is taken again
-for attempt in 1 2 3; do
+# a capture whose frames changed too little since the reference (compare-shot.ps1 exits 2) is taken again:
+# on the box about one in four has too few changed blocks, so up to 6 times
+for attempt in 1 2 3 4 5 6; do
 rm -f "$dir/capture.ok" "$dir/capture.err" "$dir/window.txt" "$dir/window-clip.txt"
 touch "$dir/capture.req" || fail "could not request the window capture"
 wait_for 60 "capture answer from agent.ps1" up_and any capture.ok capture.err
@@ -170,7 +171,7 @@ wait_for 60 "capture answer from agent.ps1" up_and any capture.ok capture.err
 why="$(tr -d '\r' < "$dir/window.txt")"
 case "$why" in captured\ *) ;; *) break ;; esac
 echo "   window capture: $why"
-# insider's own frames (a reference >= 2 s older, then three around the screen copy), compared with the
+# insider's own frames (a reference >= 5 s older, then three around the screen copy), compared with the
 # screen over the clipped region: the screen must show what insider drew lately, not merely something
 read -r cx cy cw ch < <(tr -d '\r' < "$dir/window-clip.txt") || fail "agent.ps1 wrote no window-clip.txt"
 crc=0
