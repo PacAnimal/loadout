@@ -552,3 +552,28 @@ fn throughput_graph_rescales_smoothly_then_settles() {
     assert!(!app.animating, "settles");
     assert_eq!(app.scales.shown(key), Some(target));
 }
+
+#[test]
+fn the_tab_strip_separators_join_the_page_border() {
+    let w = default_world();
+    let mut app = crate::app::App::new(Settings::default(), Caps::default(), Some("performance"));
+    app.settings.sidebar_visible = false;
+    app.on_frame(w.frame.clone());
+    // narrow: the strip of tabs under the page's top border (row 2)
+    let mut t = Terminal::new(TestBackend::new(90, 30)).unwrap();
+    let mut rows = Vec::new();
+    t.draw(|f| {
+        app.draw(f, &w.history);
+        let b = f.buffer_mut();
+        rows = (0..4)
+            .map(|y| (0..90).map(|x| b[(x, y)].symbol().to_string()).collect::<Vec<_>>())
+            .collect();
+    })
+    .unwrap();
+    let past_title = rows[2].iter().position(|c| c == "]").unwrap() + 1;
+    let seps: Vec<usize> = (past_title..89).filter(|&x| rows[3][x] == "│").collect();
+    assert!(!seps.is_empty(), "{:?}", rows[3].concat());
+    for x in seps {
+        assert_eq!(rows[2][x], "┬", "at {x}: {}", rows[2].concat());
+    }
+}

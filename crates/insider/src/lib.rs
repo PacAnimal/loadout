@@ -7,6 +7,7 @@ pub mod chrome;
 pub mod frontend;
 pub mod gfx;
 pub mod gui;
+pub mod junctions;
 pub mod keymap;
 pub mod odometer;
 pub mod page;

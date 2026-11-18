@@ -101,6 +101,9 @@ pub struct Processes {
     /// sort (and whether frozen) the glow ranking was seeded under
     glow_key: Option<(Sort, bool)>,
     /// `f`: the row order is frozen; each process's place in it. Session only, never in settings.
+    // rows keep their places while values
+    // update; new ones go last (in sort order), exited ones drop out; in tree mode the sibling order
+    // holds. A new sort or the tree toggle unfreezes.
     frozen: Option<HashMap<ProcKey, usize>>,
     now_ns: u64,
     /// a glow was still fading at the last draw
@@ -171,11 +174,6 @@ fn with_ancestors<'a>(all: Vec<ProcRow<'a>>, filter: &str) -> Vec<ProcRow<'a>> {
     all.into_iter().zip(keep).filter_map(|(r, k)| k.then_some(r)).collect()
 }
 
-
-// keep updating: rows keep their places, new processes go at the end (in sort order among
-// themselves), exited ones drop out as they would. In tree mode it is the sibling order that holds
-// (the tree is built from the frozen list, children in list order). A new sort or the tree toggle
-// unfreezes.
 /// Updates the frozen places `ranks` for `sorted` (every row, filtered or not, in sort order, so a
 /// filter change moves nothing): rows gone lose their place, new rows get the next places in sort order.
 fn refreeze(ranks: &mut HashMap<ProcKey, usize>, sorted: &[ProcRow<'_>]) {

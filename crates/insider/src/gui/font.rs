@@ -502,6 +502,17 @@ mod tests {
         assert_eq!(corner.data[(ht - 1) * w + col], 255, "down arm reaches the bottom");
         assert_eq!(corner.data[row * w + w - 1], 255, "right arm reaches the edge");
         assert_eq!(corner.data[0], 0);
+        // the T junctions meet `─` and `│` at the same rows and columns, at every edge they reach
+        let down = f.cell_glyph('┬', false, &m).unwrap();
+        assert_eq!(down.data[row * w], 255, "┬ left");
+        assert_eq!(down.data[row * w + w - 1], 255, "┬ right");
+        assert_eq!(down.data[(ht - 1) * w + col], 255, "┬ down");
+        assert_eq!(down.data[col], 0, "┬ has no up arm");
+        let up = f.cell_glyph('┴', false, &m).unwrap();
+        assert_eq!(up.data[row * w], 255, "┴ left");
+        assert_eq!(up.data[row * w + w - 1], 255, "┴ right");
+        assert_eq!(up.data[col], 255, "┴ up");
+        assert_eq!(up.data[(ht - 1) * w + col], 0, "┴ has no down arm");
         let full = f.cell_glyph('█', false, &m).unwrap();
         assert!(full.data.iter().all(|&v| v == 255));
     }

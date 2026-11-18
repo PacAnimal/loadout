@@ -845,7 +845,7 @@ pub const SPEEDS: [UpdateSpeed; 4] = [
     UpdateSpeed::Slow,
 ];
 
-/// One step along high … slow; stepping never pauses, and from paused it resumes at `slow`.
+/// One step along high … slow; never to paused (a speed outside [`SPEEDS`] steps to `slow`, defensively).
 pub fn step_speed(cur: UpdateSpeed, faster: bool) -> UpdateSpeed {
     match SPEEDS.iter().position(|s| *s == cur) {
         None => UpdateSpeed::Slow,

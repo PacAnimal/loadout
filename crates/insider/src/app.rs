@@ -260,6 +260,10 @@ impl App {
 
     /// Applies changed settings live, queues engine commands and saves.
     pub fn settings_changed(&mut self, old: &Settings) {
+        // a new speed (keys or the Settings page) is a request to sample: it resumes too
+        if self.settings.update_speed != old.update_speed {
+            self.paused = false;
+        }
         self.sync_speed();
         let s = &self.settings;
         if s == old {
@@ -311,15 +315,8 @@ impl App {
             // a pause lasts for the session only; the saved speed is untouched, so insider never
             // starts paused (with no data)
             Action::Pause => self.paused = !self.paused,
-            // a new speed is a request to sample: it resumes too
-            Action::Faster => {
-                self.paused = false;
-                self.settings.update_speed = step_speed(self.settings.update_speed, true);
-            }
-            Action::Slower => {
-                self.paused = false;
-                self.settings.update_speed = step_speed(self.settings.update_speed, false);
-            }
+            Action::Faster => self.settings.update_speed = step_speed(self.settings.update_speed, true),
+            Action::Slower => self.settings.update_speed = step_speed(self.settings.update_speed, false),
             Action::Tint => {
                 let i = DISPLAY_MODES
                     .iter()
@@ -707,6 +704,9 @@ impl App {
             uptime_visible: self.settings.uptime_visible,
         };
         chrome::draw_status(f, a.status, &info, &mut self.gauges, &theme);
+        // lines of the chrome and the page that meet get their junction glyphs; overlays (notice,
+        // tooltip, help, palette) float over them and are drawn after
+        crate::junctions::join_lines(f.buffer_mut(), screen);
         self.gauges.end_frame();
         slots.scales.end_frame();
         self.scales = std::mem::take(&mut slots.scales);
@@ -925,6 +925,105 @@ mod tests {
         Event::Key(KeyEvent::new(c, Modifiers::NONE))
     }
 
+    fn draw_buf(app: &mut App, w: u16, h: u16) -> ratatui::buffer::Buffer {
+        // the frame's own buffer: the backend's copy does not keep the cells' diff options
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        let hist = History::default();
+        let mut out = None;
+        t.draw(|f| {
+            app.draw(f, &hist);
+            out = Some(f.buffer_mut().clone());
+        })
+        .unwrap();
+        out.unwrap()
+    }
+
+    fn sym(b: &ratatui::buffer::Buffer, x: u16, y: u16) -> &str {
+        b[(x, y)].symbol()
+    }
+
+    #[test]
+    fn the_header_rule_joins_the_sidebar_edge() {
+        let mut a = app();
+        let b = draw_buf(&mut a, 120, 30);
+        let edge = chrome::SIDEBAR_DEFAULT - 1;
+        assert_eq!(sym(&b, edge, 1), "┬");
+        assert_eq!(sym(&b, edge - 1, 1), "─");
+        assert_eq!(sym(&b, edge, 2), "│");
+        // dragged wider
+        a.settings.sidebar_width = Some(30);
+        let b = draw_buf(&mut a, 120, 30);
+        assert_eq!(sym(&b, 29, 1), "┬");
+        assert_eq!(sym(&b, edge, 1), "─");
+        // hidden: the rule runs on unbroken
+        a.settings.sidebar_visible = false;
+        let b = draw_buf(&mut a, 120, 30);
+        let rule: String = (16..120).map(|x| sym(&b, x, 1)).collect();
+        assert!(rule.chars().all(|c| c == '─'), "{rule}");
+    }
+
+    #[test]
+    fn the_sized_wordmark_cells_stay_skipped() {
+        let caps = Caps {
+            text_sizing: true,
+            ..Caps::default()
+        };
+        let mut a = App::new(
+            Settings {
+                sidebar_width: Some(chrome::SIDEBAR_MIN),
+                ..Settings::default()
+            },
+            caps,
+            None,
+        );
+        let b = draw_buf(&mut a, 120, 30);
+        let mark = a.wordmark.expect("sized wordmark");
+        for y in mark.top()..mark.bottom() {
+            for x in mark.left()..mark.right() {
+                assert_eq!(b[(x, y)].diff_option, ratatui::buffer::CellDiffOption::Skip);
+                assert_eq!(sym(&b, x, y), " ");
+            }
+        }
+        // the sidebar edge sits under the mark, where there is no rule: nothing to join
+        assert_eq!(sym(&b, chrome::SIDEBAR_MIN - 1, 2), "│");
+    }
+
+    #[test]
+    fn performance_dividers_join_the_page_border() {
+        let mut a = App::new(Settings::default(), Caps::default(), Some("performance"));
+        a.settings.sidebar_visible = false;
+        // wide: the list / detail divider meets the top and bottom borders
+        let b = draw_buf(&mut a, 140, 30);
+        let (top, bottom) = (2, 28);
+        let div = (1..139)
+            .find(|&x| sym(&b, x, top + 3) == "│" && sym(&b, x, top + 10) == "│")
+            .expect("divider");
+        assert_eq!(sym(&b, div, top), "┬");
+        assert_eq!(sym(&b, div, bottom), "┴");
+    }
+
+    #[test]
+    fn the_help_overlay_border_is_not_joined() {
+        let mut a = app();
+        a.on_event(key('?'));
+        let screen = render(&mut a, 120, 40);
+        let lines: Vec<&str> = screen.lines().collect();
+        let top = lines.iter().position(|l| l.contains("KEYS")).expect("help box");
+        let left = lines[top].find('╭').expect("corner");
+        let row: String = lines[top][left..].chars().take(70).collect();
+        assert!(row.ends_with('╮'), "{row}");
+        assert!(!row.contains(['┬', '┴', '┼', '├', '┤']), "{row}");
+        let bottom = lines[top..].iter().position(|l| l.contains('╰')).unwrap() + top;
+        let row: String = lines[bottom].chars().collect();
+        assert!(
+            !row[row.find('╰').unwrap()..]
+                .chars()
+                .take(70)
+                .any(|c| "┬┴┼├┤".contains(c)),
+            "{row}"
+        );
+    }
+
     #[test]
     fn pause_is_for_the_session_only() {
         let dir = std::env::temp_dir().join(format!("insider-pause-{}", std::process::id()));
@@ -967,6 +1066,15 @@ mod tests {
         a.on_event(key('+'));
         assert!(!a.paused);
         assert_eq!(a.commands, vec![Command::SetSpeed(UpdateSpeed::Normal)]);
+        // and so does a new speed chosen on the Settings page
+        a.on_event(key('p'));
+        assert!(a.paused);
+        a.commands.clear();
+        let old = a.settings.clone();
+        crate::settings::Item::UpdateSpeed.adjust(&mut a.settings, 1);
+        a.settings_changed(&old);
+        assert!(!a.paused);
+        assert_eq!(a.commands, vec![Command::SetSpeed(a.settings.update_speed)]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
