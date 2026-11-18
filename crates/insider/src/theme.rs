@@ -102,6 +102,17 @@ impl Theme {
             .fg(color(self.palette.title_top))
     }
 
+    /// A hover tooltip: a quarter of the selection's colour over the base, so it reads as a popup over a
+    /// graph and its text stays above 4.5:1 in every tint (the selection itself is mid grey in mono).
+    pub fn tooltip(&self) -> Style {
+        let [r, g, b, _] = self.palette.ramp[1].with_alpha(1.0).to_rgba8();
+        let [br, bg, bb] = self.bg_rgb();
+        let mix = |a: u8, b: u8| ((u16::from(a) + 3 * u16::from(b)) / 4) as u8;
+        Style::new()
+            .bg(Color::Rgb(mix(r, br), mix(g, bg), mix(b, bb)))
+            .fg(color(self.palette.title_top))
+    }
+
     pub fn accent(&self) -> Style {
         Style::new().fg(color(self.palette.ramp[4]))
     }

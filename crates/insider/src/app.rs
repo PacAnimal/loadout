@@ -761,12 +761,13 @@ impl App {
         };
         let ts = g.timestamp_at(fx, slots.dip_width(area.width));
         let age_s = g.view.shown_ns.saturating_sub(ts) as f64 / 1e9;
-        let mut lines = vec![Line::from(Span::styled(format!("−{age_s:.1} s"), theme.label()))];
+        // labels in the value colour, values bright: both well above 4.5:1 on the tooltip's ground
+        let mut lines = vec![Line::from(Span::styled(format!("−{age_s:.1} s"), theme.value()))];
         for (label, v) in g.values_at(ts) {
             let v = v.map_or_else(|| insider_render::format::MISSING.to_string(), |v| format!("{v:.1}"));
             lines.push(Line::from(vec![
-                Span::styled(format!("{label} "), theme.label()),
-                Span::styled(v, theme.value()),
+                Span::styled(format!("{label} "), theme.value()),
+                Span::styled(v, theme.highlight()),
             ]));
         }
         let w = lines.iter().map(Line::width).max().unwrap_or(0) as u16 + 2;
@@ -784,7 +785,7 @@ impl App {
         };
         let r = Rect::new(x, y, w, hgt).intersection(screen);
         f.render_widget(Clear, r);
-        f.render_widget(Paragraph::new(lines).style(theme.selection()), r);
+        f.render_widget(Paragraph::new(lines).style(theme.tooltip()), r);
     }
 }
 
@@ -1516,6 +1517,76 @@ mod tests {
             dark
         };
         assert_eq!(a.bloom(), want);
+    }
+
+    /// WCAG contrast of two colours (1–21).
+    fn contrast(a: ratatui::style::Color, b: ratatui::style::Color) -> f64 {
+        let lum = |c: ratatui::style::Color| {
+            let ratatui::style::Color::Rgb(r, g, b) = c else {
+                panic!("{c:?} is not an RGB colour")
+            };
+            let ch = |v: u8| {
+                let v = f64::from(v) / 255.0;
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * ch(r) + 0.7152 * ch(g) + 0.0722 * ch(b)
+        };
+        let (x, y) = (lum(a), lum(b));
+        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    }
+
+    #[test]
+    fn the_graph_tooltip_is_readable() {
+        for mode in DISPLAY_MODES {
+            let caps = Caps {
+                kitty_graphics: true,
+                cell_px: Some((8, 16)),
+                ..Caps::default()
+            };
+            let settings = Settings {
+                display_mode: mode.into(),
+                ..Settings::default()
+            };
+            let mut a = App::new(settings, caps, None);
+            render(&mut a, 120, 40);
+            let area = a
+                .slots
+                .items
+                .iter()
+                .find(|s| s.key == "summary.cpu.graph")
+                .unwrap()
+                .area;
+            let (col, row) = (area.x + 2, area.y + 1);
+            a.on_event(Event::Mouse(MouseEvent {
+                kind: MouseKind::Move,
+                button: MouseButton::None,
+                x: u32::from(col) * 8,
+                y: u32::from(row) * 16,
+                pixel: true,
+                col,
+                row,
+                modifiers: Modifiers::NONE,
+            }));
+            let mut t = Terminal::new(TestBackend::new(120, 40)).unwrap();
+            t.draw(|f| a.draw(f, &History::default())).unwrap();
+            let buf = t.backend().buffer();
+            let ground = a.theme.tooltip().bg.unwrap();
+            // the tooltip: the cells right of and below the pointer on its ground
+            let text: Vec<_> = (row + 1..row + 5)
+                .flat_map(|y| (col + 2..col + 30).map(move |x| (x, y)))
+                .map(|(x, y)| &buf[(x, y)])
+                .filter(|c| c.bg == ground && c.symbol().trim() != "")
+                .collect();
+            assert!(text.len() > 10, "{mode}: the tooltip's text: {}", text.len());
+            for c in text {
+                let ratio = contrast(c.fg, c.bg);
+                assert!(ratio >= 4.5, "{mode}: {:?} on {:?}: {ratio:.1}:1", c.fg, c.bg);
+            }
+        }
     }
 
     #[test]
