@@ -1,0 +1,11 @@
+[package]
+name = "loadout-render"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+loadout-core = { version = "0.1.0", path = "../loadout-core" }
+tiny-skia = "0.12.0"
+
+[lints]
+workspace = true

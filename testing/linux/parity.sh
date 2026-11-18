@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
-# Pixel parity: insider's TUI in kitty with the user's Mac kitty config against `insider --gui`, both on the
+# Pixel parity: loadout's TUI in kitty with the user's Mac kitty config against `loadout --gui`, both on the
 # held demo machine (`--demo=still`), on sway (it composites, so window transparency is real) over a solid
 # #00ff00 backdrop, at output scale 1 and 2 (Retina-like):
 #   testing/linux/parity.sh sway
 # For each scale: a calibration kitty (█ in the first and last cell) measures kitty's grid (padding, cell
-# size). Then for each page (summary, performance, processes, settings), first kitty runs `insider
+# size). Then for each page (summary, performance, processes, settings), first kitty runs `loadout
 # --demo=still --page <slug>` and the window is captured once its pixels stop changing, then
-# `insider --gui --demo=still --page <slug>` gets the same window size and is captured the same way, with
-# its INSIDER_GUI_SHOT. The parity compare tool (crates/insider/examples/parity.rs) checks text, geometry,
+# `loadout --gui --demo=still --page <slug>` gets the same window size and is captured the same way, with
+# its LOADOUT_GUI_SHOT. The parity compare tool (crates/loadout/examples/parity.rs) checks text, geometry,
 # every cell, transparency, the graph cells and the shot. On failure it writes <page>-diff.png,
 # <page>-heatmap.png and <page>-cells.txt.
 # kitty config: testing/kitty/reference/kitty.conf (which includes retro.conf), then testing/kitty/parity-overlay.conf.
-#   INSIDER_BIN  binary (default /target/debug/insider)
-#   PARITY_BIN   compare tool (default /target/debug/examples/parity; cargo build -p insider --example parity)
+#   LOADOUT_BIN  binary (default /target/debug/loadout)
+#   PARITY_BIN   compare tool (default /target/debug/examples/parity; cargo build -p loadout --example parity)
 #   OUT          artifacts in $OUT/<desktop>/scale<n>/ (default /src/test-output/e2e)
 #   PARITY_PAGES pages to check (default "summary performance processes settings")
 # Every wait polls a real condition with a deadline: the window shows up in swaymsg, kitty answers remote control,
@@ -44,7 +44,7 @@ DUMP="$WORK/gui.dump"
 VIEW_PID=''
 RESULTS=()
 
-[ -x "$PARITY" ] || fail "no compare tool at $PARITY (cargo build -p insider --example parity, or PARITY_BIN)"
+[ -x "$PARITY" ] || fail "no compare tool at $PARITY (cargo build -p loadout --example parity, or PARITY_BIN)"
 
 K() { as_user PATH="$PATH" kitty @ --to "unix:$SOCK" "$@"; }
 screen() { if [ -n "${GUI_PID:-}" ]; then gui_rows; else K get-text 2>/dev/null; fi; }
@@ -62,7 +62,7 @@ desktop_start
 install_bin
 fonts="$WORK/home/.local/share/fonts"
 mkdir -p "$fonts" "$WORK/kitty"
-cp "$ROOT"/crates/insider/assets/fonts/JetBrainsMono-{Regular,Bold}.ttf "$fonts/"
+cp "$ROOT"/crates/loadout/assets/fonts/JetBrainsMono-{Regular,Bold}.ttf "$fonts/"
 cp "$ROOT"/testing/kitty/reference/{kitty,retro}.conf "$ROOT"/testing/kitty/parity-overlay.conf "$WORK/kitty/"
 chown -R "$SESSION_USER" "$WORK/home" "$WORK/kitty"
 U fc-cache -f "$fonts" >/dev/null
@@ -188,20 +188,20 @@ run_scale() {
 	for page in $PAGES; do
 		echo "── scale $SCALE: $page ──"
 		# kitty
-		kitty_start sh -c "'$BIN' --demo=still --page $page 2>'$WORK/insider-tui.err'; exec sleep infinity"
+		kitty_start sh -c "'$BIN' --demo=still --page $page 2>'$WORK/loadout-tui.err'; exec sleep infinity"
 		local title
 		title="$(tr '[:lower:]' '[:upper:]' <<<"[ $page ]")"
 		tui_page() { [[ "$(K get-text)" == *"$title"* ]]; }
-		wait_for "kitty: insider shows $title" 30 tui_page
+		wait_for "kitty: loadout shows $title" 30 tui_page
 		wait_for "kitty: its window is $want px" 15 at_size
-		wait_for "kitty: insider shows $title at that size" 15 tui_page
+		wait_for "kitty: loadout shows $title at that size" 15 tui_page
 		WANT_PX="$want" capture "$page-kitty"
 		K get-text >"$OUT_D/$page-kitty.txt"
 		kitty_stop
 
 		# gui, at kitty's window size
 		rm -f "$DUMP" "$WORK/shot.png" "$WORK/shot.png.req"
-		spawn "$WORK/gui.out" "$WORK/insider-gui.err" env INSIDER_GUI_DUMP="$DUMP" INSIDER_GUI_SHOT="$WORK/shot.png" \
+		spawn "$WORK/gui.out" "$WORK/loadout-gui.err" env LOADOUT_GUI_DUMP="$DUMP" LOADOUT_GUI_SHOT="$WORK/shot.png" \
 			"$BIN" --gui --demo=still --page "$page"
 		GUI_PID="$SPAWNED" VIEW_PID="$SPAWNED"
 		wait_for "gui: a frame was presented" 30 gui_frame_above 0

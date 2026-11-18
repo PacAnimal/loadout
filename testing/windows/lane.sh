@@ -28,9 +28,9 @@ fix_proxies() {
 
 step_clippy() { cargo clippy --workspace --all-targets -- -D warnings; }
 step_test() { cargo test --workspace; }
-step_build() { cargo build -p insider; }
+step_build() { cargo build -p loadout; }
 # the real binary on the real OS: a non-zero exit fails the lane
-step_dump() { target/debug/insider.exe --dump; }
+step_dump() { target/debug/loadout.exe --dump; }
 
 # in order; a step is a step_<name> function that fails by returning non-zero
 steps=(clippy test build dump)

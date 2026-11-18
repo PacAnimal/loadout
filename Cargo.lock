@@ -1138,64 +1138,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "insider"
-version = "0.1.0"
-dependencies = [
- "arboard",
- "bytemuck",
- "crossbeam-channel",
- "crossterm",
- "dirs",
- "fontdue",
- "insider-core",
- "insider-kitty",
- "insider-providers",
- "insider-render",
- "objc2-app-kit 0.3.2",
- "png",
- "pollster",
- "ratatui",
- "rustybuzz",
- "serde_json",
- "softbuffer",
- "wgpu",
- "windows-sys 0.61.2",
- "winit",
-]
-
-[[package]]
-name = "insider-core"
-version = "0.1.0"
-
-[[package]]
-name = "insider-kitty"
-version = "0.1.0"
-dependencies = [
- "base64 0.23.1",
- "libc",
-]
-
-[[package]]
-name = "insider-providers"
-version = "0.1.0"
-dependencies = [
- "core-foundation 0.10.1",
- "insider-core",
- "io-kit-sys",
- "libc",
- "mach2 0.7.0",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "insider-render"
-version = "0.1.0"
-dependencies = [
- "insider-core",
- "tiny-skia 0.12.0",
-]
-
-[[package]]
 name = "instability"
 version = "0.3.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1418,6 +1360,64 @@ name = "litrs"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4744e383959f0db86ede514b809b1c53251889093803c05267acc7d4e7030d70"
+
+[[package]]
+name = "loadout"
+version = "0.1.0"
+dependencies = [
+ "arboard",
+ "bytemuck",
+ "crossbeam-channel",
+ "crossterm",
+ "dirs",
+ "fontdue",
+ "loadout-core",
+ "loadout-kitty",
+ "loadout-providers",
+ "loadout-render",
+ "objc2-app-kit 0.3.2",
+ "png",
+ "pollster",
+ "ratatui",
+ "rustybuzz",
+ "serde_json",
+ "softbuffer",
+ "wgpu",
+ "windows-sys 0.61.2",
+ "winit",
+]
+
+[[package]]
+name = "loadout-core"
+version = "0.1.0"
+
+[[package]]
+name = "loadout-kitty"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "libc",
+]
+
+[[package]]
+name = "loadout-providers"
+version = "0.1.0"
+dependencies = [
+ "core-foundation 0.10.1",
+ "io-kit-sys",
+ "libc",
+ "loadout-core",
+ "mach2 0.7.0",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "loadout-render"
+version = "0.1.0"
+dependencies = [
+ "loadout-core",
+ "tiny-skia 0.12.0",
+]
 
 [[package]]
 name = "lock_api"

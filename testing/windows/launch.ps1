@@ -13,7 +13,7 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 
-public static class InsiderLaunch {
+public static class LoadoutLaunch {
 	[StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
 	struct WTS_SESSION_INFO { public int SessionId; public IntPtr WinStationName; public int State; }
 
@@ -104,7 +104,7 @@ public static class InsiderLaunch {
 			si.cb = Marshal.SizeOf(typeof(STARTUPINFO));
 			si.lpDesktop = "winsta0\\default";
 			si.dwFlags = 0x1;       // STARTF_USESHOWWINDOW
-			si.wShowWindow = 0;     // SW_HIDE: the console of run.cmd; insider's own window shows itself
+			si.wShowWindow = 0;     // SW_HIDE: the console of run.cmd; loadout's own window shows itself
 			PROCESS_INFORMATION pi;
 			// CREATE_UNICODE_ENVIRONMENT | CREATE_NEW_CONSOLE
 			if (!CreateProcessAsUser(primary, null, cmd, IntPtr.Zero, IntPtr.Zero, false, 0x400 | 0x10, env, dir, ref si, out pi))
@@ -121,8 +121,8 @@ public static class InsiderLaunch {
 }
 '@
 
-$chosen = [InsiderLaunch]::Choose($User)
+$chosen = [LoadoutLaunch]::Choose($User)
 if ($chosen[0] -lt 0) { throw "'$User' has no Active or Disconnected session on this box" }
 $state = if ($chosen[1] -eq 0) { 'Active' } else { 'Disconnected' }
 Write-Output "session $($chosen[0]) $state"
-Write-Output "pid $([InsiderLaunch]::Start($chosen[0], $CommandLine, $WorkDir))"
+Write-Output "pid $([LoadoutLaunch]::Start($chosen[0], $CommandLine, $WorkDir))"

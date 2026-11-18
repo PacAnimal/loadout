@@ -7,16 +7,16 @@
 # Boots Ubuntu's arm64 cloud image (26.04 LTS: Fedora stopped packaging Hyprland after 42) under QEMU with
 # Hypervisor.framework, on a copy-on-write disk of its own, with a virtio GPU (a KMS device; Mesa renders in
 # software), no display window and QEMU's user networking (ssh on a localhost port only). cloud-init makes a
-# user with an ssh key made for this run; over ssh the insider binary (built in testing/linux's arm64 image)
+# user with an ssh key made for this run; over ssh the loadout binary (built in testing/linux's arm64 image)
 # goes in, testing/linux/gui-e2e.sh runs as root on its `hyprland` desktop (testing/linux/lib.sh), and its artifacts
 # come back to test-output/<UTC>-hyprland/.
 #
 # The image is one release, named here with its sha256, so every run boots the same. The packages go into a
 # second disk layer, built once from an apt snapshot of a fixed date and named by the package list, so a run
-# installs nothing and needs no network beyond the cached state. Both stay in ${XDG_CACHE_HOME:-~/.cache}/insider-vm;
+# installs nothing and needs no network beyond the cached state. Both stay in ${XDG_CACHE_HOME:-~/.cache}/loadout-vm;
 # everything else (the run's disk, seed, key) is deleted and the machine killed when this exits.
 # Needs qemu-system-aarch64, qemu-img, xorriso, docker, curl, shasum and ssh.
-# INSIDER_VM_TIMEOUT: seconds the guest e2e may run (600). Exit status: 0 passed, 1 failed, 2 could not run.
+# LOADOUT_VM_TIMEOUT: seconds the guest e2e may run (600). Exit status: 0 passed, 1 failed, 2 could not run.
 set -uo pipefail
 
 src="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -26,7 +26,7 @@ sha256=cf3b8472b84e7de37cdc2d2e9a9bf82b3edf0ab97113a1422eff048f26688e2f
 # the archive as it was on the image's release day, so the package layer is the same whoever builds it
 snapshot=${release}T000000Z
 packages=(hyprland seatd grim wtype wlrctl jq stress-ng libgl1-mesa-dri libegl-mesa0 libgbm1 mesa-vulkan-drivers libvulkan1)
-cache="${XDG_CACHE_HOME:-$HOME/.cache}/insider-vm"
+cache="${XDG_CACHE_HOME:-$HOME/.cache}/loadout-vm"
 stamp="$(date -u +%Y%m%dT%H%M%SZ)"
 out="$src/test-output/$stamp-hyprland"
 
@@ -41,7 +41,7 @@ qemu_bin="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$
 firmware="$(dirname "$qemu_bin")/../share/qemu/edk2-aarch64-code.fd"
 [ -r "$firmware" ] || die "no UEFI firmware at $firmware"
 
-work="$(mktemp -d /tmp/insider-vm.XXXXXX)"
+work="$(mktemp -d /tmp/loadout-vm.XXXXXX)"
 QEMU_PID=''
 # this run's own unfinished files in the shared cache (an image download, a package layer), never another run's
 PARTIAL=()
@@ -92,7 +92,7 @@ console() {
 	tail -n 30 "$work/serial.log" >&2 2>/dev/null
 }
 
-ssh-keygen -q -t ed25519 -N '' -C insider-vm -f "$work/key" || die "could not make an ssh key"
+ssh-keygen -q -t ed25519 -N '' -C loadout-vm -f "$work/key" || die "could not make an ssh key"
 port="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
 ssh_opts=(-i "$work/key" -p "$port" -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
 	-o LogLevel=ERROR -o ConnectTimeout=5 -o ServerAliveInterval=5 -o ServerAliveCountMax=6)
@@ -115,7 +115,7 @@ boot() {
 		package_update: false
 		package_upgrade: false
 	EOF
-	printf 'instance-id: insider-%s-%s\nlocal-hostname: insider-vm\n' "$stamp" "$RANDOM" >"$work/seed/meta-data"
+	printf 'instance-id: loadout-%s-%s\nlocal-hostname: loadout-vm\n' "$stamp" "$RANDOM" >"$work/seed/meta-data"
 	xorriso -as mkisofs -quiet -o "$work/seed.iso" -V cidata -J -r "$work/seed" 2>/dev/null ||
 		die "could not make the cloud-init disk"
 	: >"$work/serial.log"
@@ -171,12 +171,12 @@ if [ ! -s "$layer" ]; then
 fi
 
 # the binary: built in testing/linux's arm64 image, copied out of its target volume
-say "building insider for aarch64 Linux"
-"$src/testing/linux/cargo.sh" build -p insider || die "could not build insider in the Linux image"
+say "building loadout for aarch64 Linux"
+"$src/testing/linux/cargo.sh" build -p loadout || die "could not build loadout in the Linux image"
 mkdir -p "$work/payload"
-docker run --rm -v insider-linux-target:/target insider-linux cat /target/debug/insider >"$work/payload/insider" ||
-	die "could not copy insider out of the insider-linux-target volume"
-chmod 755 "$work/payload/insider"
+docker run --rm -v loadout-linux-target:/target loadout-linux cat /target/debug/loadout >"$work/payload/loadout" ||
+	die "could not copy loadout out of the loadout-linux-target volume"
+chmod 755 "$work/payload/loadout"
 # gui-e2e.sh sources lib.sh beside it; lib.sh counts lit pixels with lit.py beside it (no ImageMagick there)
 cp "$src/testing/linux/lib.sh" "$src/testing/linux/gui-e2e.sh" "$src/testing/vm/lit.py" "$work/payload/"
 
@@ -189,7 +189,7 @@ COPYFILE_DISABLE=1 tar cf - --no-xattrs -C "$work/payload" . | G 'mkdir -p e2e &
 say "running testing/linux/gui-e2e.sh hyprland in the machine"
 t0=$SECONDS
 rc=0
-G "sudo OUT=/var/tmp/e2e-out INSIDER_BIN=\$HOME/e2e/insider timeout -k 10 ${INSIDER_VM_TIMEOUT:-600} \
+G "sudo OUT=/var/tmp/e2e-out LOADOUT_BIN=\$HOME/e2e/loadout timeout -k 10 ${LOADOUT_VM_TIMEOUT:-600} \
 	bash e2e/gui-e2e.sh hyprland" 2>&1 |
 	tee "$work/e2e.log"
 rc=${PIPESTATUS[0]}

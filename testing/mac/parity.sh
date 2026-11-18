@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Parity on the Mac: insider's TUI in kitty with the reference config (testing/kitty/reference, unchanged; only
-# testing/kitty/mac-overlay.conf's non-drawing lines on top) against `insider --gui`, both on `--demo=still`,
+# Parity on the Mac: loadout's TUI in kitty with the reference config (testing/kitty/reference, unchanged; only
+# testing/kitty/mac-overlay.conf's non-drawing lines on top) against `loadout --gui`, both on `--demo=still`,
 # on this Mac's display at its scale. Each window is captured on its own (`screencapture -l`: straight RGBA,
 # title bar included), so what is behind it does not matter: the content is composited over a fixed backdrop
 # and compared with examples/parity.rs as on Linux, and the two title bars must be the same system one.
@@ -11,7 +11,7 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 OUT="${OUT:-$ROOT/test-output/$(date -u +%Y%m%dT%H%M%SZ)-mac/parity}"
 KITTY="${KITTY:-/Applications/kitty.app/Contents/MacOS/kitty}"
 PAGES="${PARITY_PAGES:-summary performance processes settings}"
-BIN="$ROOT/target/release/insider"
+BIN="$ROOT/target/release/loadout"
 PARITY="$ROOT/target/release/examples/parity"
 # as testing/linux/parity.sh: the theme's base (the TUI's OSC 11) at retro.conf's 0.85, the default foreground
 BACKDROP=00ff00 BG=1c0803 ALPHA=0.85 FG=e89b64 PAD=2
@@ -48,7 +48,7 @@ root="$(/usr/sbin/ioreg -n Root -d1)"
 if grep -qE '"CGSSessionScreenIsLocked" ?= ?Yes|"IOConsoleLocked" ?= ?Yes' <<<"$root"; then
 	fail "the screen is locked: macOS shows no window contents to a locked console"
 fi
-(cd "$ROOT" && cargo build --quiet --release -p insider --bin insider --example parity)
+(cd "$ROOT" && cargo build --quiet --release -p loadout --bin loadout --example parity)
 swiftc -O "$ROOT/testing/mac/windows.swift" -o "$WORK/windows" 2>"$WORK/swiftc.err" || fail "swiftc: $(cat "$WORK/swiftc.err")"
 
 # window_of PID — WID of PID's window, once it is on screen
@@ -105,7 +105,7 @@ for page in $PAGES; do
 	title="$(tr '[:lower:]' '[:upper:]' <<<"[ $page ]")"
 	kitty_start "$BIN" --demo=still --page "$page"
 	tui_page() { [[ "$(K get-text)" == *"$title"* ]]; }
-	wait_for "kitty: insider shows $title" 30 tui_page
+	wait_for "kitty: loadout shows $title" 30 tui_page
 	capture "$page-kitty" KIT
 	K get-text >"$OUT/$page-kitty.txt"
 	kitty_stop
@@ -113,19 +113,19 @@ for page in $PAGES; do
 	dump="$WORK/gui.dump" shot="$WORK/shot.png"
 	rm -f "$dump" "$shot" "$shot.req"
 	"$WORK/windows" park
-	INSIDER_GUI_DUMP="$dump" INSIDER_GUI_SHOT="$shot" "$BIN" --gui --demo=still --page "$page" >"$WORK/gui.log" 2>&1 &
+	LOADOUT_GUI_DUMP="$dump" LOADOUT_GUI_SHOT="$shot" "$BIN" --gui --demo=still --page "$page" >"$WORK/gui.log" 2>&1 &
 	GUI_PID=$!
 	PIDS+=("$GUI_PID")
 	header() { sed -n "s/^$1: //p" "$dump" 2>/dev/null | head -n 1; }
 	gui_rows() { awk 'h && /^[a-z]+: / { next } { h = 0; print }' h=1 "$dump"; }
 	gui_page() { [ -s "$dump" ] && [[ "$(gui_rows)" == *"$title"* ]]; }
-	wait_for "gui: insider shows $title" 30 gui_page
+	wait_for "gui: loadout shows $title" 30 gui_page
 	wait_for "gui (pid $GUI_PID) has a window on screen" 15 window_of "$GUI_PID"
 	capture "$page-gui" GUI
 	gui_rows >"$OUT/$page-gui.txt"
 	touch "$shot.req"
 	served() { [ -s "$shot" ] && [ ! -e "$shot.req" ]; }
-	wait_for "gui: INSIDER_GUI_SHOT served" 15 served
+	wait_for "gui: LOADOUT_GUI_SHOT served" 15 served
 	cp "$shot" "$OUT/$page-shot.png"
 	[[ "$(header size)" =~ ^([0-9]+)x([0-9]+)\ [0-9]+x[0-9]+\ scale\ ([0-9.]+)$ ]] || fail "gui: no size line"
 	grid="${BASH_REMATCH[1]},${BASH_REMATCH[2]}" scale="${BASH_REMATCH[3]%.*}"

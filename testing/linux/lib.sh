@@ -111,11 +111,11 @@ spawn() {
 	E2E_PIDS+=("$SPAWNED")
 }
 
-# install_bin — a copy of $INSIDER_BIN in the work dir that the session user can run: $BIN
+# install_bin — a copy of $LOADOUT_BIN in the work dir that the session user can run: $BIN
 install_bin() {
-	local src="${INSIDER_BIN:-/target/debug/insider}"
-	[ -x "$src" ] || fail "no insider binary at $src (INSIDER_BIN)"
-	BIN="$WORK/insider"
+	local src="${LOADOUT_BIN:-/target/debug/loadout}"
+	[ -x "$src" ] || fail "no loadout binary at $src (LOADOUT_BIN)"
+	BIN="$WORK/loadout"
 	cp "$src" "$BIN"
 	chmod 755 "$BIN"
 }

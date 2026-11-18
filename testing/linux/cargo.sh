@@ -3,6 +3,6 @@
 #   testing/linux/cargo.sh clippy --workspace --all-targets -- -D warnings
 set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
-docker build -q -t insider-linux "$root/testing/linux" >/dev/null
-exec docker run --rm -v "$root":/src -v insider-cargo-registry:/root/.cargo/registry -v insider-linux-target:/target \
-	insider-linux cargo "$@"
+docker build -q -t loadout-linux "$root/testing/linux" >/dev/null
+exec docker run --rm -v "$root":/src -v loadout-cargo-registry:/root/.cargo/registry -v loadout-linux-target:/target \
+	loadout-linux cargo "$@"

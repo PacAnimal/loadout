@@ -1,18 +1,18 @@
 @echo off
 rem Started by gui-smoke.sh's scheduled task in the desktop user's session, from test-output\win-gui\.
 rem Scratch APPDATA/LOCALAPPDATA keep the user's own settings out of it; agent.ps1 closes the window when
-rem gui-smoke.sh asks. rc.txt appears only once insider.exe has exited.
+rem gui-smoke.sh asks. rc.txt appears only once loadout.exe has exited.
 setlocal
 cd /d "%~dp0"
-set "INSIDER_GUI_DUMP=%~dp0dump.txt"
-set "INSIDER_GUI_SHOT=%~dp0canvas.png"
+set "LOADOUT_GUI_DUMP=%~dp0dump.txt"
+set "LOADOUT_GUI_SHOT=%~dp0canvas.png"
 rem the fallback run: gui-smoke.sh writes the frame count after which the GPU device is destroyed
-if exist "%~dp0fail-gpu-after.txt" set /p INSIDER_GUI_FAIL_GPU_AFTER=<"%~dp0fail-gpu-after.txt"
+if exist "%~dp0fail-gpu-after.txt" set /p LOADOUT_GUI_FAIL_GPU_AFTER=<"%~dp0fail-gpu-after.txt"
 set "APPDATA=%~dp0appdata\Roaming"
 set "LOCALAPPDATA=%~dp0appdata\Local"
 mkdir "%APPDATA%" "%LOCALAPPDATA%" 2>nul
 start "" /b powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "%~dp0agent.ps1"
-"%~dp0insider.exe" 2>"%~dp0stderr.txt"
+"%~dp0loadout.exe" 2>"%~dp0stderr.txt"
 rem redirection first: `echo 0>file` would redirect handle 0 instead of writing 0
 >"%~dp0rc.tmp" echo %ERRORLEVEL%
 move /y "%~dp0rc.tmp" "%~dp0rc.txt" >nul

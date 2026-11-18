@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# End-to-end check of the real insider binary (TUI) in kitty on a virtual desktop:
+# End-to-end check of the real loadout binary (TUI) in kitty on a virtual desktop:
 #   testing/linux/e2e.sh x11   — kitty on Xvfb + openbox (X11)
 #   testing/linux/e2e.sh sway  — kitty as a native Wayland client of sway nested on Xvfb (DISPLAY unset)
 #   testing/linux/e2e.sh kwin  — the same on kwin_wayland nested on Xvfb
 #   testing/linux/e2e.sh gnome — the same on gnome-shell --nested
-# Runs inside the insider-linux image (testing/linux/Dockerfile); drives insider by keyboard and mouse
+# Runs inside the loadout-linux image (testing/linux/Dockerfile); drives loadout by keyboard and mouse
 # through kitty remote control and asserts on the screen text and on screenshots.
-#   INSIDER_BIN  binary to run (default /target/debug/insider)
+#   LOADOUT_BIN  binary to run (default /target/debug/loadout)
 #   OUT          artifacts go to $OUT/<desktop>/ (default /src/test-output/e2e)
 # Every wait polls the real condition with a deadline; nothing sleeps to synchronise with app state.
 set -euo pipefail
@@ -27,12 +27,12 @@ K() {
 }
 screen() { K get-text 2>/dev/null; }
 key() { K send-text -- "$1"; }
-running() { [ ! -e "$WORK/insider.rc" ]; }
+running() { [ ! -e "$WORK/loadout.rc" ]; }
 on_fail() {
 	screen >"$OUT_D/failure-screen.txt" 2>/dev/null || true
-	if [ -s "$WORK/insider.err" ]; then
-		echo "--- insider stderr ---" >&2
-		tail -n 40 "$WORK/insider.err" >&2
+	if [ -s "$WORK/loadout.err" ]; then
+		echo "--- loadout stderr ---" >&2
+		tail -n 40 "$WORK/loadout.err" >&2
 	fi
 	echo "e2e: last screen in $OUT_D/failure-screen.txt" >&2
 }
@@ -50,7 +50,7 @@ else
 	kitty_args+=(--start-as=maximized -o linux_display_server=x11)
 fi
 spawn "$WORK/kitty.log" "$WORK/kitty.err" kitty "${kitty_args[@]}" \
-	sh -c "'$BIN' 2>'$WORK/insider.err'; echo \$? > '$WORK/insider.rc'"
+	sh -c "'$BIN' 2>'$WORK/loadout.err'; echo \$? > '$WORK/loadout.rc'"
 KITTY_PID="$SPAWNED"
 VIEW_PID="$KITTY_PID"
 wait_for "kitty remote control answers" 30 K ls
@@ -145,17 +145,17 @@ relaid() {
 	l="${l%"${l##*[! ]}"}"
 	[[ $l == *╮ ]] && [ "${#l}" -le "$COLS" ]
 }
-small() { geometry && [ "$VIEW_W" -le 900 ] && on_screen INSIDER && relaid && running; }
+small() { geometry && [ "$VIEW_W" -le 900 ] && on_screen LOADOUT && relaid && running; }
 big() { geometry && [ "$VIEW_W" -gt 900 ]; }
 if [ "$DESKTOP" = sway ]; then
 	sway_resize "$KITTY_PID" 900 600 || fail "swaymsg could not float and resize kitty"
-	wait_for "insider redrawn for 900x600 ('INSIDER', panel fits the new width) and still running" 15 small
+	wait_for "loadout redrawn for 900x600 ('LOADOUT', panel fits the new width) and still running" 15 small
 	shot resized
 	sway_unfloat "$KITTY_PID" || fail "swaymsg could not tile kitty again"
 	wait_for "kitty window tiled to the full output again" 15 big
 elif wayland; then
 	view_resize "$KITTY_PID" 900 600
-	wait_for "insider redrawn for 900x600 ('INSIDER', panel fits the new width) and still running" 15 small
+	wait_for "loadout redrawn for 900x600 ('LOADOUT', panel fits the new width) and still running" 15 small
 	shot resized
 	view_maximize "$KITTY_PID" || fail "could not maximize kitty in $DESKTOP again"
 	wait_for "kitty window maximized again" 15 big
@@ -165,7 +165,7 @@ else
 	unmaximized() { view_geometry && [ "$VIEW_W" -lt "$SCREEN_W" ]; }
 	wait_for "kitty window leaves the maximized state" 15 unmaximized
 	xdotool windowsize "$VIEW_XID" 900 600
-	wait_for "insider redrawn for 900x600 ('INSIDER', panel fits the new width) and still running" 15 small
+	wait_for "loadout redrawn for 900x600 ('LOADOUT', panel fits the new width) and still running" 15 small
 	shot resized
 	K resize-os-window --action toggle-maximized
 	wait_for "kitty window maximized again" 15 big
@@ -180,10 +180,10 @@ shot settings
 
 # --- 10. quit ---------------------------------------------------------------------------------------
 key q
-wait_for "insider exits after 'q' ($WORK/insider.rc written)" 15 test -s "$WORK/insider.rc"
-rc="$(tr -d '[:space:]' <"$WORK/insider.rc")"
-[ "$rc" = 0 ] || fail "expected insider to exit 0, got $rc"
-echo "ok: insider exited 0"
-[ ! -s "$WORK/insider.err" ] || fail "expected empty insider stderr, got: $(head -c 2000 "$WORK/insider.err")"
-echo "ok: insider stderr empty"
+wait_for "loadout exits after 'q' ($WORK/loadout.rc written)" 15 test -s "$WORK/loadout.rc"
+rc="$(tr -d '[:space:]' <"$WORK/loadout.rc")"
+[ "$rc" = 0 ] || fail "expected loadout to exit 0, got $rc"
+echo "ok: loadout exited 0"
+[ ! -s "$WORK/loadout.err" ] || fail "expected empty loadout stderr, got: $(head -c 2000 "$WORK/loadout.err")"
+echo "ok: loadout stderr empty"
 echo "e2e: passed"

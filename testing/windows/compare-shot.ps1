@@ -1,8 +1,8 @@
-# Compares a screen copy of insider's window (agent.ps1's window.png: the visible part of the client
-# area) with the same region of the frames insider wrote itself (INSIDER_GUI_SHOT), as SYSTEM.
+# Compares a screen copy of loadout's window (agent.ps1's window.png: the visible part of the client
+# area) with the same region of the frames loadout wrote itself (LOADOUT_GUI_SHOT), as SYSTEM.
 #   powershell.exe -File compare-shot.ps1 <window.png> <ref.png> <prev.png> <before.png> <after.png> <x> <y> <w> <h>
-# ref: insider's frame from at least 5 s before the screen copy (agent.ps1 takes it first);
-# prev / before / after: insider's frames around the screen copy (agent.ps1 asks for all three; the copy
+# ref: loadout's frame from at least 5 s before the screen copy (agent.ps1 takes it first);
+# prev / before / after: loadout's frames around the screen copy (agent.ps1 asks for all three; the copy
 # is taken while before's frame is the latest presented, so the desktop shows it or, lagging, prev's);
 # x, y, w, h: where window.png sits in them (agent.ps1's window-clip.txt).
 #
@@ -29,7 +29,7 @@ Add-Type -AssemblyName System.Drawing
 $Block = 8
 $Tolerance = 24
 
-# 32bpp pixels of a PNG read through a stream shared for read, write and delete, closed at once (insider
+# 32bpp pixels of a PNG read through a stream shared for read, write and delete, closed at once (loadout
 # replaces canvas.png by renaming over it, which a reader without delete sharing would block)
 function Pixels($path) {
 	$f = [System.IO.File]::Open($path, 'Open', 'Read', 'ReadWrite, Delete')
@@ -126,12 +126,12 @@ if ($win.Width -ne $W -or $win.Height -ne $H) {
 }
 foreach ($f in @($refImg, $pre, $can, $aft)) {
 	if ($X -lt 0 -or $Y -lt 0 -or ($X + $W) -gt $f.Width -or ($Y + $H) -gt $f.Height) {
-		throw "the clip ${W}x${H}+${X}+${Y} is outside insider's frame ($($f.Width)x$($f.Height))"
+		throw "the clip ${W}x${H}+${X}+${Y} is outside loadout's frame ($($f.Width)x$($f.Height))"
 	}
 }
 
 foreach ($f in @($refImg, $pre, $aft)) {
-	if ($f.Stride -ne $can.Stride) { throw "insider's frames differ in size ($($f.Width)x$($f.Height), $($can.Width)x$($can.Height))" }
+	if ($f.Stride -ne $can.Stride) { throw "loadout's frames differ in size ($($f.Width)x$($f.Height), $($can.Width)x$($can.Height))" }
 }
 # the canvas region's background: its most common colour on a sparse grid
 $bg = [BlockCompare]::Background($can.Bytes, $can.Stride, $X, $Y, $W, $H)
@@ -147,11 +147,11 @@ $matchPct = [math]::Round(100.0 * $matched / [math]::Max($stable, 1), 1)
 Write-Output ("{0} blocks of {1}px, {2} content, {3} of them stable ({4} % of content, {5} % of all blocks), {6} volatile skipped; {7} stable match the screen ({8} %); {10} live (changed since the reference, at least {11} needed), {12} of them match ({13} %), tolerance {9}" -f
 	$blocks, $Block, $content, $stable, $stableShare, $stablePct, $volatile, $matched, $matchPct, $Tolerance,
 	$live, $liveMin, $liveMatched, $livePct)
-if ($stablePct -lt 2) { throw "insider's frames show almost no stable content in the compared region ($stablePct % of blocks)" }
-if ($stableShare -lt 50) { throw "insider's frames changed too much around the screen copy: only $stableShare % of content blocks are stable" }
-if ($matchPct -lt 98) { throw "the screen does not show insider's frame: only $matchPct % of stable content blocks match" }
+if ($stablePct -lt 2) { throw "loadout's frames show almost no stable content in the compared region ($stablePct % of blocks)" }
+if ($stableShare -lt 50) { throw "loadout's frames changed too much around the screen copy: only $stableShare % of content blocks are stable" }
+if ($matchPct -lt 98) { throw "the screen does not show loadout's frame: only $matchPct % of stable content blocks match" }
 if ($live -lt $liveMin) {
 	Write-Output "too few live blocks: $live changed since the reference frame, $liveMin needed"
 	exit 2
 }
-if ($livePct -lt 98) { throw "the screen does not show insider's current frame (stale?): only $livePct % of live blocks match" }
+if ($livePct -lt 98) { throw "the screen does not show loadout's current frame (stale?): only $livePct % of live blocks match" }

@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# insider test runner — four lanes.
+# loadout test runner — four lanes.
 #
 #   - mac   → natively on this Mac: cargo fmt --check, clippy -D warnings, cargo test. On any other host
 #             it is a clean skip, because that host never claimed to be a Mac.
 #   - linux → inside the Debian image built from testing/linux (same cache volumes as testing/linux/cargo.sh):
-#             clippy -D warnings, cargo test, cargo build -p insider, then eight e2e sub-steps, each with its
+#             clippy -D warnings, cargo test, cargo build -p loadout, then eight e2e sub-steps, each with its
 #             own verdict line, all run even if one fails: kitty-<desktop> (testing/linux/e2e.sh: the TUI in kitty)
-#             and gui-<desktop> (testing/linux/gui-e2e.sh: `insider --gui`) on x11 (Xvfb+openbox) and on three
+#             and gui-<desktop> (testing/linux/gui-e2e.sh: `loadout --gui`) on x11 (Xvfb+openbox) and on three
 #             Wayland compositors nested on Xvfb with the app as a native Wayland client: sway, kwin, gnome;
 #             after gui-sway, parity-sway (testing/linux/parity.sh: TUI in kitty with the reference config against
 #             --gui, pixel by pixel, on `--demo=still`, at output scale 1 and 2; artifacts in parity/sway/scale<n>/).
@@ -15,19 +15,19 @@
 #             No docker is a FAILURE, not a skip: this lane is claimed by default.
 #   - hyprland → on this (arm64) Mac: testing/vm/hyprland.sh boots an Ubuntu arm64 VM (QEMU + Hypervisor.framework,
 #             virtio GPU as the KMS device Hyprland needs) and runs testing/linux/gui-e2e.sh hyprland there:
-#             `insider --gui` as a native Wayland client of Hyprland, driven by wtype, hyprctl, wlrctl, screenshots by
+#             `loadout --gui` as a native Wayland client of Hyprland, driven by wtype, hyprctl, wlrctl, screenshots by
 #             grim, all in
 #             test-output/<UTC timestamp>-hyprland/. A clean skip on any other host or without
 #             qemu-system-aarch64; a machine that cannot boot is a FAILURE.
 #   - windows → on a real Windows box over ssh (cygwin bash, MSVC Rust in C:\rust): the working tree is synced
-#             to $INSIDER_WINDOWS_TEST_PATH (default /cygdrive/c/tmp/insider), then testing/windows/lane.sh
-#             runs clippy -D warnings, cargo test, cargo build -p insider and `insider.exe --dump` there.
+#             to $LOADOUT_WINDOWS_TEST_PATH (default /cygdrive/c/tmp/loadout), then testing/windows/lane.sh
+#             runs clippy -D warnings, cargo test, cargo build -p loadout and `loadout.exe --dump` there.
 #             The box keeps its own target/ and test-output/ between runs and nothing else of the old tree.
-#             The host is $INSIDER_WINDOWS_TEST_HOST, with no default: unset is a clean skip (you never
+#             The host is $LOADOUT_WINDOWS_TEST_HOST, with no default: unset is a clean skip (you never
 #             claimed the box), set but unreachable is a FAILURE (you did).
-#             Then testing/windows/gui-smoke.sh opens insider's window in the desktop session of
-#             $INSIDER_WINDOWS_TEST_DESKTOP_USER (a one-off Interactive scheduled task, since SYSTEM's ssh session
-#             has no desktop), waits for redrawn frames showing PAGES, checks insider's own canvas screenshot
+#             Then testing/windows/gui-smoke.sh opens loadout's window in the desktop session of
+#             $LOADOUT_WINDOWS_TEST_DESKTOP_USER (a one-off Interactive scheduled task, since SYSTEM's ssh session
+#             has no desktop), waits for redrawn frames showing PAGES, checks loadout's own canvas screenshot
 #             (dump-sized, not blank), closes it and checks rc 0 and stderr.
 #             That user has no default either; unset, or with no session on the box (`query user`), is a
 #             FAILURE. The dump, stderr and canvas.png land in test-output/<UTC timestamp>-windows/.
@@ -49,8 +49,8 @@ cd "$(dirname "$0")"
 # 97 collides with nothing a lane's tools return (cargo 0/1/101, docker 125-127, ssh 255, signals 128+n)
 LANE_SKIPPED=97
 
-WIN_HOST="${INSIDER_WINDOWS_TEST_HOST:-}"
-WIN_DIR="${INSIDER_WINDOWS_TEST_PATH:-/cygdrive/c/tmp/insider}"
+WIN_HOST="${LOADOUT_WINDOWS_TEST_HOST:-}"
+WIN_DIR="${LOADOUT_WINDOWS_TEST_PATH:-/cygdrive/c/tmp/loadout}"
 # a trailing slash would put the $WIN_DIR.sync.tgz archive inside the tree the sync empties
 normalise_win_dir() {
 	local dir="$1"
@@ -59,7 +59,7 @@ normalise_win_dir() {
 }
 WIN_DIR="$(normalise_win_dir "$WIN_DIR")"
 # left in $WIN_DIR by every sync; the next sync empties only a directory that holds it (see win_sync)
-WIN_MARKER=.insider-sync
+WIN_MARKER=.loadout-sync
 
 # the sync empties $WIN_DIR, so it must be a dedicated directory at least two levels below a drive's cygwin
 # mount: /cygdrive/c would wipe C:, /cygdrive/c/tmp everything else in tmp. Other spellings cygwin may map
@@ -139,7 +139,7 @@ run_mac() {
 	root="$(/usr/sbin/ioreg -n Root -d1)" || return 1
 	if grep -qE '"CGSSessionScreenIsLocked" ?= ?Yes|"IOConsoleLocked" ?= ?Yes' <<<"$root"; then
 		echo "   note: the screen is locked, so the GPU window smoke tests and the kitty/gui parity are skipped (unlock to cover them)"
-		INSIDER_ALLOW_LOCKED_SKIP=1 cargo test --workspace
+		LOADOUT_ALLOW_LOCKED_SKIP=1 cargo test --workspace
 	else
 		cargo test --workspace || return 1
 		# kitty with the reference config against the GUI, as windows on this display (testing/mac/parity.sh)
@@ -157,18 +157,18 @@ run_linux() {
 	stamp="$(date -u +%Y%m%dT%H%M%SZ)"
 	out="/src/test-output/$stamp-linux"
 	# checked, because run_lane clears errexit: a failed build would otherwise test a stale image
-	docker build -t insider-linux testing/linux || return 1
+	docker build -t loadout-linux testing/linux || return 1
 	local rc=0
-	docker run --rm -v "$PWD":/src -v insider-cargo-registry:/root/.cargo/registry -v insider-linux-target:/target \
-		-e OUT="$out" insider-linux bash -c '
+	docker run --rm -v "$PWD":/src -v loadout-cargo-registry:/root/.cargo/registry -v loadout-linux-target:/target \
+		-e OUT="$out" loadout-linux bash -c '
 			set -euo pipefail
 			cargo clippy --workspace --all-targets -- -D warnings
 			# Windows-only code, checked without the box
 			cargo clippy --target x86_64-pc-windows-gnu --workspace --all-targets -- -D warnings
 			cargo test --workspace
-			cargo build -p insider
+			cargo build -p loadout
 			# the pixel compare tool of testing/linux/parity.sh
-			cargo build -p insider --example parity
+			cargo build -p loadout --example parity
 			# each e2e is its own sub-step with its own verdict; all run, any failure fails the lane.
 			# timeout: a hung desktop or app is a failure with a verdict, not a stuck lane
 			e2e_rc=0
@@ -256,7 +256,7 @@ win_sync() {
 		cd '$WIN_DIR' || { rm -f '$remote_archive'; exit 1; }
 		if [ ! -f '$WIN_MARKER' ] && [ -n \"\$(ls -A .)\" ]; then
 			echo \"sync: refusing to empty $WIN_DIR: it is not empty and has no $WIN_MARKER, so it is not a directory\" >&2
-			echo \"      an earlier sync made. Point INSIDER_WINDOWS_TEST_PATH at a new or empty directory, or, if this\" >&2
+			echo \"      an earlier sync made. Point LOADOUT_WINDOWS_TEST_PATH at a new or empty directory, or, if this\" >&2
 			echo \"      really is the lane's own copy, create $WIN_DIR/$WIN_MARKER on the box once.\" >&2
 			rm -f '$remote_archive'; exit 1
 		fi
@@ -273,18 +273,18 @@ win_checks() {
 	win_ssh "cd '$WIN_DIR' && TERM=\${TERM:-dumb} env -u PROFILEREAD -u ORIGINAL_PATH bash testing/windows/lane.sh"
 }
 
-# insider.exe in the desktop user's interactive session (testing/windows/gui-smoke.sh), which the ssh session
+# loadout.exe in the desktop user's interactive session (testing/windows/gui-smoke.sh), which the ssh session
 # (SYSTEM, session 0, no desktop) cannot reach. The dump, stderr and canvas.png come back to the Mac whether
 # or not it passed, since a failure is when they are wanted
 win_desktop_smoke() {
-	local user="${INSIDER_WINDOWS_TEST_DESKTOP_USER:-}" out rc=0
+	local user="${LOADOUT_WINDOWS_TEST_DESKTOP_USER:-}" out rc=0
 	if [ -z "$user" ]; then
-		echo "   INSIDER_WINDOWS_TEST_DESKTOP_USER is not set, so the GUI smoke test has no desktop session to" >&2
-		echo "   open insider's window in. Set it to the user logged in on $WIN_HOST (RDP, active or disconnected)." >&2
+		echo "   LOADOUT_WINDOWS_TEST_DESKTOP_USER is not set, so the GUI smoke test has no desktop session to" >&2
+		echo "   open loadout's window in. Set it to the user logged in on $WIN_HOST (RDP, active or disconnected)." >&2
 		return 1
 	fi
 	case "$user" in
-		*\'*) echo "   INSIDER_WINDOWS_TEST_DESKTOP_USER must not contain a single quote." >&2; return 1 ;;
+		*\'*) echo "   LOADOUT_WINDOWS_TEST_DESKTOP_USER must not contain a single quote." >&2; return 1 ;;
 	esac
 	win_ssh "cd '$WIN_DIR' && TERM=\${TERM:-dumb} env -u PROFILEREAD -u ORIGINAL_PATH bash testing/windows/gui-smoke.sh '$user'" ||
 		rc=$?
@@ -315,19 +315,19 @@ win_desktop_smoke() {
 
 run_windows() {
 	if [ -z "$WIN_HOST" ]; then
-		echo "── Windows checks: skipped (no INSIDER_WINDOWS_TEST_HOST) ─────────"
-		echo "   clippy, the tests and insider --dump on Windows need a real box; this run does not cover them." >&2
-		printf '%s\n' '   Set INSIDER_WINDOWS_TEST_HOST to an ssh host (cygwin bash, Rust in C:\rust) to include them.' >&2
+		echo "── Windows checks: skipped (no LOADOUT_WINDOWS_TEST_HOST) ─────────"
+		echo "   clippy, the tests and loadout --dump on Windows need a real box; this run does not cover them." >&2
+		printf '%s\n' '   Set LOADOUT_WINDOWS_TEST_HOST to an ssh host (cygwin bash, Rust in C:\rust) to include them.' >&2
 		return "$LANE_SKIPPED"
 	fi
 	local refusal
 	refusal="$(win_dir_refusal "$WIN_DIR")"
 	if [ -n "$refusal" ]; then
-		echo "   INSIDER_WINDOWS_TEST_PATH '$WIN_DIR' $refusal: the sync deletes all but target and test-output in it." >&2
+		echo "   LOADOUT_WINDOWS_TEST_PATH '$WIN_DIR' $refusal: the sync deletes all but target and test-output in it." >&2
 		return 1
 	fi
 	if ! ssh -o BatchMode=yes -o ConnectTimeout=10 "$WIN_HOST" true 2>/dev/null; then
-		echo "   INSIDER_WINDOWS_TEST_HOST names '$WIN_HOST', which is not reachable over ssh." >&2
+		echo "   LOADOUT_WINDOWS_TEST_HOST names '$WIN_HOST', which is not reachable over ssh." >&2
 		echo "   Naming a box is a claim that it is there, so this is a failure and not a skip." >&2
 		return 1
 	fi

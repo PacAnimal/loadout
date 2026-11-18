@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# End-to-end check of the native GUI front end (`insider --gui`) on a virtual desktop:
+# End-to-end check of the native GUI front end (`loadout --gui`) on a virtual desktop:
 #   testing/linux/gui-e2e.sh x11   — an X11 client of Xvfb + openbox (WAYLAND_DISPLAY unset)
 #   testing/linux/gui-e2e.sh sway  — a native Wayland client of sway nested on Xvfb (DISPLAY unset, no xwayland)
 #   testing/linux/gui-e2e.sh kwin  — the same on kwin_wayland nested on Xvfb
 #   testing/linux/gui-e2e.sh gnome — the same on gnome-shell --nested (no Xwayland)
 #   testing/linux/gui-e2e.sh hyprland — the same on Hyprland on a KMS device (testing/vm/hyprland.sh's machine)
-# The GUI's test seam: INSIDER_GUI_DUMP=<file> is atomically rewritten after every presented frame with
+# The GUI's test seam: LOADOUT_GUI_DUMP=<file> is atomically rewritten after every presented frame with
 #   display: <wayland|x11|...>
 #   renderer: <gpu <backend> <adapter>|cpu>
 #   size: <cols>x<rows> <pxw>x<pxh> scale <f>
@@ -14,7 +14,7 @@
 # Asserts on that file (polled with deadlines) and on screenshots of the Xvfb root window; input is xdotool
 # on the Xvfb display (on Wayland, the nested compositor's window forwards it to the focused client). On
 # hyprland, screenshots are grim and input is wtype, hyprctl and wlrctl (see testing/linux/lib.sh).
-#   INSIDER_BIN  binary to run (default /target/debug/insider)
+#   LOADOUT_BIN  binary to run (default /target/debug/loadout)
 #   OUT          artifacts go to $OUT/<desktop>/ (default /src/test-output/e2e)
 # Every wait polls the real condition with a deadline; nothing sleeps to synchronise with app state.
 set -euo pipefail
@@ -58,9 +58,9 @@ cells() {
 }
 on_fail() {
 	dump >"$OUT_D/failure-dump.txt" 2>/dev/null || true
-	if [ -s "$WORK/insider.err" ]; then
-		echo "--- insider stderr ---" >&2
-		tail -n 40 "$WORK/insider.err" >&2
+	if [ -s "$WORK/loadout.err" ]; then
+		echo "--- loadout stderr ---" >&2
+		tail -n 40 "$WORK/loadout.err" >&2
 	fi
 	echo "e2e: last dump in $OUT_D/failure-dump.txt" >&2
 }
@@ -69,11 +69,11 @@ on_fail() {
 key() { type_keys "$1"; }
 press() { press_key "$1"; }
 
-# start_gui ERR [VAR=value...] — insider --gui with the dump on, as the session user; GUI_PID
+# start_gui ERR [VAR=value...] — loadout --gui with the dump on, as the session user; GUI_PID
 start_gui() {
 	local err="$1"; shift
 	rm -f "$DUMP"
-	spawn "$WORK/insider.out" "$err" env "$@" INSIDER_GUI_DUMP="$DUMP" "$BIN" --gui
+	spawn "$WORK/loadout.out" "$err" env "$@" LOADOUT_GUI_DUMP="$DUMP" "$BIN" --gui
 	GUI_PID="$SPAWNED"
 	VIEW_PID="$GUI_PID"
 }
@@ -87,7 +87,7 @@ gui_window() {
 	else
 		VIEW_XID="$(xdotool search --onlyvisible --pid "$GUI_PID" | head -n 1)"
 		# winit's default WM_CLASS is the binary name, should _NET_WM_PID be missing
-		[ -n "$VIEW_XID" ] || VIEW_XID="$(xdotool search --onlyvisible --classname '^insider$' | head -n 1)"
+		[ -n "$VIEW_XID" ] || VIEW_XID="$(xdotool search --onlyvisible --classname '^loadout$' | head -n 1)"
 		[ -n "$VIEW_XID" ] || return 1
 		[ "$(xdotool getwindowfocus)" = "$VIEW_XID" ] || { xdotool windowactivate "$VIEW_XID"; return 1; }
 	fi
@@ -115,28 +115,28 @@ if wayland; then
 	check "probe: WAYLAND_DEBUG log shows an xdg_toplevel being created" created
 	check "probe: WAYLAND_DEBUG log shows the compositor configuring that xdg_toplevel" configured
 	if [ "$DESKTOP" = sway ]; then
-		wait_for "probe: insider (pid $GUI_PID) is a native xdg_shell window in sway's tree" 15 sway_is_xdg "$GUI_PID"
+		wait_for "probe: loadout (pid $GUI_PID) is a native xdg_shell window in sway's tree" 15 sway_is_xdg "$GUI_PID"
 	else
-		wait_for "probe: $DESKTOP reports insider (pid $GUI_PID) as a native Wayland window" 15 view_is_wayland "$GUI_PID"
+		wait_for "probe: $DESKTOP reports loadout (pid $GUI_PID) as a native Wayland window" 15 view_is_wayland "$GUI_PID"
 	fi
 fi
 kill -TERM "$GUI_PID"
-wait_for "probe: insider exits on SIGTERM" 15 exited "$GUI_PID"
+wait_for "probe: loadout exits on SIGTERM" 15 exited "$GUI_PID"
 gui_exit_status
-[ "$GUI_RC" = 0 ] || fail "probe: expected insider to exit 0 on SIGTERM, got $GUI_RC"
-echo "ok: probe: insider exited 0 on SIGTERM"
+[ "$GUI_RC" = 0 ] || fail "probe: expected loadout to exit 0 on SIGTERM, got $GUI_RC"
+echo "ok: probe: loadout exited 0 on SIGTERM"
 
 # --- 2. main run ------------------------------------------------------------------------------------
 start_marker
 stress-ng --cpu 2 --timeout 120 >/dev/null 2>&1 &
 E2E_PIDS+=($!)
-start_gui "$WORK/insider.err"
+start_gui "$WORK/loadout.err"
 wait_for "dump says 'display: $WANT_DISPLAY'" 30 display_is "$WANT_DISPLAY"
 wait_for "dump has a 'size:' line" 15 size
 echo "   size: $(header size)"
 check "dump says 'renderer: gpu …' (the GPU renderer, not the CPU fallback)" renderer_is_gpu
 echo "   renderer: $(header renderer)"
-wait_for "insider's window is mapped and focused" 20 gui_window
+wait_for "loadout's window is mapped and focused" 20 gui_window
 if [ "$DESKTOP" = x11 ]; then
 	# the window's first size is the toolkit's choice; start from a known large one (sway tiles it full-output)
 	xdotool windowsize "$VIEW_XID" 1400 900
@@ -144,10 +144,10 @@ if [ "$DESKTOP" = x11 ]; then
 	wait_for "size line shows the 1400x900 window" 15 large
 elif [ "$DESKTOP" = kwin ] || [ "$DESKTOP" = gnome ]; then
 	# kwin and gnome open it at its own default size: fill the output, as sway's and Hyprland's tiling does
-	view_maximize "$GUI_PID" || fail "could not maximize insider in $DESKTOP"
+	view_maximize "$GUI_PID" || fail "could not maximize loadout in $DESKTOP"
 	filled() { size && [ "$SIZE_W" -gt 1200 ]; }
-	wait_for "insider fills $DESKTOP's output (size line wider than 1200 px)" 15 filled
-	wait_for "insider's window still has the focus" 10 gui_window
+	wait_for "loadout fills $DESKTOP's output (size line wider than 1200 px)" 15 filled
+	wait_for "loadout's window still has the focus" 10 gui_window
 fi
 wait_for "dump shows a frame number" 15 frame
 frame0="$(frame)"
@@ -230,18 +230,18 @@ size0="$(header size)"
 want_w=900 want_h=600
 [ "$SIZE_W" != "$want_w" ] || want_w=1000 want_h=650
 if [ "$DESKTOP" = sway ]; then
-	sway_resize "$GUI_PID" "$want_w" "$want_h" || fail "swaymsg could not float and resize insider"
+	sway_resize "$GUI_PID" "$want_w" "$want_h" || fail "swaymsg could not float and resize loadout"
 elif wayland; then
 	# kwin, gnome, hyprland: re-applied until the compositor reports the content size
 	view_resize "$GUI_PID" "$want_w" "$want_h"
 else
 	xdotool windowsize "$VIEW_XID" "$want_w" "$want_h"
 fi
-# relaid out, not just clipped: no text row is wider than the new grid, and the frame shows INSIDER
+# relaid out, not just clipped: no text row is wider than the new grid, and the frame shows LOADOUT
 resized() {
 	size && [ "$(header size)" != "$size0" ] && [ "$SIZE_W" -le "$want_w" ] && [ "$SIZE_H" -le "$want_h" ] || return 1
 	local t
-	t="$(screen)" && grep -qF INSIDER <<<"$t" &&
+	t="$(screen)" && grep -qF LOADOUT <<<"$t" &&
 		[ "$(LC_ALL=C.UTF-8 wc -L <<<"$t")" -le "$SIZE_COLS" ] &&
 		[ "$(wc -l <<<"$t")" -le "$SIZE_ROWS" ]
 }
@@ -251,31 +251,31 @@ shot resized
 dump >"$OUT_D/resized-dump.txt"
 
 # --- 9. quit ------------------------------------------------------------------------------------------
-check "insider is still running" kill -0 "$GUI_PID"
-wait_for "insider's window has the input focus" 10 gui_window
+check "loadout is still running" kill -0 "$GUI_PID"
+wait_for "loadout's window has the input focus" 10 gui_window
 key q
-wait_for "insider exits after 'q'" 15 exited "$GUI_PID"
+wait_for "loadout exits after 'q'" 15 exited "$GUI_PID"
 gui_exit_status
-[ "$GUI_RC" = 0 ] || fail "expected insider to exit 0, got $GUI_RC"
-echo "ok: insider exited 0"
-err="$(cat "$WORK/insider.err")"
-[ "$err" = "insider: gui display $WANT_DISPLAY" ] ||
-	fail "expected stderr to be only 'insider: gui display $WANT_DISPLAY', got: $(head -c 2000 "$WORK/insider.err")"
-echo "ok: insider stderr is only 'insider: gui display $WANT_DISPLAY'"
+[ "$GUI_RC" = 0 ] || fail "expected loadout to exit 0, got $GUI_RC"
+echo "ok: loadout exited 0"
+err="$(cat "$WORK/loadout.err")"
+[ "$err" = "loadout: gui display $WANT_DISPLAY" ] ||
+	fail "expected stderr to be only 'loadout: gui display $WANT_DISPLAY', got: $(head -c 2000 "$WORK/loadout.err")"
+echo "ok: loadout stderr is only 'loadout: gui display $WANT_DISPLAY'"
 
 # --- 10. the GPU lost at runtime: the same window goes on with the CPU painter ----------------------
-# INSIDER_GUI_FAIL_GPU_AFTER destroys the GPU device after 3 presented frames, as a driver reset would
+# LOADOUT_GUI_FAIL_GPU_AFTER destroys the GPU device after 3 presented frames, as a driver reset would
 if [ "$DESKTOP" = x11 ]; then
-	start_gui "$WORK/fallback.err" INSIDER_GUI_FAIL_GPU_AFTER=3 INSIDER_GUI_SHOT="$WORK/fallback.png"
+	start_gui "$WORK/fallback.err" LOADOUT_GUI_FAIL_GPU_AFTER=3 LOADOUT_GUI_SHOT="$WORK/fallback.png"
 	renderer_is_cpu() { [ "$(header renderer)" = cpu ]; }
 	wait_for "fallback: dump switches to 'renderer: cpu'" 30 renderer_is_cpu
 	f0="$(frame)"
 	wait_for "fallback: the CPU painter keeps presenting (frame after $f0)" 15 frame_above "$f0"
-	wait_for "fallback: insider's window is mapped" 20 gui_window
+	wait_for "fallback: loadout's window is mapped" 20 gui_window
 	# the canvas the CPU painter presents, served on request
 	shot_served() { [ -s "$WORK/fallback.png" ] && [ ! -e "$WORK/fallback.png.req" ]; }
 	touch "$WORK/fallback.png.req"
-	wait_for "fallback: INSIDER_GUI_SHOT served from the CPU canvas" 15 shot_served
+	wait_for "fallback: LOADOUT_GUI_SHOT served from the CPU canvas" 15 shot_served
 	canvas_lit() {
 		LIT="$(convert "$WORK/fallback.png" -colorspace Gray -threshold 12% -format '%[fx:mean]' info:)" &&
 			awk -v m="$LIT" 'BEGIN { exit !(m > 0.005) }'
@@ -291,14 +291,14 @@ if [ "$DESKTOP" = x11 ]; then
 	wait_for "fallback: the window shows the CPU frames (screenshot lit)" 15 window_lit
 	echo "   window lit fraction $LIT"
 	kill -TERM "$GUI_PID"
-	wait_for "fallback: insider exits on SIGTERM" 15 exited "$GUI_PID"
+	wait_for "fallback: loadout exits on SIGTERM" 15 exited "$GUI_PID"
 	gui_exit_status
-	[ "$GUI_RC" = 0 ] || fail "fallback: expected insider to exit 0 on SIGTERM, got $GUI_RC"
+	[ "$GUI_RC" = 0 ] || fail "fallback: expected loadout to exit 0 on SIGTERM, got $GUI_RC"
 	# stderr: the display line, then the one line reporting the switch
 	fallback_err() {
-		[ "$(sed -n 1p "$WORK/fallback.err")" = "insider: gui display $WANT_DISPLAY" ] &&
+		[ "$(sed -n 1p "$WORK/fallback.err")" = "loadout: gui display $WANT_DISPLAY" ] &&
 			[ "$(wc -l <"$WORK/fallback.err")" -eq 2 ] &&
-			sed -n 2p "$WORK/fallback.err" | grep -q '^insider: gui renderer cpu (gpu device lost'
+			sed -n 2p "$WORK/fallback.err" | grep -q '^loadout: gui renderer cpu (gpu device lost'
 	}
 	check "fallback: stderr is the display line and one 'gui renderer cpu (gpu device lost …)' line" fallback_err
 fi

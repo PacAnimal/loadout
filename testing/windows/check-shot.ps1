@@ -1,4 +1,4 @@
-# Checks insider's own canvas screenshot (INSIDER_GUI_SHOT) as SYSTEM; reading a PNG needs no desktop.
+# Checks loadout's own canvas screenshot (LOADOUT_GUI_SHOT) as SYSTEM; reading a PNG needs no desktop.
 #   powershell.exe -File check-shot.ps1 <png> <width> <height>
 # Fails unless the PNG is exactly the dump's pixel size and is not blank: on a grid of every 4th pixel, at
 # least 2% of samples differ from the most common colour (the background) and at least 16 colours occur.
@@ -7,7 +7,7 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
 
 # read into memory through a stream that shares read, write and delete, and is closed at once: a Bitmap
-# opened on the path keeps the file open without delete sharing, which would make insider's next rename over
+# opened on the path keeps the file open without delete sharing, which would make loadout's next rename over
 # it (a re-served screenshot) fail
 $f = [System.IO.File]::Open($Png, 'Open', 'Read', 'ReadWrite, Delete')
 try {
