@@ -353,17 +353,9 @@ impl Summary {
             ));
         }
         let info_rows = facts.len() as u16 + 1;
-        let (info, graph) = if inner.width >= 50 {
-            let w = 28;
-            (
-                Rect { width: w, ..inner },
-                Rect {
-                    x: inner.x + w + 1,
-                    width: inner.width.saturating_sub(w + 1),
-                    ..inner
-                },
-            )
-        } else if inner.height >= info_rows + 3 {
+        // the graph under the figures, the card's full width: a graph reads by its width; beside them only
+        // when the card is too short for both
+        let (info, graph) = if inner.height >= info_rows + 3 {
             (
                 Rect {
                     height: info_rows,
@@ -372,6 +364,16 @@ impl Summary {
                 Rect {
                     y: inner.y + info_rows,
                     height: inner.height.saturating_sub(info_rows),
+                    ..inner
+                },
+            )
+        } else if inner.width >= 50 {
+            let w = 28;
+            (
+                Rect { width: w, ..inner },
+                Rect {
+                    x: inner.x + w + 1,
+                    width: inner.width.saturating_sub(w + 1),
                     ..inner
                 },
             )
@@ -1093,6 +1095,21 @@ mod tests {
         }
         // full-height digits at this size: 5 rows of block pixels
         assert!(s.lines().filter(|l| l.contains('█')).count() >= 5, "{s}");
+    }
+
+    #[test]
+    fn the_memory_graph_runs_under_the_figures_at_full_width() {
+        let (mut app, hist) = app_with_frame();
+        app_render(&mut app, &hist, 200, 60);
+        let at = |key: &str| app.slots.items.iter().find(|s| s.key == key).map(|s| s.area);
+        let meter = at("summary.mem.meter").expect("the MEM meter");
+        let graph = at("summary.mem.graph").expect("the memory graph");
+        // the meter spans the card's inner width less its label; the graph starts at the card's left edge
+        assert!(graph.y > meter.y + 3, "under the figures: {graph:?} below {meter:?}");
+        assert!(
+            graph.x <= meter.x && graph.right() >= meter.right(),
+            "full width: {graph:?} vs {meter:?}"
+        );
     }
 
     #[test]
