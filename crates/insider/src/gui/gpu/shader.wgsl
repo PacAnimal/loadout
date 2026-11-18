@@ -1,5 +1,6 @@
 // The GUI's GPU renderer: the same layers as gui/paint.rs, in the same order. Every colour is a
-// byte value / 255 in a non-sRGB target, so blending matches the CPU canvas to within rounding.
+// byte value / 255; fills and images draw into the frame as bytes, glyphs through its sRGB view so
+// they blend in linear light, as the CPU canvas's text() does (and kitty does).
 
 struct View {
     size: vec2<f32>,
@@ -34,9 +35,11 @@ struct QuadIn {
     @location(0) rect: vec4<f32>,
     // the mask's top left in the atlas
     @location(1) uv: vec2<f32>,
-    // 0: an opaque fill; 1: a mask
+    // 0: a fill (colour and opacity); 1: a glyph; 2: a glyph with macOS kitty's composition
     @location(2) kind: f32,
     @location(3) color: vec4<f32>,
+    // a glyph's background
+    @location(4) under: vec4<f32>,
 };
 
 struct QuadOut {
@@ -45,6 +48,7 @@ struct QuadOut {
     @location(1) @interpolate(flat) uv: vec2<f32>,
     @location(2) @interpolate(flat) kind: f32,
     @location(3) @interpolate(flat) color: vec4<f32>,
+    @location(4) @interpolate(flat) under: vec4<f32>,
 };
 
 @vertex
@@ -55,18 +59,44 @@ fn vs_quad(@builtin(vertex_index) vi: u32, q: QuadIn) -> QuadOut {
     o.uv = q.uv;
     o.kind = q.kind;
     o.color = q.color;
+    o.under = q.under;
     return o;
 }
 
+// a fill: its colour and opacity replace what is there
 @fragment
-fn fs_quad(o: QuadOut) -> @location(0) vec4<f32> {
-    if o.kind < 0.5 {
-        return vec4<f32>(o.color.rgb, 1.0);
+fn fs_fill(o: QuadOut) -> @location(0) vec4<f32> {
+    return o.color;
+}
+
+fn linear(c: f32) -> f32 {
+    if c <= 0.04045 {
+        return c / 12.92;
     }
+    return pow((c + 0.055) / 1.055, 2.4);
+}
+
+fn lin3(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(linear(c.r), linear(c.g), linear(c.b));
+}
+
+// paint.rs text_coverage: kitty's text_composition_strategy (macOS: gamma 1.7, contrast 30 %)
+fn coverage(a: f32, fg: vec3<f32>, under: vec3<f32>, coretext: bool) -> f32 {
+    if !coretext {
+        return a;
+    }
+    let y = vec3<f32>(0.2126, 0.7152, 0.0722);
+    let weight = (1.0 - dot(lin3(fg), y) + dot(lin3(under), y)) * 0.5;
+    return clamp((a + (pow(a, 1.7) - a) * weight) * 1.3, 0.0, 1.0);
+}
+
+// a glyph, into the frame's sRGB view: linear colour, blended in linear light
+@fragment
+fn fs_text(o: QuadOut) -> @location(0) vec4<f32> {
     // the exact texel under this pixel: masks are drawn 1:1 at whole-pixel origins
     let t = vec2<i32>(o.uv + floor(o.pos.xy - o.rect.xy));
     let a = textureLoad(atlas, t, 0).r;
-    return vec4<f32>(o.color.rgb, a);
+    return vec4<f32>(lin3(o.color.rgb), coverage(a, o.color.rgb, o.under.rgb, o.kind > 1.5));
 }
 
 // --- slot images: the raster warped per column (gfx.rs ColumnMap / blend_packed) ------------

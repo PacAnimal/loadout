@@ -98,11 +98,11 @@ fn render_with(
     world: &(EngineFrame, History),
     renderer: Option<super::gpu::Renderer>,
 ) -> (Canvas, Vec<String>) {
-    let fonts = Fonts::load().unwrap();
+    let fonts = golden_fonts();
     let m = fonts.metrics(1.0);
     let px = (
-        u32::from(COLS) * u32::from(m.width),
-        u32::from(ROWS) * u32::from(m.height),
+        u32::from(COLS) * u32::from(m.width) + 2 * m.pad,
+        u32::from(ROWS) * u32::from(m.height) + 2 * m.pad,
     );
     let mut screen = Screen::new(fonts, 1.0, px);
     if let Some(r) = renderer {
@@ -126,16 +126,31 @@ fn render_with(
     (screen.frame().expect("the frame"), rows)
 }
 
+/// The fonts the goldens are painted with: macOS kitty's cells on every OS, so one golden holds.
+fn golden_fonts() -> Fonts {
+    let mut f = Fonts::load().unwrap();
+    f.coretext = true;
+    f
+}
+
 /// The headless GPU renderer: an adapter is required, so its absence fails the test with what
 /// the machine offers instead.
 pub fn test_renderer() -> super::gpu::Renderer {
     super::gpu::headless().unwrap_or_else(|e| panic!("GPU renderer unavailable: {e}"))
 }
 
-/// Fails unless `gpu` matches `cpu` within the golden tolerance; writes both on failure.
+/// Fails unless `gpu` matches `cpu` within the golden tolerance; writes both on failure. Colour
+/// only: the CPU painter is opaque, the GPU frame's opacity is checked on its own.
 fn assert_same(what: &str, gpu: &Canvas, cpu: &Canvas) {
     assert_eq!((gpu.width, gpu.height), (cpu.width, cpu.height), "{what}: size");
-    let (bad, worst, bbox) = compare(&gpu.to_rgba(), &cpu.to_rgba(), cpu.width);
+    let colour = |c: &Canvas| {
+        Canvas {
+            alpha: Vec::new(),
+            ..c.clone()
+        }
+        .to_rgba()
+    };
+    let (bad, worst, bbox) = compare(&colour(gpu), &colour(cpu), cpu.width);
     let total = (cpu.width * cpu.height) as usize;
     if bad as f64 > total as f64 * PIXEL_TOLERANCE {
         let dir = std::env::temp_dir();
@@ -172,11 +187,11 @@ fn gpu_matches_cpu_on_every_page() {
 #[test]
 fn a_lost_gpu_device_falls_back_to_the_cpu_painter() {
     let world = world();
-    let fonts = Fonts::load().unwrap();
+    let fonts = golden_fonts();
     let m = fonts.metrics(1.0);
     let px = (
-        u32::from(COLS) * u32::from(m.width),
-        u32::from(ROWS) * u32::from(m.height),
+        u32::from(COLS) * u32::from(m.width) + 2 * m.pad,
+        u32::from(ROWS) * u32::from(m.height) + 2 * m.pad,
     );
     let mut screen = Screen::new(fonts, 1.0, px);
     screen.use_gpu(test_renderer());
@@ -207,11 +222,11 @@ fn gpu_scrolls_graphs_as_the_cpu_does() {
     // each frame warps them to the clock, and the shader's warp must show what the CPU warp shows
     let frames = testkit::frames((1..=SAMPLES).map(sample).collect(), 10 * SEC, STEP_NS);
     let (prev, newest) = (&frames[frames.len() - 2], &frames[frames.len() - 1]);
-    let fonts = || Fonts::load().unwrap();
+    let fonts = golden_fonts;
     let m = fonts().metrics(1.0);
     let px = (
-        u32::from(COLS) * u32::from(m.width),
-        u32::from(ROWS) * u32::from(m.height),
+        u32::from(COLS) * u32::from(m.width) + 2 * m.pad,
+        u32::from(ROWS) * u32::from(m.height) + 2 * m.pad,
     );
     let make = |gpu: bool| {
         let mut screen = Screen::new(fonts(), 1.0, px);
@@ -252,10 +267,8 @@ fn gpu_scrolls_graphs_as_the_cpu_does() {
         assert_same(&format!("performance-{step_ms}ms"), &g, &c);
         // inside the graphs the warp alone decides: every pixel within 2 levels
         for slot in &app_c.slots.items {
-            let (x0, y0) = (
-                u32::from(slot.area.x) * u32::from(m.width),
-                u32::from(slot.area.y) * u32::from(m.height),
-            );
+            let (x0, y0) = m.origin(slot.area.x, slot.area.y);
+            let (x0, y0) = (x0 as u32, y0 as u32);
             let (w, h) = (
                 u32::from(slot.area.width) * u32::from(m.width),
                 u32::from(slot.area.height) * u32::from(m.height),

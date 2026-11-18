@@ -825,11 +825,13 @@ graph_scan() {
 	! grep -q '[[:alnum:]]' <<<"$rows_text"
 }
 
-# graph_lit NAME CELL_W CELL_H — the graph box's pixels are lit (cell sizes may be fractional)
+# graph_lit NAME CELL_W CELL_H [GRID_X GRID_Y] — the graph box's pixels are lit (cell sizes may be fractional;
+# the grid starts at GRID_X,GRID_Y, 0,0 by default)
 graph_lit() {
 	local x y w h
 	read -r x y w h < <(awk -v l="$G_LEFT" -v r="$G_RIGHT" -v t="$G_TOP" -v b="$G_BOTTOM" -v cw="$2" -v ch="$3" \
-		'BEGIN { x = int(l * cw + 0.5); y = int(t * ch + 0.5)
+		-v gx="${4:-0}" -v gy="${5:-0}" \
+		'BEGIN { x = gx + int(l * cw + 0.5); y = gy + int(t * ch + 0.5)
 			printf "%d %d %d %d\n", x, y, int((r + 1) * cw) - x, int((b + 1) * ch) - y }')
 	wait_for "graph pixels ${w}x${h}+${x}+${y} of the window lit (> 0.5%)" 15 view_lit "$1" "$x" "$y" "$w" "$h"
 	echo "   lit fraction $LIT (crop in $OUT_D/graph-crop.$([ "$DESKTOP" = hyprland ] && echo ppm || echo png))"

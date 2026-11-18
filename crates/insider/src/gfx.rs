@@ -3644,7 +3644,13 @@ mod tests {
                 let sync = t.elapsed();
                 let t = Instant::now();
                 if changed {
-                    renderer.render((1136, 765), theme.bg_rgb(), &rasters.images(), &[], &m);
+                    renderer.render(
+                        (1136, 765),
+                        crate::gui::paint::Look::on(theme.bg_rgb()),
+                        &rasters.images(),
+                        &[],
+                        &m,
+                    );
                 }
                 let draw = t.elapsed();
                 renderer.wait_idle();

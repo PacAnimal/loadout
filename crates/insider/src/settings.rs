@@ -192,6 +192,8 @@ pub struct Settings {
     pub status_bar_visible: bool,
     /// cells; `None` = layout default
     pub sidebar_width: Option<u16>,
+    /// GUI window background opacity in percent (key `windowOpacity`, saved as 0.3..1.0)
+    pub window_opacity: u32,
     /// unknown keys, carried through on save
     pub extra: Map<String, Json>,
 }
@@ -228,6 +230,7 @@ impl Default for Settings {
             sidebar_visible: true,
             status_bar_visible: true,
             sidebar_width: None,
+            window_opacity: 85,
             extra: Map::new(),
         }
     }
@@ -240,8 +243,9 @@ pub struct Loaded {
     pub errors: Vec<String>,
 }
 
-const KNOWN_KEYS: [&str; 32] = [
+const KNOWN_KEYS: [&str; 33] = [
     "schemaVersion",
+    "windowOpacity",
     "updateSpeed",
     "visualFrameRate",
     "highFrequencyVisuals",
@@ -395,6 +399,14 @@ impl Settings {
             r.bool("visualBloom", &mut on);
             s.visual_bloom_level = if on { 11 } else { 1 };
         }
+        // the GUI's translucent background, as kitty's background_opacity; the default
+        // is the reference kitty config's (testing/kitty/reference)
+        match r.get("windowOpacity").map(Json::as_f64) {
+            None => {}
+            Some(Some(v)) if (0.3..=1.0).contains(&v) => s.window_opacity = (v * 100.0).round() as u32,
+            Some(Some(_)) => {}
+            Some(None) => r.type_error("windowOpacity", "a number"),
+        }
         r.bool("colorKeyedGraphs", &mut s.color_keyed_graphs);
         r.bool("dashedSummaryGraphLines", &mut s.dashed_summary_graph_lines);
         r.bool("highlightProcessUpdates", &mut s.highlight_process_updates);
@@ -537,6 +549,7 @@ impl Settings {
         put("graphHistoryMultiplier", self.graph_history_multiplier.into());
         put("smoothGraphCurves", self.smooth_graph_curves.into());
         put("graphScrollMode", self.graph_scroll.token().into());
+        put("windowOpacity", (f64::from(self.window_opacity) / 100.0).into());
         put("visualBloomLevel", self.visual_bloom_level.into());
         put("visualBloom", (self.visual_bloom_level > 1).into());
         put("colorKeyedGraphs", self.color_keyed_graphs.into());
@@ -607,6 +620,7 @@ impl Settings {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Item {
     DisplayMode,
+    WindowOpacity,
     VisualBloomLevel,
     TemperatureUnit,
     NetworkThroughputUnit,
@@ -638,6 +652,7 @@ pub const GROUPS: [(&str, &[Item]); 4] = [
             Item::VisualBloomLevel,
             Item::TemperatureUnit,
             Item::NetworkThroughputUnit,
+            Item::WindowOpacity,
         ],
     ),
     (
@@ -718,6 +733,7 @@ impl Item {
             Item::GraphPixelsPerUpdate => "Pixels per update",
             Item::VisualFrameRate => "Visual frame rate",
             Item::GraphScroll => "Graph scrolling",
+            Item::WindowOpacity => "Window opacity (GUI)",
             Item::HighlightProcessUpdates => "Highlight process updates",
             Item::UpdateSpeed => "Real-time update speed",
             Item::DefaultPage => "Default start page",
@@ -735,6 +751,7 @@ impl Item {
         match self {
             Item::DisplayMode => title_case(&s.display_mode),
             Item::VisualBloomLevel => format!("{} of 11", s.visual_bloom_level),
+            Item::WindowOpacity => format!("{} %", s.window_opacity),
             Item::TemperatureUnit => match s.temperature_unit {
                 TemperatureUnit::Celsius => "°C".into(),
                 TemperatureUnit::Fahrenheit => "°F".into(),
@@ -779,6 +796,7 @@ impl Item {
                 s.display_mode = step_in(&DISPLAY_MODES, DISPLAY_MODES[cur], delta).into();
             }
             Item::VisualBloomLevel => s.visual_bloom_level = step_clamped(s.visual_bloom_level, delta, 1, 11),
+            Item::WindowOpacity => s.window_opacity = step_clamped(s.window_opacity, delta * 5, 30, 100),
             Item::TemperatureUnit => {
                 s.temperature_unit = step_in(
                     &[TemperatureUnit::Celsius, TemperatureUnit::Fahrenheit],
@@ -1191,6 +1209,36 @@ mod tests {
     }
 
     #[test]
+    fn window_opacity_is_kittys_by_default_and_kept_in_range() {
+        assert_eq!(Settings::default().window_opacity, 85);
+        assert_eq!(Settings::default().to_json()["windowOpacity"], 0.85);
+        assert_eq!(
+            load_text(r#"{"schemaVersion":12,"windowOpacity":0.6}"#)
+                .settings
+                .window_opacity,
+            60
+        );
+        // out of range keeps the default; a non-number is an error
+        assert_eq!(
+            load_text(r#"{"schemaVersion":12,"windowOpacity":0.1}"#)
+                .settings
+                .window_opacity,
+            85
+        );
+        let l = load_text(r#"{"schemaVersion":12,"windowOpacity":"x"}"#);
+        assert_eq!((l.settings.window_opacity, l.errors.len()), (85, 1));
+        let mut s = Settings::default();
+        for _ in 0..3 {
+            Item::WindowOpacity.adjust(&mut s, 1);
+        }
+        assert_eq!(s.window_opacity, 100);
+        for _ in 0..20 {
+            Item::WindowOpacity.adjust(&mut s, -1);
+        }
+        assert_eq!(s.window_opacity, 30);
+    }
+
+    #[test]
     fn the_speed_setting_never_offers_paused() {
         let mut s = Settings::default();
         let mut seen = Vec::new();
@@ -1236,6 +1284,6 @@ mod tests {
         assert_eq!(Item::GraphScroll.value(&s), "Smooth");
         Item::GraphScroll.adjust(&mut s, 1);
         assert_eq!(Item::GraphScroll.value(&s), "Efficient — 20/sec");
-        assert_eq!(Item::all().count(), 22);
+        assert_eq!(Item::all().count(), 23);
     }
 }

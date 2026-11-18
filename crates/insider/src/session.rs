@@ -2,6 +2,7 @@
 //! and process actions, and feeds frames, action results and graph-clock ticks back into it.
 
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, RwLockReadGuard};
 use std::time::{Duration, Instant};
@@ -9,24 +10,32 @@ use std::time::{Duration, Instant};
 use insider_core::engine::{Clock, MonotonicClock, WakeFn};
 use insider_core::processes::ProcKey;
 use insider_core::raw::ProcessAction;
-use insider_core::{Engine, EngineConfig, History, State};
+use insider_core::{Engine, EngineConfig, Frame, History, State};
 
 use crate::app::{App, action_notice, derive_options};
+use crate::demo::{self, Demo, DemoClock};
 
 /// Pending reply of `Engine::process_action`.
 type ActionReply = Receiver<Result<(), State>>;
 
 pub struct Session {
     engine: Engine,
-    clock: Arc<MonotonicClock>,
+    clock: Arc<dyn Clock>,
+    demo: Option<Demo>,
+    /// the last prefilled demo frame, handed to the app on the first pump
+    pending: Option<Frame>,
     replies: Vec<(ProcKey, ProcessAction, ActionReply)>,
     next_tick: Option<Instant>,
 }
 
 impl Session {
-    /// Starts the engine with the default provider. `wake` runs on the sampler thread whenever a
-    /// frame or an action result is ready; the front end should then call [`Session::pump`].
+    /// Starts the engine with the default provider, or the made-up one under `--demo`
+    /// ([`crate::demo`]). `wake` runs on the sampler thread whenever a frame or an action result is
+    /// ready; the front end should then call [`Session::pump`].
     pub fn start(app: &App, wake: WakeFn) -> io::Result<Session> {
+        if let Some(mode) = demo::mode() {
+            return Self::start_demo(app, wake, mode);
+        }
         let clock = Arc::new(MonotonicClock::new());
         let config = EngineConfig {
             speed: app.speed(),
@@ -39,6 +48,39 @@ impl Session {
         Ok(Session {
             engine,
             clock,
+            demo: None,
+            pending: None,
+            replies: Vec::new(),
+            next_tick: None,
+        })
+    }
+
+    /// The demo engine: prefilled, then held ([`Demo::Still`]) or sampling on ([`Demo::Live`]).
+    /// Wakes are held back during the prefill, which the caller is not looping for yet.
+    fn start_demo(app: &App, wake: WakeFn, mode: Demo) -> io::Result<Session> {
+        let clock = Arc::new(DemoClock::default());
+        let awake = Arc::new(AtomicBool::new(false));
+        let gate = awake.clone();
+        let config = EngineConfig {
+            speed: app.speed(),
+            derive: derive_options(&app.settings),
+            wake: Some(Arc::new(move || {
+                if gate.load(Ordering::SeqCst) {
+                    wake();
+                }
+            })),
+            ..EngineConfig::default()
+        };
+        let (engine, last) = demo::start(config, &clock, demo::PREFILL)?;
+        awake.store(true, Ordering::SeqCst);
+        if mode == Demo::Live && app.speed() != insider_core::UpdateSpeed::Paused {
+            demo::go_live(&engine, &clock, demo::PREFILL, app.speed());
+        }
+        Ok(Session {
+            engine,
+            clock,
+            demo: Some(mode),
+            pending: Some(last),
             replies: Vec::new(),
             next_tick: None,
         })
@@ -48,8 +90,20 @@ impl Session {
     /// the newest frame. Returns true when the app needs a redraw.
     pub fn pump(&mut self, app: &mut App) -> bool {
         let mut dirty = false;
+        if let Some(frame) = self.pending.take() {
+            dirty |= app.on_frame(frame);
+        }
         for cmd in std::mem::take(&mut app.commands) {
-            self.engine.send(cmd);
+            match self.demo {
+                Some(mode) => {
+                    if let Some(cmd) = demo::filter(mode, cmd) {
+                        self.engine.send(cmd);
+                    }
+                }
+                None => {
+                    self.engine.send(cmd);
+                }
+            }
         }
         for (key, action) in std::mem::take(&mut app.process_actions) {
             self.replies

@@ -100,7 +100,8 @@ pub fn write_effects(out: &mut String, effects: &[Effect], caps: &Caps) {
 
 /// The terminal session: setup, the loop, restore.
 pub fn run(args: crate::Args) -> io::Result<()> {
-    let path = crate::settings::default_path();
+    // `--demo` runs on defaults: the settings file is neither read nor written
+    let path = crate::settings::default_path().filter(|_| !crate::demo::active());
     let loaded = path.as_deref().map(Settings::load).unwrap_or_default();
     let session = match crate::term::setup(Theme::new(loaded.settings.tint()).bg_rgb()) {
         Ok(s) => s,

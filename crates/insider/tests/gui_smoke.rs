@@ -200,7 +200,7 @@ fn run_gui(run: &Run<'_>) {
         );
         std::thread::sleep(POLL);
     };
-    let size = text.lines().nth(2).unwrap_or_default();
+    let size = text.lines().find(|l| l.starts_with("size: ")).unwrap_or_default();
     assert!(size.starts_with("size: ") && size.contains(" scale "), "{size}");
     if run.shot {
         let child = guard.0.as_mut().expect("child");

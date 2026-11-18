@@ -1,6 +1,8 @@
-//! `--dump`: two refreshes about 1 s apart, then a text summary of the second frame.
+//! `--dump`: two refreshes about 1 s apart, then a text summary of the second frame. With `--demo`
+//! the summary of the demo's prefilled frame, the same on every run.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use insider_core::derive::Derived;
@@ -12,7 +14,10 @@ use insider_render::format;
 const WAIT: Duration = Duration::from_secs(10);
 const TOP: usize = 5;
 
-pub fn dump() -> Result<(), String> {
+pub fn dump(demo: bool) -> Result<(), String> {
+    if demo {
+        return dump_demo();
+    }
     // same derivation as the TUI, so showSelfInReports and perCoreCpuStatistics apply
     let settings = insider::settings::default_path()
         .map(|p| insider::settings::Settings::load(&p).settings)
@@ -32,6 +37,21 @@ pub fn dump() -> Result<(), String> {
     frame(&engine)?;
     std::thread::sleep(Duration::from_secs(1));
     let f = frame(&engine)?;
+    engine.shutdown();
+    print!("{}", summary(&f));
+    Ok(())
+}
+
+/// Default settings (the file is not read), the demo engine prefilled, its last frame.
+fn dump_demo() -> Result<(), String> {
+    let settings = insider::settings::Settings::default();
+    let config = EngineConfig {
+        speed: settings.update_speed,
+        derive: insider::app::derive_options(&settings),
+        ..EngineConfig::default()
+    };
+    let clock = Arc::new(insider::demo::DemoClock::default());
+    let (engine, f) = insider::demo::start(config, &clock, insider::demo::PREFILL).map_err(|e| e.to_string())?;
     engine.shutdown();
     print!("{}", summary(&f));
     Ok(())

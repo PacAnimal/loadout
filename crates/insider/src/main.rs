@@ -25,14 +25,16 @@ fn attach_console() {
 fn main() {
     #[cfg(windows)]
     attach_console();
-    if std::env::args().nth(1).as_deref() == Some("--dump") {
-        if let Err(e) = dump::dump() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().skip(1).any(|a| a == "--dump") {
+        let demo = args.iter().skip(1).any(|a| insider::demo::Demo::parse(a).is_some());
+        if let Err(e) = dump::dump(demo) {
             eprintln!("insider: {e}");
             std::process::exit(1);
         }
         return;
     }
-    if let Err(e) = insider::run(insider::Args::parse(std::env::args())) {
+    if let Err(e) = insider::run(insider::Args::parse(args)) {
         eprintln!("insider: {e}");
         std::process::exit(1);
     }

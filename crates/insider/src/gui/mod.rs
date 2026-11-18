@@ -8,6 +8,8 @@ pub mod gpu;
 pub mod input;
 pub mod paint;
 pub mod screen;
+#[cfg(target_os = "macos")]
+mod titlebar;
 
 #[cfg(test)]
 pub(crate) mod golden;
@@ -16,7 +18,7 @@ use std::io::{self, Write};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use insider_kitty::term::PointerShape;
 use winit::application::ApplicationHandler;
@@ -68,6 +70,9 @@ fn shot_or_failure(path: &Path, frame: impl FnOnce() -> io::Result<paint::Canvas
     serve_shot(path, || canvas.to_png())?;
     Ok(None)
 }
+
+/// How often the GUI looks for a screenshot request while [`SHOT_ENV`] is set.
+const SHOT_POLL: Duration = Duration::from_millis(100);
 
 /// The request file of a screenshot path: `<path>.req`.
 pub fn shot_request(path: &Path) -> PathBuf {
@@ -153,7 +158,13 @@ pub struct DumpHeader<'a> {
     pub display: &'a str,
     /// `gpu <backend> <adapter>` or `cpu`
     pub renderer: &'a str,
+    /// the window shows `windowOpacity`
+    pub transparent: bool,
     pub grid: (u16, u16),
+    /// cells the graph images cover: (col, row, width, height)
+    pub images: Vec<(u16, u16, u16, u16)>,
+    /// a cell's size and the grid's top left in the window, device px
+    pub cell: ((u16, u16), (u32, u32)),
     pub px: (u32, u32),
     pub scale: f64,
     pub frame: u64,
@@ -164,13 +175,24 @@ pub fn dump_text(h: &DumpHeader<'_>, rows: &[String]) -> String {
     let DumpHeader {
         display,
         renderer,
+        transparent,
         grid,
+        images,
+        cell: ((cw, ch), (cx, cy)),
         px,
         scale,
         frame,
     } = h;
+    let transparent = if *transparent { "yes" } else { "no" };
+    let images = if images.is_empty() {
+        "-".to_string()
+    } else {
+        let at = |&(c, r, w, h): &(u16, u16, u16, u16)| format!("{c},{r} {w}x{h}");
+        images.iter().map(at).collect::<Vec<_>>().join(" ")
+    };
     let mut s = format!(
-        "display: {display}\nrenderer: {renderer}\nsize: {}x{} {}x{} scale {scale}\nframe: {frame}\n",
+        "display: {display}\nrenderer: {renderer}\ntransparent: {transparent}\nsize: {}x{} {}x{} scale {scale}\n\
+         cell: {cw}x{ch} at {cx},{cy}\nimages: {images}\nframe: {frame}\n",
         grid.0, grid.1, px.0, px.1
     );
     for r in rows {
@@ -264,7 +286,7 @@ enum Output {
 fn output(window: &Arc<Window>, screen: &mut Screen) -> io::Result<(Output, String)> {
     let choice = gpu::choice()?;
     if choice != gpu::Choice::Cpu {
-        match gpu::for_window(window.clone()) {
+        match gpu::for_window(window.clone(), TRANSLUCENT) {
             Ok((renderer, presenter)) => {
                 // the dump reports it; stderr stays the display line alone, as the e2e checks
                 let what = gpu::describe(renderer.info());
@@ -280,9 +302,14 @@ fn output(window: &Arc<Window>, screen: &mut Screen) -> io::Result<(Output, Stri
     Ok((cpu_output(window)?, "cpu".into()))
 }
 
+/// Whether the window is made translucent, for `windowOpacity`: not on Windows, where the DX12
+/// swapchain on an HWND composites opaque only and the CPU fallback's GDI blits know no alpha.
+const TRANSLUCENT: bool = !cfg!(windows);
+
 /// The attributes of insider's window when it opens.
 fn window_attributes() -> WindowAttributes {
     Window::default_attributes()
+        .with_transparent(TRANSLUCENT)
         .with_title("insider")
         .with_inner_size(LogicalSize::new(1280.0, 800.0))
         .with_min_inner_size(LogicalSize::new(480.0, 300.0))
@@ -414,6 +441,8 @@ impl Running {
 
     /// New size or scale: metrics, grid, caps and the app's width.
     fn relayout(&mut self) {
+        #[cfg(target_os = "macos")]
+        titlebar::sync(&self.window);
         let scale = self.window.scale_factor();
         let px = self.px();
         let (cols, _) = self.screen.set_size(scale, px);
@@ -557,8 +586,10 @@ impl Running {
                     *px = (w, h);
                 }
                 let mut buf = surface.buffer_mut().map_err(gui_error)?;
-                let n = buf.len().min(self.screen.canvas.pixels.len());
-                buf[..n].copy_from_slice(&self.screen.canvas.pixels[..n]);
+                // opaque: a translucent window's surface may read the top byte as alpha
+                for (d, s) in buf.iter_mut().zip(&self.screen.canvas.pixels) {
+                    *d = s | 0xff00_0000;
+                }
                 buf.present().map_err(gui_error)?;
             }
             Output::None => return Ok(()),
@@ -594,7 +625,16 @@ impl Running {
                 &DumpHeader {
                     display: self.display,
                     renderer: &self.renderer,
+                    transparent: matches!(&self.output, Output::Gpu(p) if p.translucent()),
                     grid: self.screen.grid(),
+                    images: self
+                        .app
+                        .slots
+                        .items
+                        .iter()
+                        .map(|s| (s.area.x, s.area.y, s.area.width, s.area.height))
+                        .collect(),
+                    cell: (self.screen.metrics.cell(), self.screen.metrics.inset),
                     px: (w, h),
                     scale: self.window.scale_factor(),
                     frame: self.frames,
@@ -635,6 +675,8 @@ impl Gui {
         let window = Arc::new(event_loop.create_window(window_attributes()).map_err(gui_error)?);
         let display = window.window_handle().map_or("other", |h| display_name(&h.as_raw()));
         eprintln!("insider: gui display {display}");
+        #[cfg(target_os = "macos")]
+        titlebar::sync(&window);
         let fonts = Fonts::load()?;
         let size = window.inner_size();
         let px = (size.width, size.height);
@@ -746,7 +788,11 @@ impl ApplicationHandler<UserEvent> for Gui {
                 event, is_synthetic, ..
             } if !is_synthetic => r.on_key(&event),
             WindowEvent::CursorMoved { position, .. } => {
-                let ev = r.mouse.moved((position.x, position.y), r.cell());
+                // pointer px count from the grid's top left, inside the padding (as kitty's)
+                let (x, y) = r.screen.metrics.inset;
+                let ev = r
+                    .mouse
+                    .moved((position.x - f64::from(x), position.y - f64::from(y)), r.cell());
                 r.on_input(ev);
             }
             WindowEvent::MouseInput { state, button, .. } => {
@@ -793,6 +839,11 @@ impl ApplicationHandler<UserEvent> for Gui {
         if redraw_due(animating, r.last_draw, now) {
             r.dirty = true;
         }
+        // a screenshot request is served at a redraw, even of a frame that never changes (`--demo=still`)
+        let shot = self.shot.as_deref();
+        if shot.is_some_and(|p| shot_request(p).exists()) {
+            r.dirty = true;
+        }
         if r.dirty {
             r.window.request_redraw();
         }
@@ -801,6 +852,7 @@ impl ApplicationHandler<UserEvent> for Gui {
             tick: r.session.tick_deadline(&r.app),
             animating,
         });
+        let wait = if shot.is_some() { wait.min(SHOT_POLL) } else { wait };
         event_loop.set_control_flow(ControlFlow::WaitUntil(now + wait));
     }
 }
@@ -810,7 +862,7 @@ impl ApplicationHandler<UserEvent> for Gui {
 pub fn run(args: crate::Args) -> io::Result<()> {
     #[cfg(unix)]
     insider_kitty::signals::install();
-    let path = crate::settings::default_path();
+    let path = crate::settings::default_path().filter(|_| !crate::demo::active());
     let loaded = path.as_deref().map(Settings::load).unwrap_or_default();
     let event_loop = EventLoop::<UserEvent>::with_user_event().build().map_err(gui_error)?;
     let mut gui = Gui {
@@ -1030,7 +1082,10 @@ mod tests {
             &DumpHeader {
                 display: "appkit",
                 renderer: "gpu Metal Apple M1",
+                transparent: true,
                 grid: (110, 34),
+                images: vec![(2, 7, 46, 6), (50, 3, 10, 1)],
+                cell: ((17, 35), (9, 9)),
                 px: (1280, 800),
                 scale: 2.0,
                 frame: 3,
@@ -1039,7 +1094,8 @@ mod tests {
         );
         assert_eq!(
             t,
-            "display: appkit\nrenderer: gpu Metal Apple M1\nsize: 110x34 1280x800 scale 2\nframe: 3\nINSIDER\n\nx\n"
+            "display: appkit\nrenderer: gpu Metal Apple M1\ntransparent: yes\nsize: 110x34 1280x800 scale 2\n\
+             cell: 17x35 at 9,9\nimages: 2,7 46x6 50,3 10x1\nframe: 3\nINSIDER\n\nx\n"
         );
         let dir = std::env::temp_dir().join(format!("insider-dump-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1092,11 +1148,13 @@ mod tests {
         assert_eq!(physical((1280.0, 800.0), 2.0), (2560, 1600));
         assert_eq!(physical((1280.0, 800.0), 1.25), (1600, 1000));
         let fonts = Fonts::load().unwrap();
-        let m1 = fonts.metrics(1.0);
-        let want = (1280 / u32::from(m1.width), 800 / u32::from(m1.height));
-        let want = (want.0 as u16, want.1 as u16);
-        // the same logical window shows the same grid on a 1x and a Retina screen
-        assert_eq!(m1.grid(physical((1280.0, 800.0), 1.0)), want);
-        assert_eq!(fonts.metrics(2.0).grid(physical((1280.0, 800.0), 2.0)), want);
+        // kitty's cells (macOS 9×16, else 8×17) + 2 px padding at 1x; 17×35 + 4 px at 2x
+        let one = if cfg!(target_os = "macos") {
+            (141, 49)
+        } else {
+            (159, 46)
+        };
+        assert_eq!(fonts.metrics(1.0).grid(physical((1280.0, 800.0), 1.0)), one);
+        assert_eq!(fonts.metrics(2.0).grid(physical((1280.0, 800.0), 2.0)), (150, 45));
     }
 }

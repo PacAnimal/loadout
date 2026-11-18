@@ -49,10 +49,11 @@ size() {
 	SIZE_W="${BASH_REMATCH[3]}" SIZE_H="${BASH_REMATCH[4]}" SIZE_SCALE="${BASH_REMATCH[5]}"
 	[ "$SIZE_COLS" -gt 0 ] && [ "$SIZE_ROWS" -gt 0 ]
 }
-# cell size in physical pixels, assuming the grid starts at the top-left of the surface
+# cell size and the grid's top left (inside the padding, centred as kitty's) in physical pixels, from the dump
 cells() {
 	size || return 1
-	CELL_W=$((SIZE_W / SIZE_COLS)) CELL_H=$((SIZE_H / SIZE_ROWS))
+	[[ "$(header cell)" =~ ^([0-9]+)x([0-9]+)\ at\ ([0-9]+),([0-9]+)$ ]] || return 1
+	CELL_W="${BASH_REMATCH[1]}" CELL_H="${BASH_REMATCH[2]}" CELL_X="${BASH_REMATCH[3]}" CELL_Y="${BASH_REMATCH[4]}"
 	[ "$CELL_W" -gt 0 ] && [ "$CELL_H" -gt 0 ]
 }
 on_fail() {
@@ -168,7 +169,7 @@ wait_for "'Logical processors' equals nproc ($nproc_want)" 15 logical_is "$nproc
 check "cell grid known from the size line" cells
 check "window geometry known" view_geometry
 check_origin
-echo "   window ${VIEW_W}x${VIEW_H}+${VIEW_X}+${VIEW_Y}, grid ${SIZE_COLS}x${SIZE_ROWS}, cell ${CELL_W}x${CELL_H}, scale $SIZE_SCALE"
+echo "   window ${VIEW_W}x${VIEW_H}+${VIEW_X}+${VIEW_Y}, grid ${SIZE_COLS}x${SIZE_ROWS}, cell ${CELL_W}x${CELL_H} from ${CELL_X},${CELL_Y}, scale $SIZE_SCALE"
 # cross-check: the compositor's client surface is exactly the size the GUI says it draws
 if [ "$DESKTOP" = x11 ]; then
 	[ "$VIEW_W" = "$SIZE_W" ] && [ "$VIEW_H" = "$SIZE_H" ] ||
@@ -183,13 +184,13 @@ f="$(frame)"
 view_hover 2 2
 wait_for "a frame after parking the pointer off the graph" 15 frame_above "$f"
 graph_box
-graph_lit performance "$CELL_W" "$CELL_H"
+graph_lit performance "$CELL_W" "$CELL_H" "$CELL_X" "$CELL_Y"
 
 # --- 5. processes page by a mouse click on the sidebar ------------------------------------------------
 p_row="$(row_of '3 Processes')"
 [ -n "$p_row" ] || fail "expected the sidebar entry '3 Processes' on screen"
 p_col="$(col_of "$p_row" 'Processes')" || fail "could not locate 'Processes' on line $((p_row + 1))"
-click_x=$(((p_col + 3) * CELL_W + CELL_W / 2)) click_y=$((p_row * CELL_H + CELL_H / 2))
+click_x=$((CELL_X + (p_col + 3) * CELL_W + CELL_W / 2)) click_y=$((CELL_Y + p_row * CELL_H + CELL_H / 2))
 view_click "$click_x" "$click_y"
 wait_for "processes page '[ PROCESSES ]' after clicking sidebar cell ($p_col,$p_row) at ${click_x},${click_y}" 15 \
 	on_screen '[ PROCESSES ]'

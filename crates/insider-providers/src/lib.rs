@@ -1,4 +1,5 @@
-//! Platform providers: macOS, Linux and Windows; other platforms report `not_supported`.
+//! Platform providers: macOS, Linux and Windows; other platforms report `not_supported`. `demo` is
+//! the OS-independent made-up machine of `--demo`.
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod health;
@@ -7,6 +8,7 @@ mod identity;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod unix;
 
+pub mod demo;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
@@ -21,6 +23,7 @@ pub use macos::MacProvider;
 #[cfg(windows)]
 pub use windows::WindowsProvider;
 
+pub use demo::DemoProvider;
 use insider_core::provider::Provider;
 
 /// The provider for the platform this was built for.

@@ -7,10 +7,15 @@ const BYTE_UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
 
 // runs the binary with an empty config dir, so user settings (e.g. perCoreCpuStatistics) cannot apply
 fn run_dump() -> String {
-    let home = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("dump-home-{}", std::process::id()));
+    run_dump_with(&[], "dump")
+}
+
+fn run_dump_with(extra: &[&str], tag: &str) -> String {
+    let home = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{tag}-home-{}", std::process::id()));
     std::fs::create_dir_all(&home).expect("create temp home");
     let out = Command::new(env!("CARGO_BIN_EXE_insider"))
         .arg("--dump")
+        .args(extra)
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .output()
@@ -126,4 +131,18 @@ fn dump_reports_real_platform_data() {
         .unwrap_or_else(|| panic!("bad net total line: {net:?}"));
     rate(rx);
     rate(tx);
+}
+
+#[test]
+fn demo_dump_is_the_same_on_every_run() {
+    let a = run_dump_with(&["--demo"], "demo-a");
+    let b = run_dump_with(&["--demo"], "demo-b");
+    assert_eq!(a, b, "two --dump --demo runs differ");
+    // the made-up machine, not this one: ten cores, 32 GB, its own disks and processes
+    assert_eq!(line_after(&a, "generation "), "1200", "{a}");
+    let cores = line_after(&a, "cpu per core ");
+    assert_eq!(cores.split_whitespace().count(), 10, "{a}");
+    assert!(line_after(&a, "memory ").contains("/ 32.0 GB"), "{a}");
+    assert!(a.lines().any(|l| l.starts_with("disk disk0")), "{a}");
+    assert!(a.contains("rustc"), "{a}");
 }

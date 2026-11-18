@@ -22,7 +22,7 @@ use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
 use super::font::{CellMetrics, Mask};
-use super::paint::{Canvas, MaskKey, Op, image_rects, pack};
+use super::paint::{Canvas, Look, MaskKey, Op, image_rects, pack};
 use crate::gfx::{ColumnMap, SlotImage};
 
 const SHADER: &str = include_str!("shader.wgsl");
@@ -233,8 +233,46 @@ impl Failure {
 struct Quad {
     rect: [f32; 4],
     uv: [f32; 2],
+    /// 0 a fill, 1 a glyph, 2 a glyph composited as macOS kitty's
     kind: f32,
     color: [f32; 4],
+    /// a glyph's background
+    under: [f32; 4],
+}
+
+/// A pass drawing into `view` of the frame.
+fn frame_pass<'e>(
+    enc: &'e mut wgpu::CommandEncoder,
+    view: &wgpu::TextureView,
+    load: wgpu::LoadOp<wgpu::Color>,
+) -> wgpu::RenderPass<'e> {
+    enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("frame"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load,
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        ..Default::default()
+    })
+}
+
+/// Consecutive quads of one kind, in order: (fills, instance range). Fills and masks draw with
+/// different blending, and the order between them is the painting order.
+fn runs(quads: &[Quad]) -> Vec<(bool, std::ops::Range<u32>)> {
+    let mut out: Vec<(bool, std::ops::Range<u32>)> = Vec::new();
+    for (i, q) in quads.iter().enumerate() {
+        let (fill, i) = (q.kind < 0.5, i as u32);
+        match out.last_mut() {
+            Some((f, r)) if *f == fill => r.end = i + 1,
+            _ => out.push((fill, i..i + 1)),
+        }
+    }
+    out
 }
 
 #[repr(C)]
@@ -391,6 +429,7 @@ pub fn column_codes(map: &ColumnMap) -> Vec<u32> {
 pub struct Renderer {
     gpu: Device,
     quad_pipeline: wgpu::RenderPipeline,
+    fill_pipeline: wgpu::RenderPipeline,
     image_pipeline: wgpu::RenderPipeline,
     blit_module: wgpu::ShaderModule,
     blit_layout: wgpu::BindGroupLayout,
@@ -407,10 +446,14 @@ pub struct Renderer {
     present_bind: Option<(wgpu::TextureView, wgpu::BindGroup)>,
     images: HashMap<usize, ImageTex>,
     frame: Option<(wgpu::Texture, wgpu::TextureView, (u32, u32))>,
-    blits: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    /// the frame's [`FRAME_SRGB`] view
+    frame_srgb: Option<wgpu::TextureView>,
+    blits: HashMap<(wgpu::TextureFormat, u32), wgpu::RenderPipeline>,
 }
 
 const FRAME_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+/// The frame's other view, which glyphs draw through.
+const FRAME_SRGB: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 
 impl Renderer {
     pub fn new(gpu: Device) -> Self {
@@ -494,32 +537,43 @@ impl Renderer {
             bind_group_layouts: &[Some(&main_layout)],
             immediate_size: 0,
         });
-        let quad_attrs = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x2, 2 => Float32, 3 => Float32x4];
-        let quad_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("quads"),
-            layout: Some(&quad_layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs_quad"),
-                compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<Quad>() as u64,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &quad_attrs,
-                })],
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fs_quad"),
-                compilation_options: Default::default(),
-                targets: &target,
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let quad_attrs =
+            wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x2, 2 => Float32, 3 => Float32x4, 4 => Float32x4];
+        let quads_with = |entry: &str, format: wgpu::TextureFormat, blend: Option<wgpu::BlendState>| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("quads"),
+                layout: Some(&quad_layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs_quad"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<Quad>() as u64,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &quad_attrs,
+                    })],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        // glyphs blend in linear light through the frame's sRGB view
+        let quad_pipeline = quads_with("fs_text", FRAME_SRGB, Some(wgpu::BlendState::ALPHA_BLENDING));
+        // a fill replaces colour and opacity alike, as the CPU canvas's does
+        let fill_pipeline = quads_with("fs_fill", FRAME_FORMAT, None);
         let image_pl_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("images"),
             bind_group_layouts: &[Some(&main_layout), Some(&image_layout)],
@@ -554,6 +608,7 @@ impl Renderer {
         Self {
             gpu,
             quad_pipeline,
+            fill_pipeline,
             image_pipeline,
             blit_module,
             blit_layout,
@@ -568,6 +623,7 @@ impl Renderer {
             present_bind: None,
             images: HashMap::new(),
             frame: None,
+            frame_srgb: None,
             blits: HashMap::new(),
         }
     }
@@ -631,9 +687,13 @@ impl Renderer {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
+            view_formats: &[FRAME_SRGB],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.frame_srgb = Some(texture.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(FRAME_SRGB),
+            ..Default::default()
+        }));
         self.frame = Some((texture, view.clone(), size));
         view
     }
@@ -755,15 +815,15 @@ impl Renderer {
     /// The quads of `ops` with their masks in the atlas. A full atlas is emptied and this frame's
     /// masks packed alone; still too many, it doubles (up to the device's texture limit) and they
     /// are packed again; past that the masks that fit are drawn and the overflow is reported once.
-    fn frame_quads(&mut self, ops: &[Op]) -> Vec<Quad> {
-        let (quads, all) = self.quads(ops);
+    fn frame_quads(&mut self, ops: &[Op], coretext: bool) -> Vec<Quad> {
+        let (quads, all) = self.quads(ops, coretext);
         if all {
             return quads;
         }
         self.atlas.clear();
         let max = self.gpu.device.limits().max_texture_dimension_2d;
         loop {
-            let (quads, all) = self.quads(ops);
+            let (quads, all) = self.quads(ops, coretext);
             if all {
                 return quads;
             }
@@ -782,7 +842,7 @@ impl Renderer {
 
     /// The quads of `ops`, their masks placed in the atlas, and whether every mask fitted (the ones
     /// that did not are left out).
-    fn quads(&mut self, ops: &[Op]) -> (Vec<Quad>, bool) {
+    fn quads(&mut self, ops: &[Op], coretext: bool) -> (Vec<Quad>, bool) {
         let mut all = true;
         let color = |rgb: [u8; 3]| {
             [
@@ -795,13 +855,26 @@ impl Renderer {
         let mut out = Vec::with_capacity(ops.len());
         for op in ops {
             match op {
-                Op::Fill { x, y, w, h, rgb } => out.push(Quad {
+                Op::Fill { x, y, w, h, rgb, alpha } => out.push(Quad {
                     rect: [*x as f32, *y as f32, *w as f32, *h as f32],
                     uv: [0.0; 2],
                     kind: 0.0,
-                    color: color(*rgb),
+                    color: [
+                        color(*rgb)[0],
+                        color(*rgb)[1],
+                        color(*rgb)[2],
+                        f32::from(*alpha) / 255.0,
+                    ],
+                    under: [0.0; 4],
                 }),
-                Op::Mask { x, y, mask, rgb, key } => {
+                Op::Mask {
+                    x,
+                    y,
+                    mask,
+                    rgb,
+                    under,
+                    key,
+                } => {
                     if mask.width == 0 || mask.height == 0 {
                         continue;
                     }
@@ -812,8 +885,9 @@ impl Renderer {
                     out.push(Quad {
                         rect: [*x as f32, *y as f32, mask.width as f32, mask.height as f32],
                         uv: [at[0] as f32, at[1] as f32],
-                        kind: 1.0,
+                        kind: if coretext { 2.0 } else { 1.0 },
                         color: color(*rgb),
+                        under: color(*under),
                     });
                 }
             }
@@ -823,7 +897,7 @@ impl Renderer {
 
     /// Draws one frame of `size` device px into the frame texture: the base background, `images`
     /// warped at their column maps, then `ops` in order.
-    pub fn render(&mut self, size: (u32, u32), base: [u8; 3], images: &[SlotImage<'_>], ops: &[Op], m: &CellMetrics) {
+    pub fn render(&mut self, size: (u32, u32), look: Look, images: &[SlotImage<'_>], ops: &[Op], m: &CellMetrics) {
         // a failed device draws nothing more: the GUI switches to the CPU painter before the next frame
         if self.failure().is_some() {
             return;
@@ -838,7 +912,8 @@ impl Renderer {
                 pad: [0.0; 2],
             }),
         );
-        let quads = self.frame_quads(ops);
+        let quads = self.frame_quads(ops, look.coretext);
+        let (base, opacity) = (look.bg, look.opacity);
         let rects = image_rects(images, m, size);
         let mut draws = Vec::new();
         for (i, (si, r)) in images.iter().zip(&rects).enumerate() {
@@ -855,26 +930,17 @@ impl Renderer {
         let quad_buf = self.quad_buf.write(&self.gpu, bytemuck::cast_slice(&quads));
         let device = &self.gpu.device;
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
+        let srgb = self.frame_srgb.clone().expect("made with the frame");
+        let c = |v: u8| f64::from(v) / 255.0;
+        let clear = wgpu::Color {
+            r: c(base[0]),
+            g: c(base[1]),
+            b: c(base[2]),
+            a: c(opacity),
+        };
+        // one pass per view: the base, the images and the fills on the frame, glyphs on its sRGB view
         {
-            let c = |v: u8| f64::from(v) / 255.0;
-            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("frame"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &target,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: c(base[0]),
-                            g: c(base[1]),
-                            b: c(base[2]),
-                            a: 1.0,
-                        }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
+            let mut pass = frame_pass(&mut enc, &target, wgpu::LoadOp::Clear(clear));
             pass.set_bind_group(0, &self.main_bind, &[]);
             if !draws.is_empty() {
                 pass.set_pipeline(&self.image_pipeline);
@@ -886,11 +952,13 @@ impl Renderer {
                     }
                 }
             }
-            if !quads.is_empty() {
-                pass.set_pipeline(&self.quad_pipeline);
-                pass.set_vertex_buffer(0, quad_buf.slice(..));
-                pass.draw(0..6, 0..quads.len() as u32);
-            }
+        }
+        for (fill, run) in runs(&quads) {
+            let mut pass = frame_pass(&mut enc, if fill { &target } else { &srgb }, wgpu::LoadOp::Load);
+            pass.set_bind_group(0, &self.main_bind, &[]);
+            pass.set_vertex_buffer(0, quad_buf.slice(..));
+            pass.set_pipeline(if fill { &self.fill_pipeline } else { &self.quad_pipeline });
+            pass.draw(0..6, run);
         }
         self.gpu.queue.submit([enc.finish()]);
     }
@@ -948,21 +1016,26 @@ impl Renderer {
             .map_err(|e| gpu_error("map", e))?
             .map_err(|e| gpu_error("map", e))?;
         let mut canvas = Canvas::new(w, h);
+        let mut alpha = vec![255u8; canvas.pixels.len()];
         {
             let data = buf.slice(..).get_mapped_range().map_err(|e| gpu_error("map", e))?;
             for y in 0..h as usize {
                 let src = &data[y * row as usize..y * row as usize + 4 * w as usize];
                 for (x, p) in src.as_chunks::<4>().0.iter().enumerate() {
                     canvas.pixels[y * w as usize + x] = pack([p[0], p[1], p[2]]);
+                    alpha[y * w as usize + x] = p[3];
                 }
             }
         }
         buf.unmap();
+        if alpha.iter().any(|&a| a < 255) {
+            canvas.alpha = alpha;
+        }
         Ok(canvas)
     }
 
-    fn blit_pipeline(&mut self, format: wgpu::TextureFormat) -> wgpu::RenderPipeline {
-        if let Some(p) = self.blits.get(&format) {
+    fn blit_pipeline(&mut self, format: wgpu::TextureFormat, alpha: u32) -> wgpu::RenderPipeline {
+        if let Some(p) = self.blits.get(&(format, alpha)) {
             return p.clone();
         }
         let device = &self.gpu.device;
@@ -986,7 +1059,10 @@ impl Renderer {
             fragment: Some(wgpu::FragmentState {
                 module: &self.blit_module,
                 entry_point: Some(if format.is_srgb() { "fs_blit_srgb" } else { "fs_blit" }),
-                compilation_options: Default::default(),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: &[("ALPHA", f64::from(alpha))],
+                    ..Default::default()
+                },
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
                     blend: None,
@@ -996,12 +1072,12 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
-        self.blits.insert(format, p.clone());
+        self.blits.insert((format, alpha), p.clone());
         p
     }
 
-    /// Copies the frame texture onto `target` (a surface texture of `format`).
-    fn present_to(&mut self, target: &wgpu::TextureView, format: wgpu::TextureFormat) {
+    /// Copies the frame texture onto `target` (a surface texture of `format` composited as `alpha`).
+    fn present_to(&mut self, target: &wgpu::TextureView, format: wgpu::TextureFormat, alpha: wgpu::CompositeAlphaMode) {
         if self.failure().is_some() {
             return;
         }
@@ -1009,7 +1085,7 @@ impl Renderer {
             return;
         };
         let frame_view = frame_view.clone();
-        let pipeline = self.blit_pipeline(format);
+        let pipeline = self.blit_pipeline(format, present_alpha(alpha));
         let device = &self.gpu.device;
         if self.present_bind.as_ref().is_none_or(|(v, _)| *v != frame_view) {
             let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1050,16 +1126,28 @@ impl Renderer {
 pub struct Presenter {
     surface: wgpu::Surface<'static>,
     config: Option<wgpu::SurfaceConfiguration>,
+    /// the window was made translucent, so the surface may show the frame's opacity
+    translucent: bool,
 }
 
 /// The GPU renderer and presenter for a window `target`, or why not.
-pub fn for_window(window: std::sync::Arc<winit::window::Window>) -> io::Result<(Renderer, Presenter)> {
+pub fn for_window(
+    window: std::sync::Arc<winit::window::Window>,
+    translucent: bool,
+) -> io::Result<(Renderer, Presenter)> {
     open_any(|instance| {
         let surface = instance
             .create_surface(window.clone())
             .map_err(|e| gpu_error("surface", e))?;
         let gpu = open(instance, Some(&surface))?;
-        Ok((Renderer::new(gpu), Presenter { surface, config: None }))
+        Ok((
+            Renderer::new(gpu),
+            Presenter {
+                surface,
+                config: None,
+                translucent,
+            },
+        ))
     })
 }
 
@@ -1087,11 +1175,7 @@ impl Presenter {
                 height: size.1,
                 present_mode: wgpu::PresentMode::AutoVsync,
                 desired_maximum_frame_latency: 2,
-                alpha_mode: caps
-                    .alpha_modes
-                    .first()
-                    .copied()
-                    .unwrap_or(wgpu::CompositeAlphaMode::Auto),
+                alpha_mode: alpha_mode(&caps.alpha_modes, self.translucent),
                 view_formats: vec![],
             };
             self.surface.configure(&gpu.device, &config);
@@ -1107,15 +1191,47 @@ impl Presenter {
             }
             wgpu::CurrentSurfaceTexture::Validation => return Err(gpu_error("surface", "validation error")),
         };
-        let format = self.config.as_ref().map_or(FRAME_FORMAT, |c| c.format);
+        let (format, alpha) = self
+            .config
+            .as_ref()
+            .map_or((FRAME_FORMAT, wgpu::CompositeAlphaMode::Opaque), |c| {
+                (c.format, c.alpha_mode)
+            });
         let view = texture.texture.create_view(&wgpu::TextureViewDescriptor::default());
-        renderer.present_to(&view, format);
+        renderer.present_to(&view, format, alpha);
         renderer.device().queue.present(texture);
         if suboptimal {
             // still shown, but the surface changed under it: configure afresh for the next frame
             self.config = None;
         }
         Ok(true)
+    }
+}
+
+impl Presenter {
+    /// Whether the window shows the frame's opacity: a translucent window on a surface that composites
+    /// alpha. Known once the first frame configured the surface.
+    pub fn translucent(&self) -> bool {
+        self.config.as_ref().is_some_and(|c| present_alpha(c.alpha_mode) != 0)
+    }
+}
+
+/// The surface's alpha mode: one that composites the frame's opacity when the window is
+/// translucent and the surface offers it (premultiplied first), else the first offered.
+fn alpha_mode(offered: &[wgpu::CompositeAlphaMode], translucent: bool) -> wgpu::CompositeAlphaMode {
+    use wgpu::CompositeAlphaMode as M;
+    let pick = [M::PreMultiplied, M::PostMultiplied]
+        .into_iter()
+        .find(|m| translucent && offered.contains(m));
+    pick.or_else(|| offered.first().copied()).unwrap_or(M::Auto)
+}
+
+/// The present shader's `ALPHA` for a surface alpha mode: 0 opaque, 1 premultiplied, 2 straight.
+fn present_alpha(mode: wgpu::CompositeAlphaMode) -> u32 {
+    match mode {
+        wgpu::CompositeAlphaMode::PreMultiplied => 1,
+        wgpu::CompositeAlphaMode::PostMultiplied => 2,
+        _ => 0,
     }
 }
 
@@ -1141,9 +1257,97 @@ mod tests {
                     ..Mask::default()
                 }),
                 rgb: [255, 255, 255],
-                key: MaskKey::Sized(i as u64),
+                under: [0, 0, 0],
+                key: MaskKey::Shared(i),
             })
             .collect()
+    }
+
+    #[test]
+    fn a_translucent_window_gets_a_compositing_alpha_mode() {
+        use wgpu::CompositeAlphaMode as M;
+        assert_eq!(
+            alpha_mode(&[M::Opaque, M::PostMultiplied, M::PreMultiplied], true),
+            M::PreMultiplied
+        );
+        assert_eq!(alpha_mode(&[M::Opaque, M::PostMultiplied], true), M::PostMultiplied);
+        assert_eq!(alpha_mode(&[M::Opaque, M::PreMultiplied], false), M::Opaque);
+        assert_eq!(alpha_mode(&[M::Opaque], true), M::Opaque);
+        assert_eq!(alpha_mode(&[], true), M::Auto);
+        assert_eq!(
+            [M::Opaque, M::Auto, M::Inherit, M::PreMultiplied, M::PostMultiplied].map(present_alpha),
+            [0, 0, 0, 1, 2]
+        );
+    }
+
+    #[test]
+    fn fills_and_masks_draw_in_order_runs() {
+        let q = |kind: f32| Quad {
+            rect: [0.0; 4],
+            uv: [0.0; 2],
+            kind,
+            color: [0.0; 4],
+            under: [0.0; 4],
+        };
+        let quads = [q(0.0), q(0.0), q(1.0), q(1.0), q(1.0), q(0.0), q(1.0)];
+        assert_eq!(
+            runs(&quads),
+            vec![(true, 0..2), (false, 2..5), (true, 5..6), (false, 6..7)]
+        );
+        assert!(runs(&[]).is_empty());
+    }
+
+    /// kitty's rule: the default background and the listed colours at the window opacity, other
+    /// fills and all text opaque; text over a translucent fill is opaque where it is ink.
+    #[test]
+    fn the_frame_carries_kittys_opacity() {
+        use crate::gui::paint::bg_alpha;
+        const DEFAULT_BG: [u8; 3] = [0x12, 0x07, 0x01];
+        let look = Look {
+            opacity: 217,
+            ..Look::on(DEFAULT_BG)
+        };
+        let mut r = crate::gui::golden::test_renderer();
+        let m = crate::gui::font::Fonts::load().unwrap().metrics(1.0);
+        let fill = |x: i64, rgb: [u8; 3]| Op::Fill {
+            x,
+            y: 0,
+            w: 20,
+            h: 20,
+            rgb,
+            alpha: bg_alpha(rgb, look),
+        };
+        let mut ops = vec![fill(20, [0x2b, 0x21, 0x1c]), fill(40, [0x7a, 0x2c, 0x10])];
+        ops.extend(masks(1, 10));
+        r.render((60, 20), look, &[], &ops, &m);
+        let c = r.read_back().unwrap();
+        let a = |x: u32, y: u32| c.alpha[(y * c.width + x) as usize];
+        assert_eq!(
+            (c.get(15, 15), a(15, 15)),
+            (Some(DEFAULT_BG), 217),
+            "default background"
+        );
+        assert_eq!(
+            (c.get(30, 15), a(30, 15)),
+            (Some([0x2b, 0x21, 0x1c]), 217),
+            "a listed colour"
+        );
+        assert_eq!(
+            (c.get(50, 15), a(50, 15)),
+            (Some([0x7a, 0x2c, 0x10]), 255),
+            "any other fill"
+        );
+        assert_eq!((c.get(5, 5), a(5, 5)), (Some([255, 255, 255]), 255), "ink");
+        let png = c.to_png().unwrap();
+        let info = png::Decoder::new(std::io::Cursor::new(png))
+            .read_info()
+            .unwrap()
+            .info()
+            .color_type;
+        assert_eq!(info, png::ColorType::Rgba, "a screenshot keeps the opacity");
+        // fully opaque: no alpha plane, an RGB screenshot
+        r.render((60, 20), Look::on(DEFAULT_BG), &[], &masks(1, 10), &m);
+        assert!(r.read_back().unwrap().alpha.is_empty());
     }
 
     #[test]
@@ -1153,7 +1357,7 @@ mod tests {
         r.new_atlas(64);
         let ops = masks(12, 30);
         let m = crate::gui::font::Fonts::load().unwrap().metrics(1.0);
-        r.render((12 * 30, 30), [0, 0, 0], &[], &ops, &m);
+        r.render((12 * 30, 30), Look::on([0, 0, 0]), &[], &ops, &m);
         assert!(r.atlas.side >= 128, "grew to {}", r.atlas.side);
         assert!(!r.overflowed);
         let c = r.read_back().unwrap();
@@ -1179,7 +1383,8 @@ mod tests {
                 ..Mask::default()
             }),
             rgb: [255, 0, 0],
-            key: MaskKey::Sized(99),
+            under: [0, 0, 0],
+            key: MaskKey::Shared(99),
         });
         ops.push(Op::Fill {
             x: 40,
@@ -1187,8 +1392,9 @@ mod tests {
             w: 20,
             h: 20,
             rgb: [0, 255, 0],
+            alpha: 255,
         });
-        r.render((60, 20), [0, 0, 0], &[], &ops, &m);
+        r.render((60, 20), Look::on([0, 0, 0]), &[], &ops, &m);
         assert!(r.overflowed, "reported");
         let c = r.read_back().unwrap();
         assert_eq!(c.get(10, 10), Some([255, 255, 255]), "the mask that fits");

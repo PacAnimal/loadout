@@ -12,7 +12,7 @@ use ratatui::layout::Rect;
 
 use super::font::{CellMetrics, Fonts};
 use super::gpu::Renderer;
-use super::paint::{Canvas, frame_ops, paint};
+use super::paint::{Canvas, Look, alpha_of, frame_ops, paint};
 use crate::app::App;
 use crate::frontend::Overlay;
 use crate::gfx::Rasters;
@@ -59,12 +59,14 @@ pub struct Screen {
     /// overlays of the last paint, and whether the canvas must be painted afresh (new size)
     overlays: Vec<Overlay>,
     stale: bool,
+    /// the terminal defaults and opacity of the last draw
+    look: Look,
 }
 
 impl Screen {
     /// A screen of `px` device px at `scale`.
     pub fn new(fonts: Fonts, scale: f64, px: (u32, u32)) -> Self {
-        let metrics = fonts.metrics(scale);
+        let metrics = fonts.metrics(scale).placed(px);
         let (cols, rows) = grid(&metrics, px);
         let terminal = Terminal::new(TestBackend::new(cols, rows)).unwrap_or_else(never);
         Self {
@@ -78,12 +80,13 @@ impl Screen {
             buffer: Buffer::empty(Rect::new(0, 0, cols, rows)),
             overlays: Vec::new(),
             stale: true,
+            look: Look::on([0; 3]),
         }
     }
 
     /// New size or scale; returns the grid in cells.
     pub fn set_size(&mut self, scale: f64, px: (u32, u32)) -> (u16, u16) {
-        self.metrics = self.fonts.metrics(scale);
+        self.metrics = self.fonts.metrics(scale).placed(px);
         let (cols, rows) = grid(&self.metrics, px);
         self.px = px;
         if self.gpu.is_none() {
@@ -142,6 +145,12 @@ impl Screen {
     /// window need not present it.
     pub fn draw(&mut self, app: &mut App, history: &History) -> bool {
         let done = self.terminal.draw(|f| app.draw(f, history)).unwrap_or_else(never);
+        let look = Look {
+            opacity: alpha_of(app.settings.window_opacity),
+            coretext: self.fonts.coretext,
+            ..Look::on(app.theme.bg_rgb())
+        };
+        self.stale |= look != std::mem::replace(&mut self.look, look);
         let cells = *done.buffer != self.buffer;
         if cells {
             self.buffer = done.buffer.clone();
@@ -151,7 +160,7 @@ impl Screen {
         let changed = std::mem::take(&mut self.stale) || cells || images || overlays != self.overlays;
         if changed {
             self.overlays = overlays;
-            self.paint_now(app);
+            self.paint_now();
         }
         changed
     }
@@ -165,14 +174,14 @@ impl Screen {
     pub fn paint(&mut self, app: &App) {
         self.rasters.sync(&app.slots, &app.theme, self.metrics.cell());
         self.overlays = app.overlays();
-        self.paint_now(app);
+        self.paint_now();
     }
 
-    fn paint_now(&mut self, app: &App) {
+    fn paint_now(&mut self) {
         let images = self.rasters.images();
         if let Some(gpu) = &mut self.gpu {
-            let ops = frame_ops(&self.buffer, &self.overlays, &self.fonts, &self.metrics, &app.theme);
-            gpu.render(self.px, app.theme.bg_rgb(), &images, &ops, &self.metrics);
+            let ops = frame_ops(&self.buffer, &self.overlays, &self.fonts, &self.metrics, self.look);
+            gpu.render(self.px, self.look, &images, &ops, &self.metrics);
             return;
         }
         paint(
@@ -182,7 +191,7 @@ impl Screen {
             &images,
             &self.fonts,
             &self.metrics,
-            &app.theme,
+            self.look,
         );
     }
 
@@ -286,13 +295,19 @@ mod tests {
     fn grid_follows_size_and_scale() {
         let fonts = Fonts::load().unwrap();
         let m = fonts.metrics(1.0);
-        let px = (u32::from(m.width) * 100 + 5, u32::from(m.height) * 30 + 2);
+        let px = (
+            u32::from(m.width) * 100 + 2 * m.pad + 5,
+            u32::from(m.height) * 30 + 2 * m.pad + 2,
+        );
         let mut s = Screen::new(fonts, 1.0, px);
         assert_eq!(s.terminal.backend().buffer().area, Rect::new(0, 0, 100, 30));
-        // the same window at scale 2: twice the device px, the same grid
+        // the same window at scale 2: twice the device px; kitty's cells there are not exactly
+        // twice the 1x cells (17×35 vs 9×16), so the grid differs a little
         let px2 = (px.0 * 2, px.1 * 2);
-        assert_eq!(s.set_size(2.0, px2), (100, 30));
-        assert_eq!(s.grid(), (100, 30));
+        let m2 = s.fonts.metrics(2.0);
+        let want = m2.grid(px2);
+        assert_eq!(s.set_size(2.0, px2), want);
+        assert_eq!(s.grid(), want);
         assert_eq!((s.canvas.width, s.canvas.height), px2);
         assert_eq!(s.set_size(1.0, (0, 0)), (1, 1));
     }

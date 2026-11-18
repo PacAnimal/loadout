@@ -7,7 +7,9 @@
 #             clippy -D warnings, cargo test, cargo build -p insider, then eight e2e sub-steps, each with its
 #             own verdict line, all run even if one fails: kitty-<desktop> (testing/linux/e2e.sh: the TUI in kitty)
 #             and gui-<desktop> (testing/linux/gui-e2e.sh: `insider --gui`) on x11 (Xvfb+openbox) and on three
-#             Wayland compositors nested on Xvfb with the app as a native Wayland client: sway, kwin, gnome.
+#             Wayland compositors nested on Xvfb with the app as a native Wayland client: sway, kwin, gnome;
+#             after gui-sway, parity-sway (testing/linux/parity.sh: TUI in kitty with the reference config against
+#             --gui, pixel by pixel, on `--demo=still`, at output scale 1 and 2; artifacts in parity/sway/scale<n>/).
 #             A desktop that cannot start fails its sub-step. Screenshots and dumps land in
 #             test-output/<UTC timestamp>-linux/<kitty|gui>/<x11|sway|kwin|gnome>/.
 #             No docker is a FAILURE, not a skip: this lane is claimed by default.
@@ -163,10 +165,12 @@ run_linux() {
 			cargo clippy --target x86_64-pc-windows-gnu --workspace --all-targets -- -D warnings
 			cargo test --workspace
 			cargo build -p insider
+			# the pixel compare tool of testing/linux/parity.sh
+			cargo build -p insider --example parity
 			# each e2e is its own sub-step with its own verdict; all run, any failure fails the lane.
 			# timeout: a hung desktop or app is a failure with a verdict, not a stuck lane
 			e2e_rc=0
-			for step in kitty:x11:e2e.sh kitty:sway:e2e.sh gui:x11:gui-e2e.sh gui:sway:gui-e2e.sh \
+			for step in kitty:x11:e2e.sh kitty:sway:e2e.sh gui:x11:gui-e2e.sh gui:sway:gui-e2e.sh parity:sway:parity.sh \
 				kitty:kwin:e2e.sh gui:kwin:gui-e2e.sh kitty:gnome:e2e.sh gui:gnome:gui-e2e.sh; do
 				IFS=: read -r front desktop script <<<"$step"
 				name="$front-$desktop"

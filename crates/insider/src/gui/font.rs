@@ -1,5 +1,5 @@
-//! Bundled fonts, cell metrics and a glyph cache. Grid text uses DejaVu Sans Mono (regular and
-//! bold); sized text overlays use Michroma.
+//! Bundled fonts, cell metrics and a glyph cache. Text uses JetBrains Mono (regular and bold), the
+//! reference kitty config's font; sized text is the same face in a scaled cell, as kitty draws OSC 66.
 //! Box-drawing and block characters are drawn procedurally so they join across cells.
 
 use std::cell::RefCell;
@@ -9,12 +9,16 @@ use std::rc::Rc;
 
 use fontdue::{Font, FontSettings};
 
-const REGULAR: &[u8] = include_bytes!("../../assets/fonts/DejaVuSansMono.ttf");
-const BOLD: &[u8] = include_bytes!("../../assets/fonts/DejaVuSansMono-Bold.ttf");
-const DISPLAY: &[u8] = include_bytes!("../../assets/fonts/Michroma-Regular.ttf");
+const REGULAR: &[u8] = include_bytes!("../../assets/fonts/JetBrainsMono-Regular.ttf");
+const BOLD: &[u8] = include_bytes!("../../assets/fonts/JetBrainsMono-Bold.ttf");
 
-/// Grid font size in logical px; times the scale factor gives device px.
+/// Grid font size in logical px; times the scale factor gives device px. kitty's `font_size 14`
+/// at macOS's 72 dpi.
 pub const FONT_PX: f32 = 14.0;
+/// kitty's `modify_font cell_height -2px`: a px adjustment is added to the device-px cell height.
+const CELL_HEIGHT_ADJUST: i32 = -2;
+/// kitty's `window_padding_width 2` (pt, = logical px at 72 dpi).
+const PADDING: f64 = 2.0;
 /// Cached masks before the cache is dropped and refilled.
 const CACHE_MAX: usize = 4096;
 
@@ -28,6 +32,11 @@ pub struct CellMetrics {
     /// grid font size in device px
     pub px: f32,
     pub scale: f64,
+    /// window padding around the grid, device px
+    pub pad: u32,
+    /// top left of the grid in the window, device px: the padding, plus half of what is left over
+    /// past the last whole cell ([`CellMetrics::placed`])
+    pub inset: (u32, u32),
 }
 
 impl CellMetrics {
@@ -40,10 +49,41 @@ impl CellMetrics {
         (self.width, self.height)
     }
 
-    /// Whole cells that fit `px` device px.
+    /// Box-drawing line thickness in device px, as kitty draws the reference config's `box_drawing_scale`
+    /// (0.75 pt light, 1.5 pt heavy; a pt is a logical px on macOS): rounded up, so 1 px light lines
+    /// at 1× and 2 px on Retina.
+    pub fn box_stroke(&self, heavy: bool) -> u32 {
+        let pt = if heavy { 1.5 } else { 0.75 };
+        (pt * self.scale).ceil().max(1.0) as u32
+    }
+
+    /// Device px of the top left of cell (col, row) in the window.
+    pub fn origin(&self, col: u16, row: u16) -> (i64, i64) {
+        (
+            i64::from(self.inset.0) + i64::from(col) * i64::from(self.width),
+            i64::from(self.inset.1) + i64::from(row) * i64::from(self.height),
+        )
+    }
+
+    /// These metrics with the grid centred in a window of `px` device px, as kitty's default
+    /// `placement_strategy center` places it.
+    pub fn placed(self, px: (u32, u32)) -> Self {
+        let (cols, rows) = self.grid(px);
+        let inset = |v: u32, n: u16, cell: u16| {
+            let left = v.saturating_sub(2 * self.pad + u32::from(n) * u32::from(cell));
+            self.pad + left / 2
+        };
+        Self {
+            inset: (inset(px.0, cols, self.width), inset(px.1, rows, self.height)),
+            ..self
+        }
+    }
+
+    /// Whole cells that fit `px` device px inside the padding.
     pub fn grid(&self, px: (u32, u32)) -> (u16, u16) {
-        let cols = px.0 / u32::from(self.width.max(1));
-        let rows = px.1 / u32::from(self.height.max(1));
+        let inner = |v: u32| v.saturating_sub(2 * self.pad);
+        let cols = inner(px.0) / u32::from(self.width.max(1));
+        let rows = inner(px.1) / u32::from(self.height.max(1));
         (
             u16::try_from(cols).unwrap_or(u16::MAX),
             u16::try_from(rows).unwrap_or(u16::MAX),
@@ -56,11 +96,9 @@ impl CellMetrics {
 pub enum Face {
     Regular,
     Bold,
-    Display,
 }
 
-/// An 8-bit coverage mask; `x`/`y` place its top-left relative to the pen (cell top-left for grid
-/// glyphs, baseline origin for display glyphs).
+/// An 8-bit coverage mask; `x`/`y` place its top-left relative to the cell's top-left.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Mask {
     pub x: i32,
@@ -68,8 +106,6 @@ pub struct Mask {
     pub width: usize,
     pub height: usize,
     pub data: Vec<u8>,
-    /// advance in device px (display glyphs)
-    pub advance: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -83,10 +119,10 @@ struct Key {
 pub struct Fonts {
     regular: Font,
     bold: Font,
-    display: Font,
     cache: RefCell<HashMap<Key, Rc<Mask>>>,
-    /// sized-text masks by what they were made from, so a static title is not laid out every frame
-    sized: RefCell<HashMap<u64, Rc<Mask>>>,
+    /// cells measured as macOS kitty does (CoreText), else as kitty elsewhere (FreeType): this OS's
+    /// by default; the goldens pin one so they hold on every OS
+    pub coretext: bool,
 }
 
 impl std::fmt::Debug for Fonts {
@@ -104,61 +140,46 @@ impl Fonts {
         Ok(Self {
             regular: parse(REGULAR)?,
             bold: parse(BOLD)?,
-            display: parse(DISPLAY)?,
             cache: RefCell::new(HashMap::new()),
-            sized: RefCell::new(HashMap::new()),
+            coretext: cfg!(target_os = "macos"),
         })
-    }
-
-    /// The sized-text mask under `key`, made by `make` the first time.
-    pub fn sized_mask(&self, key: u64, make: impl FnOnce() -> Mask) -> Rc<Mask> {
-        if let Some(m) = self.sized.borrow().get(&key) {
-            return m.clone();
-        }
-        let mask = Rc::new(make());
-        let mut cache = self.sized.borrow_mut();
-        if cache.len() >= CACHE_MAX {
-            cache.clear();
-        }
-        cache.insert(key, mask.clone());
-        mask
     }
 
     fn font(&self, face: Face) -> &Font {
         match face {
             Face::Regular => &self.regular,
             Face::Bold => &self.bold,
-            Face::Display => &self.display,
         }
     }
 
-    /// Cell metrics of the grid font at `FONT_PX × scale`. The cell is measured once in logical px
-    /// and scaled, so a window shows the same grid at every scale factor (a 2× cell is exactly two
-    /// 1× cells); glyphs are rasterised at the device size.
+    /// Cell metrics of the grid font at `FONT_PX × scale` device px, as kitty computes them on this
+    /// OS ([`kitty_cell`]). Cells don't scale linearly: a 2× cell is not two 1× cells.
     pub fn metrics(&self, scale: f64) -> CellMetrics {
         let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
-        let line = |px: f32| {
-            self.regular
-                .horizontal_line_metrics(px)
-                .map_or((px * 0.8, -px * 0.2), |l| (l.ascent, l.descent))
-        };
-        let (la, ld) = line(FONT_PX);
-        let logical_w = f64::from(self.regular.metrics('M', FONT_PX).advance_width.round().max(1.0));
-        let logical_h = f64::from((la - ld).ceil().max(1.0));
-        let width = (logical_w * scale).round().max(1.0) as u16;
-        let height = (logical_h * scale).round().max(1.0) as u16;
         let px = (f64::from(FONT_PX) * scale) as f32;
-        let (ascent, descent) = line(px);
-        // centre the font's line box in the cell
-        let pad = (f32::from(height) - (ascent - descent)) / 2.0;
-        let baseline = (pad + ascent).round().clamp(0.0, f32::from(height)) as u16;
+        let (width, height, baseline) = self.cell_at(px);
         CellMetrics {
             width,
             height,
             baseline,
             px,
             scale,
+            pad: (PADDING * scale).round() as u32,
+            inset: ((PADDING * scale).round() as u32, (PADDING * scale).round() as u32),
         }
+    }
+
+    /// kitty's cell (width, height, baseline) for the grid font at `px` device px ([`kitty_cell`]).
+    pub fn cell_at(&self, px: f32) -> (u16, u16, u16) {
+        let line = self
+            .regular
+            .horizontal_line_metrics(px)
+            .map_or((px * 0.8, -px * 0.2, 0.0), |l| (l.ascent, l.descent, l.line_gap));
+        let advance = (' '..='~')
+            .filter(|&c| self.has_glyph(Face::Regular, c))
+            .map(|c| self.regular.metrics(c, px).advance_width)
+            .fold(0.0f32, f32::max);
+        kitty_cell(self.coretext, line, advance)
     }
 
     pub fn has_glyph(&self, face: Face, ch: char) -> bool {
@@ -196,63 +217,8 @@ impl Fonts {
                 width: gm.width,
                 height: gm.height,
                 data,
-                advance: gm.advance_width,
             }
         }))
-    }
-
-    /// Mask of a display (sized text) character relative to its baseline origin, at `px`.
-    /// Falls back to the grid font, then to a hollow box.
-    pub fn display_glyph(&self, ch: char, px: f32) -> Rc<Mask> {
-        let face = if self.has_glyph(Face::Display, ch) || ch == ' ' {
-            Face::Display
-        } else {
-            Face::Regular
-        };
-        let key = Key {
-            ch,
-            face,
-            px: px.to_bits(),
-            cell: (0, 0),
-        };
-        self.cached(key, || {
-            let font = self.font(face);
-            if ch.is_whitespace() || ch.is_control() {
-                return Mask {
-                    advance: font.metrics(' ', px).advance_width,
-                    ..Mask::default()
-                };
-            }
-            if !self.has_glyph(face, ch) {
-                let w = (px * 0.6).round().max(2.0) as usize;
-                let h = (px * 0.7).round().max(2.0) as usize;
-                let mut mask = outline(w, h, (px / 14.0).round().max(1.0) as usize);
-                mask.y = -(h as i32);
-                mask.advance = w as f32 + px * 0.1;
-                return mask;
-            }
-            let (gm, data) = font.rasterize(ch, px);
-            Mask {
-                x: gm.xmin,
-                y: -gm.ymin - gm.height as i32,
-                width: gm.width,
-                height: gm.height,
-                data,
-                advance: gm.advance_width,
-            }
-        })
-    }
-
-    /// Ascent and descent (negative) of the display face at `px`.
-    pub fn display_line(&self, px: f32) -> (f32, f32) {
-        self.display
-            .horizontal_line_metrics(px)
-            .map_or((px * 0.8, -px * 0.2), |l| (l.ascent, l.descent))
-    }
-
-    /// Advance of `text` in the display face at `px`.
-    pub fn display_width(&self, text: &str, px: f32) -> f32 {
-        text.chars().map(|c| self.display_glyph(c, px).advance).sum()
     }
 
     fn cached(&self, key: Key, make: impl FnOnce() -> Mask) -> Rc<Mask> {
@@ -359,6 +325,30 @@ fn block_rect(ch: char) -> Option<(f32, f32, f32, f32, u8)> {
     }
 }
 
+/// kitty's cell (width, height, baseline) in device px from the font's (ascent, descent, line gap) and
+/// largest ASCII advance at the device size, then `cell_height -2px`; the baseline stays put
+/// (kitty recentres it only when the cell grows). macOS kitty measures with CoreText: width = the
+/// advance rounded up, height = round(ascent) + round(descent) + gap, baseline = round(ascent).
+/// Elsewhere FreeType: width = the hinted (rounded) advance, height = ceil(ascent − descent + gap),
+/// baseline = ceil(ascent). JetBrains Mono at 14 px: 9×16 on macOS, 8×17 on Linux.
+fn kitty_cell(coretext: bool, (ascent, descent, gap): (f32, f32, f32), advance: f32) -> (u16, u16, u16) {
+    let (width, line, baseline) = if coretext {
+        (
+            advance.ceil(),
+            ascent.round() + (-descent).round() + gap.round(),
+            ascent.round(),
+        )
+    } else {
+        (advance.round(), (ascent - descent + gap).ceil(), ascent.ceil())
+    };
+    let height = (line as i32 + CELL_HEIGHT_ADJUST).max(4) as u16;
+    (
+        width.max(1.0) as u16,
+        height,
+        baseline.clamp(0.0, f32::from(height - 1)) as u16,
+    )
+}
+
 /// Procedural mask for box-drawing and block characters covering the whole cell.
 fn box_glyph(ch: char, m: &CellMetrics) -> Option<Mask> {
     let (w, h) = (usize::from(m.width), usize::from(m.height));
@@ -373,11 +363,11 @@ fn box_glyph(ch: char, m: &CellMetrics) -> Option<Mask> {
     } else {
         let ([up, down, left, right], round) = box_arms(ch)?;
         let heavy = matches!(ch, '━' | '┃');
-        let t = (m.stroke() * if heavy { 2 } else { 1 }) as usize;
+        let t = m.box_stroke(heavy) as usize;
         let t = t.min(w).min(h).max(1);
-        // stroke spans [c0, c0 + t) on each axis, centred in the cell
-        let cx = (w - t) / 2;
-        let cy = (h - t) / 2;
+        // stroke spans [c0, c0 + t) on each axis, from the cell's middle as kitty places it
+        let cx = (w / 2).saturating_sub(t / 2);
+        let cy = (h / 2).saturating_sub(t / 2);
         let mut fill = |xr: std::ops::Range<usize>, yr: std::ops::Range<usize>| {
             for y in yr {
                 for x in xr.clone() {
@@ -386,8 +376,9 @@ fn box_glyph(ch: char, m: &CellMetrics) -> Option<Mask> {
             }
         };
         if round {
-            // a quarter circle joining the two arms, radius to the nearer cell edge
-            let r = (w.min(h) as f32 / 2.0).max(1.0);
+            // a quarter circle joining the two arms, ending a pixel short of the nearer cell edge so
+            // the straight arm fills the edge pixel and the join with the next cell is solid
+            let r = (w.min(h) as f32 / 2.0 - 1.0).max(1.0);
             let (scx, scy) = (cx as f32 + t as f32 / 2.0, cy as f32 + t as f32 / 2.0);
             let ox = if right { scx + r } else { scx - r };
             let oy = if down { scy + r } else { scy - r };
@@ -446,22 +437,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fonts_load_and_metrics_scale() {
+    fn metrics_match_kitty() {
         let f = Fonts::load().unwrap();
+        // measured: kitty with testing/kitty/reference reports 9×16 cells on macOS (CSI 16 t) and
+        // draws 8×17 on Linux (testing/linux/parity.sh)
+        let at = |px: f32, coretext: bool| {
+            let l = f.regular.horizontal_line_metrics(px).unwrap();
+            let adv = f.regular.metrics('M', px).advance_width;
+            kitty_cell(coretext, (l.ascent, l.descent, l.line_gap), adv)
+        };
+        assert_eq!(at(14.0, true), (9, 16, 14));
+        assert_eq!(at(28.0, true), (17, 35, 29));
+        assert_eq!(at(14.0, false), (8, 17, 15));
+        assert_eq!(at(28.0, false), (17, 35, 29));
         let m1 = f.metrics(1.0);
         let m2 = f.metrics(2.0);
-        let line = f.regular.horizontal_line_metrics(FONT_PX).unwrap();
-        let advance = f.regular.metrics('M', FONT_PX).advance_width;
-        assert_eq!(m1.width, advance.round() as u16, "{m1:?}");
-        assert_eq!(m1.height, (line.ascent - line.descent).ceil() as u16, "{m1:?}");
-        assert!(m1.baseline > m1.height / 2 && m1.baseline < m1.height, "{m1:?}");
-        // a 2x cell is exactly two 1x cells, whatever the device-size advance rounds to
-        assert_eq!((m2.width, m2.height), (2 * m1.width, 2 * m1.height), "{m1:?} {m2:?}");
-        let m125 = f.metrics(1.25);
-        assert_eq!(m125.width, (f64::from(m1.width) * 1.25).round() as u16);
+        let mac = cfg!(target_os = "macos");
+        assert_eq!((m1.width, m1.height, m1.baseline), at(14.0, mac), "{m1:?}");
+        assert_eq!((m2.width, m2.height, m2.baseline), at(28.0, mac), "{m2:?}");
+        assert_eq!((m1.pad, m2.pad), (2, 4));
+        // kitty's light and heavy lines (0.75 and 1.5 pt, rounded up): measured 1 px and 2 px on Linux
+        assert_eq!((m1.box_stroke(false), m2.box_stroke(false)), (1, 2));
+        assert_eq!((m1.box_stroke(true), m2.box_stroke(true)), (2, 3));
         assert_eq!(m2.px, 2.0 * FONT_PX);
         assert_eq!(f.metrics(f64::NAN), m1);
-        assert_eq!(m1.grid((m1.width as u32 * 10 + 3, m1.height as u32 * 4)), (10, 4));
+        // the padding comes off both sides before cells are counted
+        let (w, h) = (u32::from(m1.width), u32::from(m1.height));
+        assert_eq!(m1.grid((w * 10 + 4 + w - 1, h * 4 + 4)), (10, 4));
+        assert_eq!(m1.grid((w * 10 + 3, h * 4 + 4)), (9, 4));
+        assert_eq!(m1.origin(2, 1), (2 + 2 * i64::from(m1.width), 2 + i64::from(m1.height)));
+        // kitty centres the grid: the padding plus half the px past the last whole cell
+        let p = m1.placed((w * 10 + 4 + 5, h * 4 + 4 + 3));
+        assert_eq!(p.inset, (2 + 2, 2 + 1));
+        assert_eq!(p.origin(1, 1), (4 + i64::from(m1.width), 3 + i64::from(m1.height)));
+        assert_eq!(
+            m1.placed((w * 10 + 4, h * 4 + 4)).inset,
+            (2, 2),
+            "an exact fit is the padding alone"
+        );
     }
 
     #[test]
@@ -479,8 +492,6 @@ mod tests {
         assert!(!f.has_glyph(Face::Regular, missing));
         let boxed = f.cell_glyph(missing, false, &m).unwrap();
         assert!(boxed.data[0] == 255 && boxed.data[boxed.width * (boxed.height / 2) + boxed.width / 2] == 0);
-        let d = f.display_glyph(missing, 40.0);
-        assert!(d.width > 0 && d.advance > 0.0);
         let n = f.cached_len();
         f.cell_glyph('A', false, &m);
         assert_eq!(f.cached_len(), n, "cached");
