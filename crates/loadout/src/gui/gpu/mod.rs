@@ -1199,10 +1199,21 @@ pub fn for_window(
 
 impl Presenter {
     /// Presents `renderer`'s last frame at `size` device px. `Ok(false)`: the surface had no texture
-    /// this time (occluded, timeout, reconfigured); the caller presents again later.
-    pub fn present(&mut self, renderer: &mut Renderer, size: (u32, u32)) -> io::Result<bool> {
+    /// this time (occluded, timeout, reconfigured); the caller presents again later. `vsync`: the surface
+    /// waits for vsync (FIFO), which blocks the thread acquiring a texture until one frees up at the next
+    /// vsync; without it the caller paces the presents itself (a display link).
+    pub fn present(&mut self, renderer: &mut Renderer, size: (u32, u32), vsync: bool) -> io::Result<bool> {
         let size = (size.0.max(1), size.1.max(1));
-        if self.config.as_ref().is_none_or(|c| (c.width, c.height) != size) {
+        let mode = if vsync {
+            wgpu::PresentMode::AutoVsync
+        } else {
+            wgpu::PresentMode::AutoNoVsync
+        };
+        if self
+            .config
+            .as_ref()
+            .is_none_or(|c| (c.width, c.height) != size || c.present_mode != mode)
+        {
             let gpu = renderer.device();
             let caps = self.surface.get_capabilities(&gpu.adapter);
             // a non-sRGB format shows the frame's bytes as they are; an sRGB one gets them decoded
@@ -1219,7 +1230,7 @@ impl Presenter {
                 color_space: wgpu::SurfaceColorSpace::Auto,
                 width: size.0,
                 height: size.1,
-                present_mode: wgpu::PresentMode::AutoVsync,
+                present_mode: mode,
                 desired_maximum_frame_latency: 2,
                 alpha_mode: alpha_mode(&caps.alpha_modes, self.translucent),
                 view_formats: vec![],

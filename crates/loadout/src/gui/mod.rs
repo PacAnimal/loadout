@@ -11,6 +11,7 @@ mod placement;
 pub mod screen;
 #[cfg(target_os = "macos")]
 mod titlebar;
+mod vsync;
 
 #[cfg(test)]
 pub(crate) mod golden;
@@ -100,6 +101,8 @@ pub fn serve_shot(path: &Path, png: impl FnOnce() -> io::Result<Vec<u8>>) -> io:
 pub enum UserEvent {
     /// the engine published a frame or an action result
     Wake,
+    /// the display link fired; a frame drawn now shows at this instant
+    Vsync(Instant),
 }
 
 /// The windowing system behind a raw window handle, as the display log and dump name it.
@@ -415,6 +418,8 @@ struct Running {
     /// minimised as of the last window event ([`Running::track_window`]); asking per frame costs an X11
     /// round trip
     minimized: bool,
+    /// vsync from the window system ([`vsync::DisplayLink`]); without it a paced loop blocks in the present
+    link: Option<vsync::DisplayLink>,
     /// the window's last normal (not maximised) placement this session and the monitor configuration it
     /// was under ([`placement::worth_saving`])
     normal: Option<(String, crate::settings::WindowPlacement)>,
@@ -524,13 +529,20 @@ fn next_graph_frame(
     Some(ns.max(floor))
 }
 
-/// Whether a redraw may skip presenting: the app asked for it (`asked`), nothing visible changed, no
-/// expose is pending and a first frame is already on screen. Only on displays known to keep the
-/// window's contents ([`display_name`]: wayland, appkit, win32). Never on X11, where a plain Expose
-/// (part of the window uncovered) arrives only as a redraw request that winit may merge with the
-/// app's (XPutImage is cheap next to a stale window), nor on a display not recognised.
+/// Whether a redraw may skip presenting: nothing visible changed, no expose is pending and a first frame
+/// is already on screen. Only on displays known to keep the window's contents ([`display_name`]): on
+/// wayland and win32 only a redraw the app asked for (`asked`); on appkit also one AppKit asked for (its
+/// display pass after a resize already presented), as the Metal layer keeps what it shows, and a second
+/// present in a frame would wait for a drawable. Never on X11, where a plain Expose (part of the window
+/// uncovered) arrives only as a redraw request that winit may merge with the app's (XPutImage is cheap
+/// next to a stale window), nor on a display not recognised.
 fn skip_present(display: &str, asked: bool, changed: bool, exposed: bool, frames: u64) -> bool {
-    matches!(display, "wayland" | "appkit" | "win32") && asked && !changed && !exposed && frames > 0
+    let keeps = match display {
+        "appkit" => true,
+        "wayland" | "win32" => asked,
+        _ => false,
+    };
+    keeps && !changed && !exposed && frames > 0
 }
 
 impl Running {
@@ -710,14 +722,13 @@ impl Running {
 
     /// Ticks the graph clock when the vsync this frame shows at ([`shown_at`]) is its next frame, by whole
     /// refreshes ([`next_graph_frame`]).
-    fn tick_at_vsync(&mut self) {
+    fn tick_at_vsync(&mut self, shows: Instant) {
         let now = Instant::now();
         let interval = self
             .app
             .clock
             .tick_interval_ms()
             .map_or(ANIMATION_FRAME, |ms| Duration::from_secs_f64(ms / 1000.0));
-        let shows = shown_at(self.last_present, now, self.refresh);
         // engine time of the instant the frame shows
         let real = {
             let ns = self.session.now_ns();
@@ -738,9 +749,10 @@ impl Running {
 
     fn redraw(&mut self, event_loop: &ActiveEventLoop, dump: Option<&Path>, shot: Option<&Path>) -> io::Result<()> {
         self.fall_back_if_gpu_failed(event_loop)?;
-        let paced = self.paced();
+        // without a display link the present paces the loop: every vsync presents, and the graph clock ticks here
+        let paced = self.paced() && self.link.is_none();
         if paced {
-            self.tick_at_vsync();
+            self.tick_at_vsync(shown_at(self.last_present, Instant::now(), self.refresh));
         }
         // a paced vsync with nothing new presents the last frame again: that present waits for the vsync
         let repeat = paced && !self.dirty && !self.exposed && self.frames > 0;
@@ -785,7 +797,11 @@ impl Running {
                 let Some(renderer) = self.screen.gpu() else {
                     return Ok(());
                 };
-                let presented = match presenter.present(renderer, (w, h)) {
+                // with a display link no present waits for vsync (blocking the main thread): the link paces the
+                // scrolling graphs and input paces the rest, which the compositor shows tear-free; fullscreen keeps
+                // vsync, where macOS may show the surface without compositing
+                let vsync = self.link.is_none() || self.window.fullscreen().is_some();
+                let presented = match presenter.present(renderer, (w, h), vsync) {
                     Ok(p) => p,
                     Err(e) => {
                         // a surface that errors is the GPU failing: paint on the CPU from the next frame
@@ -878,6 +894,14 @@ impl Gui {
         eprintln!("loadout: gui display {display}");
         #[cfg(target_os = "macos")]
         titlebar::keep_system_title_bar(&window);
+        let link = {
+            let proxy = Mutex::new(self.proxy.clone());
+            vsync::DisplayLink::new(&window, move |shows| {
+                if let Ok(p) = proxy.lock() {
+                    let _ = p.send_event(UserEvent::Vsync(shows));
+                }
+            })
+        };
         let fonts = Fonts::load()?;
         let size = window.inner_size();
         let px = (size.width, size.height);
@@ -935,6 +959,7 @@ impl Gui {
             last_present: None,
             minimized: false,
             normal: None,
+            link,
         })
     }
 
@@ -958,13 +983,27 @@ impl ApplicationHandler<UserEvent> for Gui {
         }
     }
 
-    fn user_event(&mut self, _: &ActiveEventLoop, _: UserEvent) {
-        // the engine or a failing GPU woke us; about_to_wait pumps the session and redraws
-        if let Some(r) = self.running.as_mut()
-            && r.screen.gpu().is_some_and(|g| g.failure().is_some())
-        {
-            r.exposed = true;
-            r.dirty = true;
+    fn user_event(&mut self, _: &ActiveEventLoop, event: UserEvent) {
+        let Some(r) = self.running.as_mut() else {
+            return;
+        };
+        match event {
+            // the engine or a failing GPU woke us; about_to_wait pumps the session and redraws
+            UserEvent::Wake => {
+                if r.screen.gpu().is_some_and(|g| g.failure().is_some()) {
+                    r.exposed = true;
+                    r.dirty = true;
+                }
+            }
+            // a frame drawn now shows at `shows`: tick the graph clock for it, and draw only if it moved
+            UserEvent::Vsync(shows) => {
+                if r.paced() {
+                    r.tick_at_vsync(shows);
+                    if r.dirty {
+                        r.window.request_redraw();
+                    }
+                }
+            }
         }
     }
 
@@ -1050,9 +1089,14 @@ impl ApplicationHandler<UserEvent> for Gui {
         r.dirty |= r.session.pump(&mut r.app);
         // a vsync-paced loop ticks the clock at its frames instead
         let paced = r.paced();
+        if let Some(link) = &r.link {
+            link.set_running(paced);
+        }
         if !paced {
             r.dirty |= r.session.tick(&mut r.app);
         }
+        // a display link wakes the loop at each vsync ([`UserEvent::Vsync`]); without one the present paces it
+        let paced = paced && r.link.is_none();
         // kitty's in-band resize only; the window reports its own size
         r.app.resize_pending = false;
         r.apply_effects();
@@ -1388,9 +1432,23 @@ mod tests {
             assert!(skip_present(d, true, false, false, 1), "{d}");
             assert!(!skip_present(d, true, false, true, 1), "{d}: an expose is pending");
             assert!(!skip_present(d, true, true, false, 1), "{d}: something changed");
-            assert!(!skip_present(d, false, false, false, 1), "{d}: the window system asked");
             assert!(!skip_present(d, true, false, false, 0), "{d}: the first frame");
         }
+        // a redraw the window system asked for: AppKit's display pass after a presented resize is skipped (the
+        // Metal layer keeps its contents); elsewhere it presents
+        assert!(skip_present("appkit", false, false, false, 1));
+        assert!(
+            !skip_present("appkit", false, false, true, 1),
+            "appkit: an expose is pending"
+        );
+        assert!(
+            !skip_present("wayland", false, false, false, 1),
+            "wayland: the window system asked"
+        );
+        assert!(
+            !skip_present("win32", false, false, false, 1),
+            "win32: the window system asked"
+        );
         // X11: a plain Expose may hide in a merged redraw request, so every redraw presents
         assert!(!skip_present("x11", true, false, false, 1), "x11 always presents");
         assert!(
