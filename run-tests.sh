@@ -19,13 +19,13 @@
 #             grim, all in
 #             test-output/<UTC timestamp>-hyprland/. A clean skip on any other host or without
 #             qemu-system-aarch64; a machine that cannot boot is a FAILURE.
-#   - windows → on a real Windows box over ssh (cygwin bash, MSVC Rust in C:\rust): the working tree is synced
-#             to $LOADOUT_WINDOWS_TEST_PATH (default /cygdrive/c/tmp/loadout), then testing/windows/lane.sh
+#   - windows → on a real Windows box over ssh (PowerShell 7, MSVC Rust in C:\rust): the working tree is synced
+#             to $LOADOUT_WINDOWS_TEST_PATH (default C:\tmp\loadout), then testing/windows/lane.ps1
 #             runs clippy -D warnings, cargo test, cargo build -p loadout and `loadout.exe --dump` there.
 #             The box keeps its own target/ and test-output/ between runs and nothing else of the old tree.
 #             The host is $LOADOUT_WINDOWS_TEST_HOST, with no default: unset is a clean skip (you never
 #             claimed the box), set but unreachable is a FAILURE (you did).
-#             Then testing/windows/gui-smoke.sh opens loadout's window in the desktop session of
+#             Then testing/windows/gui-smoke.ps1 opens loadout's window in the desktop session of
 #             $LOADOUT_WINDOWS_TEST_DESKTOP_USER (a one-off Interactive scheduled task, since SYSTEM's ssh session
 #             has no desktop), waits for redrawn frames showing PAGES, checks loadout's own canvas screenshot
 #             (dump-sized, not blank), closes it and checks rc 0 and stderr.
@@ -50,44 +50,49 @@ cd "$(dirname "$0")"
 LANE_SKIPPED=97
 
 WIN_HOST="${LOADOUT_WINDOWS_TEST_HOST:-}"
-WIN_DIR="${LOADOUT_WINDOWS_TEST_PATH:-/cygdrive/c/tmp/loadout}"
-# a trailing slash would put the $WIN_DIR.sync.tgz archive inside the tree the sync empties
+WIN_DIR="${LOADOUT_WINDOWS_TEST_PATH:-C:\\tmp\\loadout}"
+# one spelling: backslashes, no trailing one (which would put the $WIN_DIR.sync.tgz archive inside the tree
+# the sync empties)
 normalise_win_dir() {
-	local dir="$1"
-	while [ "$dir" != "${dir%/}" ] && [ "$dir" != / ]; do dir="${dir%/}"; done
+	local dir="${1//\//\\}"
+	while [ "$dir" != "${dir%\\}" ]; do dir="${dir%\\}"; done
 	printf '%s' "$dir"
 }
 WIN_DIR="$(normalise_win_dir "$WIN_DIR")"
+# what PowerShell takes for a single quote: ' and ‘ ’ ‚ ‛ (U+2018–U+201B), as UTF-8 bytes so no locale changes
+# them, matched and replaced as whole strings
+PS_QUOTES=("'" $'\xe2\x80\x98' $'\xe2\x80\x99' $'\xe2\x80\x9a' $'\xe2\x80\x9b')
 # left in $WIN_DIR by every sync; the next sync empties only a directory that holds it (see win_sync)
 WIN_MARKER=.loadout-sync
 
-# the sync empties $WIN_DIR, so it must be a dedicated directory at least two levels below a drive's cygwin
-# mount: /cygdrive/c would wipe C:, /cygdrive/c/tmp everything else in tmp. Other spellings cygwin may map
-# onto a drive (/c, /proc/cygdrive, //host) are refused rather than resolved. A backslash is a separator to
-# cygwin and would slip a .. past the component check; a quote would break out of the remote commands
+# the sync empties $WIN_DIR, so it must be a dedicated directory at least two levels below a drive: C:\ would
+# wipe the drive, C:\tmp everything else in tmp. Other spellings that reach a drive (UNC, \\?\, relative)
+# are refused rather than resolved, and so is a . or .. component
 win_dir_refusal() {
 	local dir="$1"
 	case "$dir" in
-		/) echo "is the filesystem root"; return ;;
-		//*) echo "must not start with //"; return ;;
-		/*) ;;
-		*) echo "must be an absolute path"; return ;;
+		[A-Za-z]:\\*) ;;
+		*) echo "must be an absolute path on a drive (C:\\…)"; return ;;
 	esac
-	case "$dir" in
-		*//*) echo "must not contain an empty component"; return ;;
-		*\'*) echo "must not contain a single quote"; return ;;
-		*\\*) echo "must not contain a backslash"; return ;;
-	esac
-	case "$dir/" in
-		*/./*|*/../*) echo "must not contain . or .. components"; return ;;
-		/cygdrive/[a-zA-Z]/*) ;;
-		*) echo "must be under a drive's /cygdrive/<letter> mount"; return ;;
-	esac
-	local below="${dir#/cygdrive/?}"
-	case "${below#/}" in
-		*/*) ;;
-		*) echo "must be at least two directories below a drive" ;;
-	esac
+	local rest="${dir#?:\\}" part n=0
+	local q
+	for q in "${PS_QUOTES[@]}"; do
+		case "$rest" in
+			*"$q"*) echo "must not contain a single quote"; return ;;
+		esac
+	done
+	local parts
+	mapfile -t parts < <(printf '%s\n' "${rest//\\/$'\n'}")
+	for part in "${parts[@]}"; do
+		# Windows drops a component's trailing dots and spaces (C:\tmp\... and C:\tmp\  are C:\tmp)
+		case "$part" in
+			'') echo "must not contain an empty component"; return ;;
+			*. | *' ') echo "must not have a component ending in a dot or a space"; return ;;
+			*[:*?\"\<\>\|]*) echo "must not contain any of : * ? \" < > |"; return ;;
+		esac
+		n=$((n + 1))
+	done
+	[ "$n" -ge 2 ] || echo "must be at least two directories below a drive"
 }
 
 run_lane() {
@@ -138,7 +143,8 @@ run_mac() {
 	local root
 	root="$(/usr/sbin/ioreg -n Root -d1)" || return 1
 	if grep -qE '"CGSSessionScreenIsLocked" ?= ?Yes|"IOConsoleLocked" ?= ?Yes' <<<"$root"; then
-		echo "   note: the screen is locked, so the GPU window smoke tests and the kitty/gui parity are skipped (unlock to cover them)"
+		echo "   note: the screen is locked, so the GPU window smoke tests and the kitty/gui parity are skipped" \
+			"(unlock to cover them)"
 		LOADOUT_ALLOW_LOCKED_SKIP=1 cargo test --workspace
 	else
 		cargo test --workspace || return 1
@@ -220,60 +226,76 @@ win_ssh() {
 	return "$rc"
 }
 
-# send what git would carry and replace the box's tree with it, keeping only target/ and test-output/
+# a PowerShell single-quoted literal of $1; PowerShell takes ‘ ’ ‚ ‛ for ' too, and each is escaped by doubling
+ps_quote() {
+	local v="$1" q
+	for q in "${PS_QUOTES[@]}"; do v="${v//"$q"/"$q$q"}"; done
+	printf "'%s'" "$v"
+}
+
+# runs PowerShell script $1 on the box (any further arguments go to ssh). Sent base64-encoded, so nothing in it
+# passes through a shell's quoting; -OutputFormat Text stops pwsh answering redirected output in CLIXML, and the
+# login shell hands the script's exit status back with `exit $LASTEXITCODE`
+win_ps() {
+	local script="$1" encoded
+	shift
+	encoded="$(printf '%s' "\$ErrorActionPreference = 'Stop'; Set-ExecutionPolicy -Scope Process Bypass -Force
+$script" | iconv -t UTF-16LE | base64 | tr -d '\n')"
+	win_ssh "pwsh -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand $encoded; exit \$LASTEXITCODE" "$@"
+}
+
+# send what git would carry and replace the box's tree with it, keeping only target\ and test-output\
 win_sync() {
-	local archive size remote_archive="$WIN_DIR.sync.tgz"
+	local archive size
 	archive="$(mktemp)"
 	# safe beside run_lane's RETURN trap: lanes run in the left-hand subshell of run_lane's pipeline
 	# shellcheck disable=SC2064 # $archive must expand now, not when the trap fires
 	trap "rm -f '$archive'" RETURN
 	# tracked files that still exist plus new ones, never anything ignored (target, test-output, references).
 	# COPYFILE_DISABLE stops macOS tar adding ._ AppleDouble files; --no-xattrs stops provenance xattrs
-	# becoming pax headers GNU tar warns about once per file
+	# becoming pax headers the box's tar warns about once per file
 	git ls-files -z --cached --others --exclude-standard |
 		while IFS= read -r -d '' f; do [ ! -e "$f" ] || [ "$f" = "$WIN_MARKER" ] || printf '%s\0' "$f"; done |
 		COPYFILE_DISABLE=1 tar czf "$archive" --no-xattrs --null -T - || return 1
 	size="$(wc -c < "$archive" | tr -d ' ')"
-	win_ssh "mkdir -p '$WIN_DIR'" || return 1
-	# sent as a file, not piped into tar: tar reading sshd's pipe can see it end early, so only cat reads it
-	# and the byte count is checked before anything is deleted
-	if ! win_ssh "cat > '$remote_archive'" < "$archive"; then
-		# shellcheck disable=SC2029 # $remote_archive is meant to expand here
-		ssh "$WIN_HOST" "rm -f '$remote_archive'" 2>/dev/null || true
-		return 1
-	fi
-	# the path's shape cannot tell a real directory (C:\Users\someone) from the lane's own, so the wipe runs
-	# only in an empty directory or one holding the marker an earlier sync left; checked in the same command
-	# as the deletion, so nothing can change in between. The marker is never deleted and is touched again after
-	# extracting.
-	# everything but target/ and test-output/ is deleted first, so a file deleted here is gone there too
-	# (cargo would still build a stale module or test file). Nothing is renamed: Windows refuses to rename a
-	# tree while Defender or an exiting process holds a file in it. -m: files land with the sync's time, so an
-	# edit that kept an old mtime (checkout, stash pop) still looks newer than the box's last build.
-	# Empty dirs go per top-level dir: -delete implies -depth, under which -prune does nothing
-	win_ssh "got=\$(wc -c < '$remote_archive') && [ \"\$got\" -eq $size ] \\
-		|| { echo \"sync: $size bytes sent, \$got arrived\" >&2; rm -f '$remote_archive'; exit 1; }
-		cd '$WIN_DIR' || { rm -f '$remote_archive'; exit 1; }
-		if [ ! -f '$WIN_MARKER' ] && [ -n \"\$(ls -A .)\" ]; then
-			echo \"sync: refusing to empty $WIN_DIR: it is not empty and has no $WIN_MARKER, so it is not a directory\" >&2
-			echo \"      an earlier sync made. Point LOADOUT_WINDOWS_TEST_PATH at a new or empty directory, or, if this\" >&2
-			echo \"      really is the lane's own copy, create $WIN_DIR/$WIN_MARKER on the box once.\" >&2
-			rm -f '$remote_archive'; exit 1
-		fi
-		find . -mindepth 1 \\( -path ./target -o -path ./test-output -o -path './$WIN_MARKER' \\) -prune -o ! -type d -print0 | xargs -0 rm -f \\
-			&& find . -mindepth 1 -maxdepth 1 -type d ! -name target ! -name test-output -exec find {} -type d -empty -delete \\; \\
-			&& tar xzmf '$remote_archive' -C '$WIN_DIR' && touch '$WIN_MARKER'; rc=\$?; rm -f '$remote_archive'
-		exit \$rc"
+	# the archive arrives on stdin into a file beside the tree, and its byte count is checked before anything
+	# is deleted. The path's shape cannot tell a real directory (C:\Users\someone) from the lane's own, so the
+	# wipe runs only in an empty directory or one holding the marker an earlier sync left. The marker is never
+	# deleted and is touched again after extracting.
+	# everything but target\ and test-output\ is deleted first, so a file deleted here is gone there too (cargo
+	# would still build a stale module or test file). Nothing is renamed: Windows refuses to rename a tree while
+	# Defender or an exiting process holds a file in it. -m: files land with the sync's time, so an edit that kept
+	# an old mtime (checkout, stash pop) still looks newer than the box's last build
+	win_ps "\$dir = $(ps_quote "$WIN_DIR"); \$archive = \"\$dir.sync.tgz\"; \$marker = $(ps_quote "$WIN_MARKER")
+		New-Item -ItemType Directory -Force -Path \$dir | Out-Null
+		\$in = [Console]::OpenStandardInput(); \$out = [IO.File]::Create(\$archive)
+		try { \$in.CopyTo(\$out) } finally { \$out.Close() }
+		try {
+			\$got = (Get-Item -LiteralPath \$archive).Length
+			if (\$got -ne $size) { [Console]::Error.WriteLine(\"sync: $size bytes sent, \$got arrived\"); exit 1 }
+			\$items = @(Get-ChildItem -Force -LiteralPath \$dir)
+			if (-not (Test-Path -LiteralPath (Join-Path \$dir \$marker)) -and \$items.Count -gt 0) {
+				[Console]::Error.WriteLine(\"sync: refusing to empty \${dir}: it is not empty and has no \$marker,\")
+				[Console]::Error.WriteLine('      so an earlier sync did not make it. Point LOADOUT_WINDOWS_TEST_PATH at a')
+				[Console]::Error.WriteLine('      new or empty directory, or, if it is the lane''s own copy, create the marker:')
+				[Console]::Error.WriteLine(\"      \$dir\\\$marker\")
+				exit 1
+			}
+			\$items | Where-Object { \$_.Name -notin 'target', 'test-output', \$marker } | Remove-Item -Recurse -Force
+			tar.exe xzmf \$archive -C \$dir
+			if (\$LASTEXITCODE -ne 0) { exit \$LASTEXITCODE }
+			(Get-Item -LiteralPath (Join-Path \$dir \$marker)).LastWriteTime = Get-Date
+		} finally {
+			Remove-Item -Force -LiteralPath \$archive -ErrorAction SilentlyContinue
+		}" < "$archive"
 }
 
-# the checks that run in the ssh session (testing/windows/lane.sh). TERM: /etc/bash.bash_logout runs
-# `clear`, which fails without one and would turn a green run's exit status red. PROFILEREAD (readonly as
-# SYSTEM, so env -u rather than unset) makes cygwin's profile skip PATH setup and load a second cygwin1.dll
+# the checks that run in the ssh session (testing/windows/lane.ps1)
 win_checks() {
-	win_ssh "cd '$WIN_DIR' && TERM=\${TERM:-dumb} env -u PROFILEREAD -u ORIGINAL_PATH bash testing/windows/lane.sh"
+	win_ps "& (Join-Path $(ps_quote "$WIN_DIR") 'testing\\windows\\lane.ps1'); exit \$LASTEXITCODE"
 }
 
-# loadout.exe in the desktop user's interactive session (testing/windows/gui-smoke.sh), which the ssh session
+# loadout.exe in the desktop user's interactive session (testing/windows/gui-smoke.ps1), which the ssh session
 # (SYSTEM, session 0, no desktop) cannot reach. The dump, stderr and canvas.png come back to the Mac whether
 # or not it passed, since a failure is when they are wanted
 win_desktop_smoke() {
@@ -283,11 +305,9 @@ win_desktop_smoke() {
 		echo "   open loadout's window in. Set it to the user logged in on $WIN_HOST (RDP, active or disconnected)." >&2
 		return 1
 	fi
-	case "$user" in
-		*\'*) echo "   LOADOUT_WINDOWS_TEST_DESKTOP_USER must not contain a single quote." >&2; return 1 ;;
-	esac
-	win_ssh "cd '$WIN_DIR' && TERM=\${TERM:-dumb} env -u PROFILEREAD -u ORIGINAL_PATH bash testing/windows/gui-smoke.sh '$user'" ||
-		rc=$?
+	local smoke
+	smoke="& (Join-Path $(ps_quote "$WIN_DIR") 'testing\\windows\\gui-smoke.ps1') $(ps_quote "$user"); exit \$LASTEXITCODE"
+	win_ps "$smoke" || rc=$?
 	out="test-output/$(date -u +%Y%m%dT%H%M%SZ)-windows"
 	mkdir -p "$out" || return 1
 	# both runs: the default one into $out/, the GPU-fallback one into $out/fallback/
@@ -296,10 +316,24 @@ win_desktop_smoke() {
 		dst="$out"
 		[ "$src" = win-gui ] || dst="$out/fallback"
 		mkdir -p "$dst" || return 1
-		# into a file first, so a dropped link fails here instead of half-extracting; missing files are skipped
-		if ! win_ssh "[ ! -d '$WIN_DIR/test-output/$src' ] || { cd '$WIN_DIR/test-output/$src' &&
-			tar cf - --ignore-failed-read dump.txt stderr.txt rc.txt canvas.png canvas-ref.png canvas-prev.png canvas-before.png canvas-after.png window.png window.txt window-clip.txt close.err agent.log 2>/dev/null; }" \
-			> "$dst/artifacts.tar"; then
+		# into a file first, so a dropped link fails here instead of half-extracting; missing files are skipped.
+		# The box's tar writes to a file, which goes out as raw bytes (a native pipe through pwsh would not)
+		if ! win_ps "\$dir = Join-Path $(ps_quote "$WIN_DIR") 'test-output\\$src'
+			if (-not (Test-Path -LiteralPath \$dir)) { exit 0 }
+			\$names = @('dump.txt', 'stderr.txt', 'rc.txt', 'canvas.png', 'canvas-ref.png', 'canvas-prev.png',
+				'canvas-before.png', 'canvas-after.png', 'window.png', 'window.txt', 'window-clip.txt', 'close.err',
+				'agent.log') |
+				Where-Object { Test-Path -LiteralPath (Join-Path \$dir \$_) }
+			if (\$names.Count -eq 0) { exit 0 }
+			\$tar = [IO.Path]::GetTempFileName()
+			try {
+				tar.exe cf \$tar -C \$dir @names
+				if (\$LASTEXITCODE -ne 0) { exit \$LASTEXITCODE }
+				\$bytes = [IO.File]::ReadAllBytes(\$tar)
+				\$o = [Console]::OpenStandardOutput(); \$o.Write(\$bytes, 0, \$bytes.Length); \$o.Flush()
+			} finally {
+				Remove-Item -Force -LiteralPath \$tar -ErrorAction SilentlyContinue
+			}" > "$dst/artifacts.tar"; then
 			echo "   could not copy the GUI smoke artifacts of $src back to $dst" >&2
 			return 1
 		fi
@@ -317,7 +351,7 @@ run_windows() {
 	if [ -z "$WIN_HOST" ]; then
 		echo "── Windows checks: skipped (no LOADOUT_WINDOWS_TEST_HOST) ─────────"
 		echo "   clippy, the tests and loadout --dump on Windows need a real box; this run does not cover them." >&2
-		printf '%s\n' '   Set LOADOUT_WINDOWS_TEST_HOST to an ssh host (cygwin bash, Rust in C:\rust) to include them.' >&2
+		printf '%s\n' '   Set LOADOUT_WINDOWS_TEST_HOST to an ssh host (PowerShell 7, Rust in C:\rust) to include them.' >&2
 		return "$LANE_SKIPPED"
 	fi
 	local refusal
@@ -326,7 +360,8 @@ run_windows() {
 		echo "   LOADOUT_WINDOWS_TEST_PATH '$WIN_DIR' $refusal: the sync deletes all but target and test-output in it." >&2
 		return 1
 	fi
-	if ! ssh -o BatchMode=yes -o ConnectTimeout=10 "$WIN_HOST" true 2>/dev/null; then
+	# `exit 0` means the same to every shell the box's sshd may start
+	if ! ssh -o BatchMode=yes -o ConnectTimeout=10 "$WIN_HOST" 'exit 0' 2>/dev/null; then
 		echo "   LOADOUT_WINDOWS_TEST_HOST names '$WIN_HOST', which is not reachable over ssh." >&2
 		echo "   Naming a box is a claim that it is there, so this is a failure and not a skip." >&2
 		return 1

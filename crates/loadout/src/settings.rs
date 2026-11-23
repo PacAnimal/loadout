@@ -1,6 +1,7 @@
 //! Persisted settings: `<config_dir>/loadout/settings.json`.
 //! Load and save rules
 
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -193,6 +194,8 @@ pub struct Settings {
     pub sidebar_width: Option<u16>,
     /// GUI window background opacity in percent (key `windowOpacity`, saved as 0.3..1.0)
     pub window_opacity: u32,
+    /// where the GUI window was, per monitor configuration (key `windowPlacements`)
+    pub window_placements: BTreeMap<String, WindowPlacement>,
     /// unknown keys, carried through on save
     pub extra: Map<String, Json>,
 }
@@ -229,8 +232,51 @@ impl Default for Settings {
             status_bar_visible: true,
             sidebar_width: None,
             window_opacity: 85,
+            window_placements: BTreeMap::new(),
             extra: Map::new(),
         }
+    }
+}
+
+/// The GUI window's outer position in the window system's units (points on macOS, device px elsewhere;
+/// `None` where it hides positions, as Wayland does), its inner size in logical px (so a display scale
+/// never compounds), and whether it was maximised.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowPlacement {
+    pub position: Option<(i32, i32)>,
+    pub width: u32,
+    pub height: u32,
+    pub maximized: bool,
+}
+
+impl WindowPlacement {
+    fn to_json(self) -> Json {
+        let mut o = serde_json::json!({
+            "width": self.width,
+            "height": self.height,
+            "maximized": self.maximized,
+        });
+        if let Some((x, y)) = self.position {
+            o["x"] = x.into();
+            o["y"] = y.into();
+        }
+        o
+    }
+
+    fn from_json(v: &Json) -> Option<Self> {
+        let int = |k: &str| v.get(k)?.as_i64().and_then(|n| i32::try_from(n).ok());
+        let size = |k: &str| {
+            v.get(k)?
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n > 0)
+        };
+        Some(Self {
+            position: int("x").zip(int("y")),
+            width: size("width")?,
+            height: size("height")?,
+            maximized: v.get("maximized").and_then(Json::as_bool).unwrap_or(false),
+        })
     }
 }
 
@@ -241,7 +287,7 @@ pub struct Loaded {
     pub errors: Vec<String>,
 }
 
-const KNOWN_KEYS: [&str; 33] = [
+const KNOWN_KEYS: [&str; 34] = [
     "schemaVersion",
     "windowOpacity",
     "updateSpeed",
@@ -276,6 +322,7 @@ const KNOWN_KEYS: [&str; 33] = [
     "sidebarVisible",
     "statusBarVisible",
     "sidebarWidth",
+    "windowPlacements",
 ];
 
 /// `dirs::config_dir()/loadout/settings.json`.
@@ -452,6 +499,17 @@ impl Settings {
                 None => r.type_error("sidebarWidth", "a number"),
             },
         }
+        match r.get("windowPlacements") {
+            None => {}
+            Some(Json::Object(m)) => {
+                // a malformed entry is dropped alone: the window opens where the system puts it
+                s.window_placements = m
+                    .iter()
+                    .filter_map(|(k, v)| Some((k.clone(), WindowPlacement::from_json(v)?)))
+                    .collect();
+            }
+            Some(_) => r.type_error("windowPlacements", "an object"),
+        }
         s.extra = obj
             .iter()
             .filter(|(k, _)| !KNOWN_KEYS.contains(&k.as_str()))
@@ -583,6 +641,10 @@ impl Settings {
         put("statusBarVisible", self.status_bar_visible.into());
         if let Some(w) = self.sidebar_width {
             put("sidebarWidth", w.into());
+        }
+        if !self.window_placements.is_empty() {
+            let m = self.window_placements.iter().map(|(k, p)| (k.clone(), p.to_json()));
+            put("windowPlacements", Json::Object(m.collect()));
         }
         Json::Object(o)
     }
@@ -1185,6 +1247,46 @@ mod tests {
         s.update_speed = UpdateSpeed::High;
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path).settings.update_speed, UpdateSpeed::High);
+    }
+
+    #[test]
+    fn window_placements_round_trip_per_monitor_configuration() {
+        let d = TempDir::new("placements");
+        let path = d.0.join("settings.json");
+        let mut s = Settings::default();
+        let place = |x, y, maximized| WindowPlacement {
+            position: Some((x, y)),
+            width: 1280,
+            height: 800,
+            maximized,
+        };
+        s.window_placements
+            .insert("A 2560x1440@0,0x1".into(), place(2600, -400, false));
+        s.window_placements
+            .insert("A 2560x1440@0,0x1|B 1440x2560@2560,-560x1".into(), place(40, 60, true));
+        let hidden = WindowPlacement {
+            position: None,
+            ..place(0, 0, false)
+        };
+        s.window_placements.insert("wayland".into(), hidden);
+        s.save(&path).unwrap();
+        let l = Settings::load(&path);
+        assert!(l.errors.is_empty(), "{:?}", l.errors);
+        assert_eq!(l.settings.window_placements, s.window_placements);
+        assert!(!l.settings.extra.contains_key("windowPlacements"), "a known key");
+        assert_eq!(
+            l.settings.window_placements["wayland"].position, None,
+            "no position saved"
+        );
+        // a malformed entry is dropped alone; a wrong type is an error, never fatal
+        let l = load_text(
+            r#"{"schemaVersion":12,"windowPlacements":{"ok":{"x":1,"y":2,"width":3,"height":4},"bad":{"x":1,"y":2,"width":"3","height":4}}}"#,
+        );
+        assert_eq!(l.settings.window_placements.keys().collect::<Vec<_>>(), ["ok"]);
+        assert!(!l.settings.window_placements["ok"].maximized);
+        let l = load_text(r#"{"schemaVersion":12,"windowPlacements":[]}"#);
+        assert!(l.settings.window_placements.is_empty());
+        assert_eq!(l.errors.len(), 1, "{:?}", l.errors);
     }
 
     #[test]

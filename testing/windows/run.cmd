@@ -1,12 +1,12 @@
 @echo off
-rem Started by gui-smoke.sh's scheduled task in the desktop user's session, from test-output\win-gui\.
+rem Started by gui-smoke.ps1 (through launch.ps1) in the desktop user's session, from test-output\win-gui\.
 rem Scratch APPDATA/LOCALAPPDATA keep the user's own settings out of it; agent.ps1 closes the window when
-rem gui-smoke.sh asks. rc.txt appears only once loadout.exe has exited.
+rem gui-smoke.ps1 asks. rc.txt appears only once loadout.exe has exited.
 setlocal
 cd /d "%~dp0"
 set "LOADOUT_GUI_DUMP=%~dp0dump.txt"
 set "LOADOUT_GUI_SHOT=%~dp0canvas.png"
-rem the fallback run: gui-smoke.sh writes the frame count after which the GPU device is destroyed
+rem the fallback run: gui-smoke.ps1 writes the frame count after which the GPU device is destroyed
 if exist "%~dp0fail-gpu-after.txt" set /p LOADOUT_GUI_FAIL_GPU_AFTER=<"%~dp0fail-gpu-after.txt"
 set "APPDATA=%~dp0appdata\Roaming"
 set "LOCALAPPDATA=%~dp0appdata\Local"

@@ -364,14 +364,14 @@ pub struct Scroll {
 }
 
 impl Scroll {
-    /// Clock steps (device px) since `shown0`; `None` when the image does not cover `shown`.
-    pub fn offset(&self, shown: u64, scale: f32) -> Option<u32> {
+    /// Clock steps (device px) since `shown0`, fractional; `None` when the image does not cover `shown`.
+    pub fn offset(&self, shown: u64, scale: f32) -> Option<f64> {
         if shown < self.shown0 || self.ns_per_pixel == 0 {
             return None;
         }
         let dip = (shown - self.shown0) as f64 / self.ns_per_pixel as f64;
-        let px = (dip * f64::from(scale)).round();
-        (px <= f64::from(self.reach)).then_some(px as u32)
+        let px = dip * f64::from(scale);
+        (px <= f64::from(self.reach)).then_some(px)
     }
 }
 
@@ -443,19 +443,40 @@ pub fn rasterize_slot(slot: &ImageSlot, theme: &Theme, (w, h): (u32, u32), scale
     }
 }
 
+/// How a warped graph follows the clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Motion {
+    /// whole device pixels, the nearest to the clock: the terminal,
+    /// where every step is an upload
+    Whole,
+    /// exactly, between pixels too: the GUI, which presents at vsync and blends the warp in
+    /// linear light, so strokes keep their brightness and no step beats against the frame rate
+    Exact,
+}
+
 /// Clock steps of a graph image at the current `shown`; the reach once it ran out.
-pub fn scroll_steps(sc: &Scroll, g: &GraphData, scale: f32) -> u32 {
-    sc.offset(g.view.shown_ns, scale).unwrap_or(sc.reach)
+pub fn scroll_steps(sc: &Scroll, g: &GraphData, scale: f32, motion: Motion) -> f64 {
+    let steps = sc.offset(g.view.shown_ns, scale).unwrap_or(f64::from(sc.reach));
+    match motion {
+        Motion::Whole => steps.round(),
+        Motion::Exact => steps,
+    }
 }
 
 /// Fractional source x (device px) of every destination column of a slot, for a front end that
 /// samples the raster itself. A graph follows the clock exactly: column x shows the raster at
 /// `x + source_shift(x, steps)` of its time map, so compressed history has no seams, as if the
 /// geometry were recomputed per paint. A meter is 1:1.
-pub fn source_columns(slot: &ImageSlot, img: &RgbaImage, scroll: Option<&Scroll>, scale: f32) -> Vec<f32> {
+pub fn source_columns(
+    slot: &ImageSlot,
+    img: &RgbaImage,
+    scroll: Option<&Scroll>,
+    scale: f32,
+    motion: Motion,
+) -> Vec<f32> {
     match (&slot.render, scroll) {
         (Render::Graph(g), Some(sc)) => {
-            let steps = f64::from(scroll_steps(sc, g, scale));
+            let steps = scroll_steps(sc, g, scale, motion);
             let map = TimeMap::new(g.view.multiplier);
             let w = f64::from(sc.plot_px);
             (0..sc.plot_px)
@@ -470,14 +491,16 @@ pub fn source_columns(slot: &ImageSlot, img: &RgbaImage, scroll: Option<&Scroll>
 }
 
 /// Pixel of `img` at fractional column `sx` of row `y`: the two neighbouring columns mixed linearly
-/// (in premultiplied alpha, so a transparent neighbour adds no colour). `None` outside the image.
+/// in linear light (premultiplied alpha, so a transparent neighbour adds no colour). `None` outside
+/// the image.
 #[cfg(test)]
 pub fn sample_column(img: &RgbaImage, sx: f32, y: u32) -> Option<[u8; 4]> {
     if !(sx.is_finite() && sx >= 0.0) {
         return None;
     }
     let x0 = sx.floor() as u32;
-    let t = sx - x0 as f32;
+    // the 8-bit weight a [`ColumnMap`] keeps
+    let t = ((sx - x0 as f32) * 256.0).round() / 256.0;
     let a = img.pixel(x0, y)?;
     if t < 1.0 / 512.0 {
         return Some(a);
@@ -488,7 +511,11 @@ pub fn sample_column(img: &RgbaImage, sx: f32, y: u32) -> Option<[u8; 4]> {
     if alpha <= 0.0 {
         return Some([0, 0, 0, 0]);
     }
-    let c = |i: usize| ((f32::from(a[i]) * wa + f32::from(b[i]) * wb) / alpha).round() as u8;
+    let lin = |v: u8| srgb_to_linear(f64::from(v) / 255.0) as f32;
+    let c = |i: usize| {
+        let l = (lin(a[i]) * wa + lin(b[i]) * wb) / alpha;
+        (linear_to_srgb(f64::from(l)) * 255.0).round() as u8
+    };
     Some([c(0), c(1), c(2), alpha.round().min(255.0) as u8])
 }
 
@@ -587,28 +614,66 @@ pub fn pack_pixels(img: &RgbaImage) -> Vec<u32> {
         .collect()
 }
 
-/// Packed pixel `a` blended toward `b` by `w`/256 in straight alpha, as [`sample_column`] does: where
-/// both alphas match (the whole graph ground) the colours mix directly, two channels per multiply;
-/// elsewhere (stroke edges) colours are weighted by alpha.
+/// Linear-light values the column warp mixes in: 0..`LINEAR_MAX`.
+pub const LINEAR_MAX: usize = 4096;
+
+/// sRGB byte → linear light (0..[`LINEAR_MAX`]) and back, as integer tables, so the CPU warp and the
+/// GPU shader (which reads the same tables) mix identically.
+pub struct LinearLut {
+    pub to_linear: [u16; 256],
+    pub to_srgb: [u8; LINEAR_MAX],
+}
+
+pub fn linear_lut() -> &'static LinearLut {
+    static LUT: std::sync::LazyLock<LinearLut> = std::sync::LazyLock::new(|| {
+        let top = (LINEAR_MAX - 1) as f64;
+        LinearLut {
+            to_linear: std::array::from_fn(|i| (srgb_to_linear(i as f64 / 255.0) * top).round() as u16),
+            to_srgb: std::array::from_fn(|l| (linear_to_srgb(l as f64 / top) * 255.0).round() as u8),
+        }
+    });
+    &LUT
+}
+
+fn srgb_to_linear(c: f64) -> f64 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb(l: f64) -> f64 {
+    if l <= 0.003_130_8 {
+        l * 12.92
+    } else {
+        1.055 * l.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// Packed pixel `a` blended toward `b` by `w`/256 in straight alpha and linear light, as
+/// [`sample_column`] does, so a stroke split across two columns keeps its brightness; colours are
+/// weighted by alpha where the alphas differ (stroke edges).
 #[inline]
 fn blend_packed(a: u32, b: u32, w: u32) -> u32 {
     if w == 0 || a == b {
         return a;
     }
     let (aa, ab) = (a >> 24, b >> 24);
-    if aa == ab {
-        let wa = 256 - w;
-        let rb = (((a & 0x00ff_00ff) * wa + (b & 0x00ff_00ff) * w + 0x0080_0080) >> 8) & 0x00ff_00ff;
-        let g = ((((a >> 8) & 0xff) * wa + ((b >> 8) & 0xff) * w + 128) >> 8) & 0xff;
-        return (aa << 24) | (g << 8) | rb;
-    }
-    let (wa, wb) = (aa * (256 - w), ab * w);
+    let (wa, wb, alpha) = if aa == ab {
+        (256 - w, w, aa)
+    } else {
+        let (wa, wb) = (aa * (256 - w), ab * w);
+        (wa, wb, ((wa + wb + 128) >> 8).min(255))
+    };
     let sum = wa + wb;
     if sum == 0 {
         return 0;
     }
-    let ch = |s: u32| (((a >> s) & 0xff) * wa + ((b >> s) & 0xff) * wb + sum / 2) / sum;
-    ch(0) | (ch(8) << 8) | (ch(16) << 16) | (((sum + 128) >> 8).min(255) << 24)
+    let lut = linear_lut();
+    let lin = |p: u32, s: u32| u32::from(lut.to_linear[((p >> s) & 0xff) as usize]);
+    let ch = |s: u32| u32::from(lut.to_srgb[((lin(a, s) * wa + lin(b, s) * wb + sum / 2) / sum) as usize]);
+    ch(0) | (ch(8) << 8) | (ch(16) << 16) | (alpha << 24)
 }
 
 /// Packed pixels of a `width`-wide raster warped by `map` into rgba bytes `out` (resized), row-major.
@@ -911,7 +976,7 @@ impl Rasters {
                 );
             }
             if let Some(c) = self.cache.get_mut(&slot.key) {
-                let src = source_columns(slot, &c.image, c.scroll.as_ref(), scale);
+                let src = source_columns(slot, &c.image, c.scroll.as_ref(), scale, Motion::Exact);
                 let moved = c
                     .shown
                     .as_ref()
@@ -1274,7 +1339,7 @@ impl Gfx {
                     let mut warp = Warp::new(&raster);
                     let sent = (!backlog)
                         .then(|| {
-                            let src = source_columns(slot, &raster, Some(sc), scale);
+                            let src = source_columns(slot, &raster, Some(sc), scale, Motion::Whole);
                             send_warped(&mut self.manager, &mut self.direct, id, &mut warp, src, (shm, true))
                         })
                         .flatten();
@@ -1327,7 +1392,7 @@ impl Gfx {
             if let (Render::Graph(_), Some(sc), Some(warp)) =
                 (&slot.render, self.scroll.get(key), self.warp.get_mut(key))
             {
-                let src = source_columns(slot, &RgbaImage::default(), Some(sc), scale);
+                let src = source_columns(slot, &RgbaImage::default(), Some(sc), scale, Motion::Whole);
                 // only a visible change goes out: some column's source moved by a quarter pixel
                 let moved = warp
                     .shown
@@ -3044,6 +3109,39 @@ mod tests {
     }
 
     #[test]
+    fn scroll_offset_follows_the_clock_between_pixels() {
+        let sc = Scroll {
+            shown0: 1_000,
+            ns_per_pixel: 100,
+            overscan_px: 8,
+            plot_px: 50,
+            reach: 8,
+        };
+        // a quarter, a half and one and a half pixels: no whole-pixel steps, so no step comes early
+        assert_eq!(sc.offset(1_025, 1.0), Some(0.25));
+        assert_eq!(sc.offset(1_050, 2.0), Some(1.0));
+        assert_eq!(sc.offset(1_150, 1.0), Some(1.5));
+        assert_eq!(sc.offset(999, 1.0), None, "before the raster");
+        assert_eq!(sc.offset(1_900, 1.0), None, "past its reach");
+    }
+
+    #[test]
+    fn linear_lut_round_trips_every_byte() {
+        let lut = linear_lut();
+        for v in 0..=255u8 {
+            assert_eq!(lut.to_srgb[usize::from(lut.to_linear[usize::from(v)])], v);
+        }
+    }
+
+    #[test]
+    fn a_stroke_between_two_columns_keeps_its_light() {
+        // white on black, half a column off: each column shows half the light (sRGB 188), not half the byte
+        let p = blend_packed(0xff00_0000, 0xffff_ffff, 128);
+        assert_eq!(p >> 24, 0xff);
+        assert!((187..=188).contains(&(p & 0xff)), "{:#x}", p & 0xff);
+    }
+
+    #[test]
     fn fixed_point_warp_matches_the_float_warp() {
         let img = mixed_raster(300, 40);
         let map = TimeMap::new(15);
@@ -3100,9 +3198,9 @@ mod tests {
 
     #[test]
     fn steps_without_a_visible_move_are_skipped() {
-        // the warp follows the clock in whole device-pixel steps (`Scroll::offset` rounds to the
-        // nearest), and the clock ticks up to twice per step: a tick
-        // that lands on the step already shown moves no column by a quarter pixel and sends nothing
+        // the terminal's warp follows the clock in whole device-pixel steps (`Motion::Whole` rounds to
+        // the nearest), and the clock ticks up to twice per step: a
+        // tick that lands on the step already shown moves no column by a quarter pixel and sends nothing
         let theme = Theme::default();
         let shown0 = 1000 * P * NPP;
         let t0 = Instant::now();
@@ -3126,13 +3224,22 @@ mod tests {
         );
         let out = gfx.sync_at(&scrolling(at(16)), &theme, sec(4));
         assert_eq!(out.matches("a=t,").count(), 1, "1.6 px: step 2, sent");
-        // the same for the gui: an unchanged sync reports no change, so the window does not repaint
+        // the gui follows the clock between pixels (`Motion::Exact`): a move under a quarter pixel does
+        // not repaint, a larger one does, and an unchanged sync reports no change
         let mut rasters = Rasters::new();
         assert!(rasters.sync(&scrolling(shown0), &theme, (8, 16)), "first sync shows");
-        assert!(!rasters.sync(&scrolling(at(4)), &theme, (8, 16)), "0.4 px: no repaint");
-        assert!(rasters.sync(&scrolling(at(6)), &theme, (8, 16)), "0.6 px: repaint");
+        assert!(!rasters.sync(&scrolling(at(2)), &theme, (8, 16)), "0.2 px: no repaint");
+        assert!(rasters.sync(&scrolling(at(4)), &theme, (8, 16)), "0.4 px: repaint");
         assert!(
             !rasters.sync(&scrolling(at(6)), &theme, (8, 16)),
+            "0.2 px further: no repaint"
+        );
+        assert!(
+            rasters.sync(&scrolling(at(7)), &theme, (8, 16)),
+            "0.3 px further: repaint"
+        );
+        assert!(
+            !rasters.sync(&scrolling(at(7)), &theme, (8, 16)),
             "the same clock: nothing"
         );
         assert_eq!(max_source_move(&[1.0, 2.0], &[1.25, 2.5]), 0.5);

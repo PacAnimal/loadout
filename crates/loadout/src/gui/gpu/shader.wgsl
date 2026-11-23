@@ -105,9 +105,28 @@ fn fs_text(o: QuadOut) -> @location(0) vec4<f32> {
 // per destination column: (source column << 8) | weight of the next column, or 0xffffffff for
 // nothing; COLUMN_ROW columns per texture row
 @group(1) @binding(1) var columns: texture_2d<u32>;
+// gfx.rs `LinearLut`, LUT_ROW entries per row: row 0 sRGB byte -> linear light, rows 1.. linear -> sRGB
+@group(1) @binding(2) var lut: texture_2d<u32>;
 
 const COLUMN_ROW: u32 = 1024u;
+const LUT_ROW: u32 = 256u;
 const NONE: u32 = 0xffffffffu;
+
+fn to_linear(c: vec3<u32>) -> vec3<u32> {
+    return vec3<u32>(
+        textureLoad(lut, vec2<i32>(i32(c.r), 0), 0).r,
+        textureLoad(lut, vec2<i32>(i32(c.g), 0), 0).r,
+        textureLoad(lut, vec2<i32>(i32(c.b), 0), 0).r,
+    );
+}
+
+fn srgb_at(l: u32) -> u32 {
+    return textureLoad(lut, vec2<i32>(i32(l % LUT_ROW), i32(1u + l / LUT_ROW)), 0).r;
+}
+
+fn to_srgb(l: vec3<u32>) -> vec3<u32> {
+    return vec3<u32>(srgb_at(l.r), srgb_at(l.g), srgb_at(l.b));
+}
 
 struct ImageOut {
     @builtin(position) pos: vec4<f32>,
@@ -122,25 +141,26 @@ fn vs_image(@builtin(vertex_index) vi: u32, @location(0) rect: vec4<f32>) -> Ima
     return o;
 }
 
-// gfx.rs `blend_packed`, channel by channel in the same integer arithmetic: straight-alpha pixel
-// `a` toward `b` by w/256, colours weighted by alpha where the alphas differ
+// gfx.rs `blend_packed` in the same integer arithmetic: straight-alpha pixel `a` toward `b` by w/256
+// in linear light, colours weighted by alpha where the alphas differ
 fn blend(a: vec4<u32>, b: vec4<u32>, w: u32) -> vec4<u32> {
     if w == 0u || all(a == b) {
         return a;
     }
-    if a.a == b.a {
-        let wa = 256u - w;
-        let c = (a.rgb * wa + b.rgb * w + vec3<u32>(128u)) >> vec3<u32>(8u);
-        return vec4<u32>(c, a.a);
+    var wa = 256u - w;
+    var wb = w;
+    var alpha = a.a;
+    if a.a != b.a {
+        wa = a.a * (256u - w);
+        wb = b.a * w;
+        alpha = min((wa + wb + 128u) >> 8u, 255u);
     }
-    let wa = a.a * (256u - w);
-    let wb = b.a * w;
     let sum = wa + wb;
     if sum == 0u {
         return vec4<u32>(0u);
     }
-    let c = (a.rgb * wa + b.rgb * wb + vec3<u32>(sum / 2u)) / vec3<u32>(sum);
-    return vec4<u32>(c, min((sum + 128u) >> 8u, 255u));
+    let l = (to_linear(a.rgb) * wa + to_linear(b.rgb) * wb + vec3<u32>(sum / 2u)) / vec3<u32>(sum);
+    return vec4<u32>(to_srgb(l), alpha);
 }
 
 @fragment

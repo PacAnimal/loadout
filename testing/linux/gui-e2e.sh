@@ -247,6 +247,7 @@ resized() {
 }
 wait_for "size line changes from '$size0' to fit ${want_w}x${want_h} and the screen is relaid out" 15 resized
 echo "   size: $(header size)"
+resized_px="${SIZE_W}x${SIZE_H}"
 shot resized
 dump >"$OUT_D/resized-dump.txt"
 
@@ -272,6 +273,9 @@ if [ "$DESKTOP" = x11 ]; then
 	f0="$(frame)"
 	wait_for "fallback: the CPU painter keeps presenting (frame after $f0)" 15 frame_above "$f0"
 	wait_for "fallback: loadout's window is mapped" 20 gui_window
+	# 'q' above saved the window's placement for this monitor configuration (settings windowPlacements)
+	restored() { size && [ "${SIZE_W}x${SIZE_H}" = "$resized_px" ]; }
+	wait_for "fallback: the window opens at the size it was closed with ($resized_px)" 15 restored
 	# the canvas the CPU painter presents, served on request
 	shot_served() { [ -s "$WORK/fallback.png" ] && [ ! -e "$WORK/fallback.png.req" ]; }
 	touch "$WORK/fallback.png.req"

@@ -1,12 +1,17 @@
-# Starts a command in a chosen session of a desktop user, from SYSTEM (gui-smoke.sh over ssh runs in
+# Starts a command in a chosen session of a desktop user, from SYSTEM (gui-smoke.ps1 over ssh runs in
 # session 0, which has no visible desktop). It picks the user's Active (connected) session if there is one,
 # else their most recently disconnected one, and starts the command there on winsta0\default with the
 # user's own token and environment, so its windows open on that desktop.
-#   powershell.exe -File launch.ps1 <user> <command line> <working dir>
-# Prints two lines: `session <id> <state>` (state Active or Disconnected) and `pid <n>` of the process.
-param([string]$User, [string]$CommandLine, [string]$WorkDir)
+# It must run outside any job that forbids breakaway (an ssh endpoint's), which Windows will not let start a
+# process in another session; gui-smoke.ps1 runs it as a one-off SYSTEM scheduled task for that.
+#   powershell.exe -File launch.ps1 <user> <command line> <working dir> [<out file>]
+# Prints two lines: `session <id> <state>` (state Active or Disconnected) and `pid <n>` of the process, or
+# `error <message>` and exits 1; to <out file> when given (a scheduled task has no stdout).
+param([string]$User, [string]$CommandLine, [string]$WorkDir, [string]$OutFile)
 $ErrorActionPreference = 'Stop'
 
+# a failure anywhere, compiling the helper too, is reported as `error …` (to <out file> when given)
+$lines = try {
 Add-Type @'
 using System;
 using System.Collections.Generic;
@@ -30,7 +35,8 @@ public static class LoadoutLaunch {
 	[DllImport("wtsapi32.dll", SetLastError = true)]
 	static extern bool WTSEnumerateSessions(IntPtr server, int reserved, int version, out IntPtr info, out int count);
 	[DllImport("wtsapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-	static extern bool WTSQuerySessionInformation(IntPtr server, int session, int infoClass, out IntPtr buf, out int bytes);
+	static extern bool WTSQuerySessionInformation(IntPtr server, int session, int infoClass, out IntPtr buf,
+		out int bytes);
 	[DllImport("wtsapi32.dll")] static extern void WTSFreeMemory(IntPtr p);
 	[DllImport("wtsapi32.dll", SetLastError = true)] static extern bool WTSQueryUserToken(int session, out IntPtr token);
 	[DllImport("advapi32.dll", SetLastError = true)]
@@ -42,6 +48,37 @@ public static class LoadoutLaunch {
 	static extern bool CreateProcessAsUser(IntPtr token, string app, string cmd, IntPtr pattrs, IntPtr tattrs,
 		bool inherit, uint flags, IntPtr env, string dir, ref STARTUPINFO si, out PROCESS_INFORMATION pi);
 	[DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+	[DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+	[DllImport("advapi32.dll", SetLastError = true)]
+	static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+	[DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+	static extern bool LookupPrivilegeValue(string system, string name, out long luid);
+	[StructLayout(LayoutKind.Sequential, Pack = 4)]
+	struct TOKEN_PRIVILEGES { public int Count; public long Luid; public int Attributes; }
+	[DllImport("advapi32.dll", SetLastError = true)]
+	static extern bool AdjustTokenPrivileges(IntPtr token, bool disableAll, ref TOKEN_PRIVILEGES state, int len,
+		IntPtr prev, IntPtr ret);
+
+	// the failing call with its Win32 error number, which the message alone does not show
+	static Win32Exception Err(string what) {
+		int code = Marshal.GetLastWin32Error();
+		return new Win32Exception(code, what + " failed: error " + code + " (" + new Win32Exception(code).Message + ")");
+	}
+
+	// SYSTEM holds the privileges CreateProcessAsUser needs, but an ssh endpoint may start it with them
+	// disabled; enabling one that is held needs nothing more
+	static void Enable(string name) {
+		IntPtr token;
+		// TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY
+		if (!OpenProcessToken(GetCurrentProcess(), 0x20 | 0x8, out token)) throw Err("OpenProcessToken");
+		try {
+			var tp = new TOKEN_PRIVILEGES { Count = 1, Attributes = 0x2 };  // SE_PRIVILEGE_ENABLED
+			if (!LookupPrivilegeValue(null, name, out tp.Luid)) throw Err("LookupPrivilegeValue " + name);
+			// AdjustTokenPrivileges succeeds without enabling a privilege the token lacks (ERROR_NOT_ALL_ASSIGNED)
+			if (!AdjustTokenPrivileges(token, false, ref tp, 0, IntPtr.Zero, IntPtr.Zero) || Marshal.GetLastWin32Error() != 0)
+				throw Err("AdjustTokenPrivileges " + name);
+		} finally { CloseHandle(token); }
+	}
 
 	const int WTSActive = 0, WTSDisconnected = 4;
 	const int WTSUserName = 5, WTSDomainName = 7, WTSSessionInfo = 24;
@@ -93,13 +130,15 @@ public static class LoadoutLaunch {
 	// Starts `cmd` in `session` as its user on winsta0\default, its window hidden; returns the pid
 	public static int Start(int session, string cmd, string dir) {
 		IntPtr token = IntPtr.Zero, primary = IntPtr.Zero, env = IntPtr.Zero;
+		Enable("SeAssignPrimaryTokenPrivilege");
+		Enable("SeIncreaseQuotaPrivilege");
 		try {
-			if (!WTSQueryUserToken(session, out token)) throw new Win32Exception(Marshal.GetLastWin32Error(), "WTSQueryUserToken");
+			if (!WTSQueryUserToken(session, out token)) throw Err("WTSQueryUserToken");
 			// MAXIMUM_ALLOWED, SecurityImpersonation, TokenPrimary
 			if (!DuplicateTokenEx(token, 0x02000000, IntPtr.Zero, 2, 1, out primary))
-				throw new Win32Exception(Marshal.GetLastWin32Error(), "DuplicateTokenEx");
+				throw Err("DuplicateTokenEx");
 			if (!CreateEnvironmentBlock(out env, primary, false))
-				throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateEnvironmentBlock");
+				throw Err("CreateEnvironmentBlock");
 			var si = new STARTUPINFO();
 			si.cb = Marshal.SizeOf(typeof(STARTUPINFO));
 			si.lpDesktop = "winsta0\\default";
@@ -107,8 +146,9 @@ public static class LoadoutLaunch {
 			si.wShowWindow = 0;     // SW_HIDE: the console of run.cmd; loadout's own window shows itself
 			PROCESS_INFORMATION pi;
 			// CREATE_UNICODE_ENVIRONMENT | CREATE_NEW_CONSOLE
-			if (!CreateProcessAsUser(primary, null, cmd, IntPtr.Zero, IntPtr.Zero, false, 0x400 | 0x10, env, dir, ref si, out pi))
-				throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateProcessAsUser");
+			if (!CreateProcessAsUser(primary, null, cmd, IntPtr.Zero, IntPtr.Zero, false, 0x400 | 0x10, env, dir, ref si,
+					out pi))
+				throw Err("CreateProcessAsUser");
 			CloseHandle(pi.hThread);
 			CloseHandle(pi.hProcess);
 			return pi.dwProcessId;
@@ -121,8 +161,15 @@ public static class LoadoutLaunch {
 }
 '@
 
-$chosen = [LoadoutLaunch]::Choose($User)
-if ($chosen[0] -lt 0) { throw "'$User' has no Active or Disconnected session on this box" }
-$state = if ($chosen[1] -eq 0) { 'Active' } else { 'Disconnected' }
-Write-Output "session $($chosen[0]) $state"
-Write-Output "pid $([LoadoutLaunch]::Start($chosen[0], $CommandLine, $WorkDir))"
+	$chosen = [LoadoutLaunch]::Choose($User)
+	if ($chosen[0] -lt 0) { throw "'$User' has no Active or Disconnected session on this box" }
+	$state = if ($chosen[1] -eq 0) { 'Active' } else { 'Disconnected' }
+	"session $($chosen[0]) $state"
+	"pid $([LoadoutLaunch]::Start($chosen[0], $CommandLine, $WorkDir))"
+	$rc = 0
+} catch {
+	"error $($_.Exception.Message)"
+	$rc = 1
+}
+if ($OutFile) { Set-Content -LiteralPath $OutFile -Value $lines } else { $lines }
+exit $rc

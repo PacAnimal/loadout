@@ -7,6 +7,7 @@ pub mod font;
 pub mod gpu;
 pub mod input;
 pub mod paint;
+mod placement;
 pub mod screen;
 #[cfg(target_os = "macos")]
 mod titlebar;
@@ -405,6 +406,18 @@ struct Running {
     dump_writer: DumpWriter,
     frames: u64,
     last_draw: Option<Instant>,
+    occluded: bool,
+    /// the display's refresh interval ([`Running::measure_refresh`])
+    refresh: Duration,
+    /// when the graph clock last ticked at a vsync-paced frame
+    last_graph_frame: Option<Instant>,
+    last_present: Option<Instant>,
+    /// minimised as of the last window event ([`Running::track_window`]); asking per frame costs an X11
+    /// round trip
+    minimized: bool,
+    /// the window's last normal (not maximised) placement this session and the monitor configuration it
+    /// was under ([`placement::worth_saving`])
+    normal: Option<(String, crate::settings::WindowPlacement)>,
 }
 
 /// Whether `event` may leave window contents to repaint: winit merges such an expose with a pending
@@ -424,6 +437,48 @@ fn redraw_due(animating: bool, last_draw: Option<Instant>, now: Instant) -> bool
     animating && last_draw.is_none_or(|t| now.saturating_duration_since(t) >= ANIMATION_FRAME)
 }
 
+/// Refresh interval assumed when the monitor does not report one.
+const DEFAULT_REFRESH: Duration = Duration::from_micros(16_667);
+
+/// What decides whether the loop is paced by vsync ([`paced`]).
+#[derive(Clone, Copy, Debug)]
+struct Pacing {
+    /// the GPU presents (FIFO): acquiring a surface texture waits for a vsync
+    gpu: bool,
+    /// occluded, minimised or of no size: no present waits for a vsync, so a paced loop would spin
+    hidden: bool,
+    /// the last present found no surface texture
+    retry: bool,
+    /// the graph clock runs and a graph is on the page
+    scrolling: bool,
+}
+
+/// Whether frames follow the display
+/// limited to the visual rate): every vsync presents, and the graph clock ticks at the vsync
+/// [`graph_frame_due`] picks, so its steps keep a steady cadence. Otherwise a timer drives the loop.
+fn paced(p: &Pacing) -> bool {
+    p.gpu && !p.hidden && !p.retry && p.scrolling
+}
+
+/// Whether a vsync `since` the clock's last tick is its next frame: the first within half a `refresh`
+/// of the tick `interval`, so vsync jitter never moves a tick to a neighbouring vsync.
+fn graph_frame_due(since: Duration, interval: Duration, refresh: Duration) -> bool {
+    since + refresh / 2 >= interval
+}
+
+/// When a vsync-paced loop draws its next frame: half a `refresh` after the last present, which still
+/// makes the next vsync (the surface waits for it) yet never spins where a present does not wait.
+fn paced_redraw_at(paced: bool, last_present: Option<Instant>, refresh: Duration) -> Option<Instant> {
+    last_present.filter(|_| paced).map(|t| t + refresh / 2)
+}
+
+/// The vsync nearest `now` on the grid of whole `refresh` intervals from `last`: a frame's start jitters
+/// by a few ms, its vsync does not.
+fn vsync_grid(last: Instant, now: Instant, refresh: Duration) -> Instant {
+    let since = now.saturating_duration_since(last).as_secs_f64();
+    last + refresh.mul_f64((since / refresh.as_secs_f64()).round())
+}
+
 /// Whether a redraw may skip presenting: the app asked for it (`asked`), nothing visible changed, no
 /// expose is pending and a first frame is already on screen. Only on displays known to keep the
 /// window's contents ([`display_name`]: wayland, appkit, win32). Never on X11, where a plain Expose
@@ -439,8 +494,62 @@ impl Running {
         (s.width, s.height)
     }
 
+    fn measure_refresh(&mut self) {
+        self.refresh = self
+            .window
+            .current_monitor()
+            .and_then(|m| m.refresh_rate_millihertz())
+            .filter(|&mhz| mhz > 0)
+            .map_or(DEFAULT_REFRESH, |mhz| Duration::from_secs_f64(1000.0 / f64::from(mhz)));
+    }
+
+    fn paced(&self) -> bool {
+        let (w, h) = self.px();
+        let graphs = self
+            .app
+            .slots
+            .items
+            .iter()
+            .any(|s| matches!(s.render, crate::gfx::Render::Graph(_)));
+        paced(&Pacing {
+            gpu: matches!(self.output, Output::Gpu(_)),
+            hidden: self.occluded || self.minimized || w == 0 || h == 0,
+            retry: self.retry,
+            scrolling: graphs && self.app.clock.is_running() && self.app.clock.tick_interval_ms().is_some(),
+        })
+    }
+
+    /// Follows the window's state at an event that may change it: minimised, and its normal placement.
+    fn track_window(&mut self) {
+        let now = placement::observe(&self.window);
+        self.minimized = now.minimized;
+        if now.maximized {
+            return;
+        }
+        let key = placement::config_key(&placement::monitors(self.window.available_monitors()));
+        let prev = self.normal.as_ref().filter(|(k, _)| *k == key).map(|(_, p)| p);
+        if let Some(p) = placement::worth_saving(&now, prev) {
+            self.normal = Some((key, p));
+        }
+    }
+
+    /// Saves where the window is for the current monitor configuration, so the next start opens there.
+    fn remember_placement(&mut self, event_loop: &ActiveEventLoop) {
+        let key = placement::config_key(&placement::monitors(event_loop.available_monitors()));
+        // a window quit while maximised un-maximises to its normal bounds of this session, else the saved ones
+        let normal = self.normal.as_ref().filter(|(k, _)| *k == key).map(|(_, p)| p);
+        let saved = normal.or(self.app.settings.window_placements.get(&key));
+        let Some(p) = placement::worth_saving(&placement::observe(&self.window), saved) else {
+            return;
+        };
+        if self.app.settings.window_placements.insert(key, p) != Some(p) {
+            self.app.save();
+        }
+    }
+
     /// New size or scale: metrics, grid, caps and the app's width.
     fn relayout(&mut self) {
+        self.measure_refresh();
         let scale = self.window.scale_factor();
         let px = self.px();
         let (cols, _) = self.screen.set_size(scale, px);
@@ -554,10 +663,42 @@ impl Running {
         Ok(())
     }
 
+    /// Ticks the graph clock when this vsync is its next frame ([`graph_frame_due`]), at the frame's
+    /// time on the vsync grid ([`vsync_grid`]), so every step covers whole refreshes.
+    fn tick_at_vsync(&mut self) {
+        let now = Instant::now();
+        let interval = self
+            .app
+            .clock
+            .tick_interval_ms()
+            .map_or(ANIMATION_FRAME, |ms| Duration::from_secs_f64(ms / 1000.0));
+        let frame = self.last_graph_frame.map_or(now, |t| vsync_grid(t, now, self.refresh));
+        if self
+            .last_graph_frame
+            .is_none_or(|t| graph_frame_due(frame.saturating_duration_since(t), interval, self.refresh))
+        {
+            self.last_graph_frame = Some(frame);
+            let ns = self.session.now_ns();
+            let ns = match frame.checked_duration_since(now) {
+                Some(ahead) => ns + ahead.as_nanos() as u64,
+                None => ns.saturating_sub(now.duration_since(frame).as_nanos() as u64),
+            };
+            // graphs follow the clock between pixels (`gfx::Motion::Exact`): any advance redraws
+            let shown = self.app.clock.shown();
+            self.dirty |= self.session.tick_at_frame(&mut self.app, ns) || self.app.clock.shown() != shown;
+        }
+    }
+
     fn redraw(&mut self, event_loop: &ActiveEventLoop, dump: Option<&Path>, shot: Option<&Path>) -> io::Result<()> {
         self.fall_back_if_gpu_failed(event_loop)?;
-        self.app.now_ns = self.session.now_ns();
-        let changed = {
+        let paced = self.paced();
+        if paced {
+            self.tick_at_vsync();
+        }
+        // a paced vsync with nothing new presents the last frame again: that present waits for the vsync
+        let repeat = paced && !self.dirty && !self.exposed && self.frames > 0;
+        let changed = !repeat && {
+            self.app.now_ns = self.session.now_ns();
             let history = self.session.history();
             self.screen.draw(&mut self.app, &history)
         };
@@ -565,8 +706,10 @@ impl Running {
         // between visible steps, an animation frame that settled — is not presented; one the window
         // system asked for, or that follows an expose, always is
         let asked = std::mem::take(&mut self.dirty);
-        self.last_draw = Some(Instant::now());
-        if skip_present(self.display, asked, changed, self.exposed, self.frames) {
+        if !repeat {
+            self.last_draw = Some(Instant::now());
+        }
+        if !paced && skip_present(self.display, asked, changed, self.exposed, self.frames) {
             // the frame on screen is still the last one drawn: a screenshot request is served from it
             if let Some(path) = shot {
                 self.shot(path)?;
@@ -618,7 +761,8 @@ impl Running {
         self.exposed = false;
         self.retry = false;
         self.frames += 1;
-        if let Some(path) = dump {
+        self.last_present = Some(Instant::now());
+        if let Some(path) = dump.filter(|_| !repeat) {
             let text = dump_text(
                 &DumpHeader {
                     display: self.display,
@@ -670,7 +814,19 @@ struct Gui {
 
 impl Gui {
     fn start(&mut self, event_loop: &ActiveEventLoop) -> io::Result<Running> {
-        let window = Arc::new(event_loop.create_window(window_attributes()).map_err(gui_error)?);
+        let key = placement::config_key(&placement::monitors(event_loop.available_monitors()));
+        let place = self
+            .loaded
+            .as_ref()
+            .and_then(|l| l.settings.window_placements.get(&key).copied());
+        let attrs = match &place {
+            Some(p) => placement::apply(window_attributes(), p),
+            None => window_attributes(),
+        };
+        let window = Arc::new(event_loop.create_window(attrs).map_err(gui_error)?);
+        if let Some(p) = &place {
+            placement::move_to(&window, p);
+        }
         let display = window.window_handle().map_or("other", |h| display_name(&h.as_raw()));
         eprintln!("loadout: gui display {display}");
         #[cfg(target_os = "macos")]
@@ -725,6 +881,12 @@ impl Gui {
             dump_writer: DumpWriter::default(),
             frames: 0,
             last_draw: None,
+            occluded: false,
+            refresh: DEFAULT_REFRESH,
+            last_graph_frame: None,
+            last_present: None,
+            minimized: false,
+            normal: None,
         })
     }
 
@@ -771,8 +933,23 @@ impl ApplicationHandler<UserEvent> for Gui {
             r.window.request_redraw();
         }
         match event {
-            WindowEvent::CloseRequested | WindowEvent::Destroyed => event_loop.exit(),
-            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => r.relayout(),
+            WindowEvent::CloseRequested => {
+                r.remember_placement(event_loop);
+                event_loop.exit();
+            }
+            WindowEvent::Destroyed => event_loop.exit(),
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                r.relayout();
+                r.track_window();
+            }
+            WindowEvent::Moved(_) => {
+                r.measure_refresh();
+                r.track_window();
+            }
+            WindowEvent::Occluded(o) => {
+                r.occluded = o;
+                r.track_window();
+            }
             WindowEvent::RedrawRequested => {
                 if let Err(e) = r.redraw(event_loop, dump.as_deref(), shot.as_deref()) {
                     self.fail(event_loop, e);
@@ -823,11 +1000,16 @@ impl ApplicationHandler<UserEvent> for Gui {
         // a replaced window goes here, outside its own events
         r.retired = None;
         r.dirty |= r.session.pump(&mut r.app);
-        r.dirty |= r.session.tick(&mut r.app);
+        // a vsync-paced loop ticks the clock at its frames instead
+        let paced = r.paced();
+        if !paced {
+            r.dirty |= r.session.tick(&mut r.app);
+        }
         // kitty's in-band resize only; the window reports its own size
         r.app.resize_pending = false;
         r.apply_effects();
         if r.app.quit || terminate_requested() {
+            r.remember_placement(event_loop);
             event_loop.exit();
             return;
         }
@@ -842,7 +1024,8 @@ impl ApplicationHandler<UserEvent> for Gui {
         if shot.is_some_and(|p| shot_request(p).exists()) {
             r.dirty = true;
         }
-        if r.dirty {
+        let vsync_wait = paced_redraw_at(paced, r.last_present, r.refresh).filter(|&t| t > now);
+        if r.dirty || (paced && vsync_wait.is_none()) {
             r.window.request_redraw();
         }
         let wait = next_wait(&Waits {
@@ -851,6 +1034,7 @@ impl ApplicationHandler<UserEvent> for Gui {
             animating,
         });
         let wait = if shot.is_some() { wait.min(SHOT_POLL) } else { wait };
+        let wait = vsync_wait.map_or(wait, |t| wait.min(t - now));
         event_loop.set_control_flow(ControlFlow::WaitUntil(now + wait));
     }
 }
@@ -1000,6 +1184,89 @@ mod tests {
             }
         }
         assert!(draws <= 1000 / 33 + 1, "{draws} redraws in a second");
+    }
+
+    #[test]
+    fn graph_frames_land_on_a_steady_vsync_cadence() {
+        let ms = Duration::from_millis;
+        // the vsyncs at which the clock ticks, over a second of `hz` presents at an `interval`
+        let ticks = |hz: f64, interval: Duration| {
+            let refresh = Duration::from_secs_f64(1.0 / hz);
+            let mut last: Option<Duration> = None;
+            let mut at = Vec::new();
+            for i in 0..hz as u32 {
+                let t = refresh * i;
+                if last.is_none_or(|l| graph_frame_due(t - l, interval, refresh)) {
+                    last = Some(t);
+                    at.push(i);
+                }
+            }
+            at.windows(2).map(|w| w[1] - w[0]).collect::<Vec<_>>()
+        };
+        // the 34 ms of 30 fps: every other vsync at 60 Hz, every fourth at 120 Hz, never drifting
+        assert!(ticks(60.0, ms(34)).iter().all(|&n| n == 2));
+        assert!(ticks(120.0, ms(34)).iter().all(|&n| n == 4));
+        // 60 fps (17 ms): every vsync at 60 Hz, every other at 120 Hz
+        assert!(ticks(60.0, ms(17)).iter().all(|&n| n == 1));
+        assert!(ticks(120.0, ms(17)).iter().all(|&n| n == 2));
+        // the 67 ms cap of a slow scroll: every fourth vsync at 60 Hz
+        assert!(ticks(60.0, ms(67)).iter().all(|&n| n == 4));
+    }
+
+    #[test]
+    fn a_paced_loop_never_draws_faster_than_twice_the_refresh() {
+        let t0 = Instant::now();
+        let refresh = Duration::from_micros(16_667);
+        // a present that returned at once (no vsync wait): the next frame waits half a refresh
+        assert_eq!(paced_redraw_at(true, Some(t0), refresh), Some(t0 + refresh / 2));
+        assert_eq!(
+            paced_redraw_at(true, None, refresh),
+            None,
+            "nothing presented yet: draw now"
+        );
+        assert_eq!(paced_redraw_at(false, Some(t0), refresh), None, "the timer paces it");
+    }
+
+    #[test]
+    fn vsync_grid_absorbs_frame_jitter() {
+        let t0 = Instant::now();
+        let refresh = Duration::from_micros(16_667);
+        let us = Duration::from_micros;
+        // two refreshes later, give or take a few ms: exactly two refreshes
+        for jitter in [0i64, 3000, -3000, 7000, -7000] {
+            let now = t0 + us((33_334 + jitter) as u64);
+            assert_eq!(vsync_grid(t0, now, refresh), t0 + refresh * 2, "{jitter}");
+        }
+        // within half a refresh it snaps; the rounding is by whole refreshes, so it never drifts past that
+        assert_eq!(vsync_grid(t0, t0 + us(1000), refresh), t0);
+        assert_eq!(vsync_grid(t0, t0, refresh), t0);
+    }
+
+    #[test]
+    fn vsync_pacing_needs_a_gpu_present_that_can_block() {
+        let ok = Pacing {
+            gpu: true,
+            hidden: false,
+            retry: false,
+            scrolling: true,
+        };
+        assert!(paced(&ok));
+        assert!(
+            !paced(&Pacing { gpu: false, ..ok }),
+            "softbuffer does not wait for vsync"
+        );
+        assert!(
+            !paced(&Pacing { hidden: true, ..ok }),
+            "a hidden or minimised window may not wait"
+        );
+        assert!(
+            !paced(&Pacing { retry: true, ..ok }),
+            "a refusing surface retries on the timer"
+        );
+        assert!(
+            !paced(&Pacing { scrolling: false, ..ok }),
+            "no graph scrolls (clock stopped, no graph on the page)"
+        );
     }
 
     #[test]

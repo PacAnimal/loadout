@@ -1,10 +1,10 @@
-# Runs beside loadout.exe in the desktop user's session (started by run.cmd). gui-smoke.sh runs as SYSTEM in
+# Runs beside loadout.exe in the desktop user's session (started by run.cmd). gui-smoke.ps1 runs as SYSTEM in
 # session 0, where no window of this session is visible, so it asks for things by dropping request files here:
 #   capture.req  a real screen copy of loadout's window: window.png when this session is connected (Active),
 #                unlocked, and loadout's window is in front, else window.txt saying why it was skipped;
 #                answered with capture.ok, or capture.err when the window could not be shown in front
 #   close.req    close the window: answered with close.ok or close.err
-#   agent.stop   stop at once (gui-smoke.sh's cleanup)
+#   agent.stop   stop at once (gui-smoke.ps1's cleanup)
 # It runs until loadout has exited (run.cmd writes rc.txt), loadout.exe is gone for a grace period, or
 # agent.stop appears, and logs what it did, every error with its stack, and why it stopped to agent.log.
 $ErrorActionPreference = 'Stop'

@@ -7,8 +7,9 @@
 //! - A slot image is its CPU raster (`rasterize_slot`, unchanged) in an `Rgba8Uint` texture, uploaded
 //!   when the raster changes. The per-frame time-map warp runs in the fragment shader from a small
 //!   column table: per destination column the source column and the 8-bit weight of the next one,
-//!   exactly the [`ColumnMap`] the CPU warp reads, mixed with the same integer arithmetic as
-//!   `blend_packed`. So both renderers show the same pixels and no warp or blit runs on the CPU.
+//!   exactly the [`ColumnMap`] the CPU warp reads, mixed in linear light with the same integer
+//!   arithmetic and tables as `blend_packed`. So both renderers show the same pixels and no warp or
+//!   blit runs on the CPU.
 //! - Everything draws into an `Rgba8Unorm` frame texture (bytes / 255, no sRGB conversion, as the CPU
 //!   canvas works on bytes); presenting copies it to the window surface, and a screenshot reads it
 //!   back.
@@ -29,6 +30,8 @@ const SHADER: &str = include_str!("shader.wgsl");
 const PRESENT: &str = include_str!("present.wgsl");
 /// Columns per row of the column table (shader `COLUMN_ROW`).
 const COLUMN_ROW: u32 = 1024;
+/// Entries per row of the linear-light tables (shader `LUT_ROW`).
+const LUT_ROW: u32 = 256;
 /// Atlas side in texels at first; a frame whose masks don't fit grows it (up to the device's limit).
 const ATLAS: u32 = 2048;
 
@@ -425,6 +428,40 @@ pub fn column_codes(map: &ColumnMap) -> Vec<u32> {
     codes
 }
 
+/// The warp's linear-light tables ([`crate::gfx::LinearLut`]) for the shader, [`LUT_ROW`] entries per
+/// row: row 0 sRGB byte → linear, rows 1.. linear → sRGB byte.
+fn lut_texture(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
+    let lut = crate::gfx::linear_lut();
+    let texels: Vec<u32> = lut
+        .to_linear
+        .iter()
+        .map(|&l| u32::from(l))
+        .chain(lut.to_srgb.iter().map(|&c| u32::from(c)))
+        .collect();
+    let rows = texels.len() as u32 / LUT_ROW;
+    let size = wgpu::Extent3d {
+        width: LUT_ROW,
+        height: rows,
+        depth_or_array_layers: 1,
+    };
+    let texture = device.create_texture_with_data(
+        queue,
+        &wgpu::TextureDescriptor {
+            label: Some("linear light"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R32Uint,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        },
+        wgpu::util::TextureDataOrder::LayerMajor,
+        bytemuck::cast_slice(&texels),
+    );
+    texture.create_view(&wgpu::TextureViewDescriptor::default())
+}
+
 /// The drawing state of one GUI: pipelines, the atlas, slot image textures and the frame target.
 pub struct Renderer {
     gpu: Device,
@@ -434,6 +471,8 @@ pub struct Renderer {
     blit_module: wgpu::ShaderModule,
     blit_layout: wgpu::BindGroupLayout,
     image_layout: wgpu::BindGroupLayout,
+    /// [`lut_texture`]
+    lut: wgpu::TextureView,
     view_buf: wgpu::Buffer,
     main_bind: wgpu::BindGroup,
     main_layout: wgpu::BindGroupLayout,
@@ -498,6 +537,7 @@ impl Renderer {
             entries: &[
                 tex_entry(0, wgpu::TextureSampleType::Uint),
                 tex_entry(1, wgpu::TextureSampleType::Uint),
+                tex_entry(2, wgpu::TextureSampleType::Uint),
             ],
         });
         let blit_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -513,6 +553,7 @@ impl Renderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let atlas = Atlas::new(device, ATLAS.min(device.limits().max_texture_dimension_2d));
+        let lut = lut_texture(device, &gpu.queue);
         let main_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("view + atlas"),
             layout: &main_layout,
@@ -613,6 +654,7 @@ impl Renderer {
             blit_module,
             blit_layout,
             image_layout,
+            lut,
             view_buf,
             main_bind,
             main_layout,
@@ -759,6 +801,10 @@ impl Renderer {
                     wgpu::BindGroupEntry {
                         binding: 1,
                         resource: wgpu::BindingResource::TextureView(&cv),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&self.lut),
                     },
                 ],
             });

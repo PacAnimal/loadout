@@ -783,8 +783,8 @@ mod tests {
         assert_eq!(canvas.get(p, p + 3), Some([0, 255, 0]));
         assert_eq!(
             canvas.get(p + 1, p + 3),
-            Some([128, 128, 0]),
-            "linear between the two neighbours"
+            Some([188, 188, 0]),
+            "halfway between the two neighbours in linear light"
         );
         assert_eq!(canvas.get(p + 2, p + 3), Some([255, 0, 0]));
     }

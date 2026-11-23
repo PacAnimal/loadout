@@ -145,6 +145,13 @@ impl Session {
         }
     }
 
+    /// Ticks the graph clock at a vsync-paced frame shown at engine time `ns`, whatever its deadline;
+    /// returns true when it needs a redraw.
+    pub fn tick_at_frame(&mut self, app: &mut App, ns: u64) -> bool {
+        self.next_tick = None;
+        app.clock.tick(ns)
+    }
+
     /// Read access to the history for a draw; hold it briefly.
     pub fn history(&self) -> RwLockReadGuard<'_, History> {
         self.engine.history().read()
