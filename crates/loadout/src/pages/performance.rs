@@ -297,7 +297,7 @@ impl Page for Performance {
         self.seen = devs.iter().filter(|d| !d.id.is_empty()).map(|d| d.id.clone()).collect();
         let sel = self.current(&devs, ctx.settings);
         self.shown = devs.get(sel).map(|d| format!("{}:{}", d.kind.token(), d.id));
-        let block = t.block(self.title());
+        let block = t.page_block(self.title());
         let inner = block.inner(area);
         f.render_widget(block, area);
         self.strip.clear();

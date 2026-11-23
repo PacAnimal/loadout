@@ -107,7 +107,7 @@ impl Page for SettingsPage {
     }
 
     fn draw(&mut self, f: &mut Frame, area: Rect, ctx: &mut Ctx) {
-        let block = ctx.theme.block(self.title());
+        let block = ctx.theme.page_block(self.title());
         let inner = block.inner(area);
         f.render_widget(block, area);
         let [list, hint] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inner);

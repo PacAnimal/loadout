@@ -138,10 +138,21 @@ impl Theme {
 
     /// a panel block with rounded borders and a retro `[ TITLE ]` title
     pub fn block<'a>(&self, title: &str) -> ratatui::widgets::Block<'a> {
+        self.block_with(title, ratatui::widgets::Borders::ALL)
+    }
+
+    /// A page's box: no right border, its top and bottom borders run out of the screen's right edge and the page
+    /// takes the last column (chrome::split).
+    pub fn page_block<'a>(&self, title: &str) -> ratatui::widgets::Block<'a> {
+        use ratatui::widgets::Borders;
+        self.block_with(title, Borders::TOP | Borders::LEFT | Borders::BOTTOM)
+    }
+
+    fn block_with<'a>(&self, title: &str, borders: ratatui::widgets::Borders) -> ratatui::widgets::Block<'a> {
         use ratatui::text::{Line, Span};
-        use ratatui::widgets::{Block, BorderType, Borders};
+        use ratatui::widgets::{Block, BorderType};
         let mut b = Block::new()
-            .borders(Borders::ALL)
+            .borders(borders)
             .border_type(BorderType::Rounded)
             .border_style(self.border())
             .style(self.panel());

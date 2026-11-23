@@ -1076,7 +1076,7 @@ impl Page for Processes {
         self.hyperlinks = ctx.caps.hyperlinks;
         self.links.clear();
         let t = ctx.theme.clone();
-        let block = t.block(self.title());
+        let block = t.page_block(self.title());
         let inner = block.inner(area);
         f.render_widget(block, area);
         let list = self.build(ctx.frame, ctx.settings, ctx.filter);

@@ -957,7 +957,7 @@ mod tests {
     }
 
     #[test]
-    fn the_page_box_frames_the_menu_and_runs_out_to_both_edges() {
+    fn the_page_box_frames_the_menu_and_runs_out_of_the_screen() {
         let mut a = app();
         let (w, h) = (120, 30);
         let b = draw_buf(&mut a, w, h);
@@ -968,10 +968,12 @@ mod tests {
         assert_eq!(sym(&b, edge - 1, 1), " ");
         assert_eq!(sym(&b, edge, 1), "╭");
         assert!(row(&b, 1).contains("[ SUMMARY ]"), "{}", row(&b, 1));
-        assert_eq!(sym(&b, w - 2, 1), "╮");
+        // no right border: the top border runs out of the right edge, and the page takes the last column
+        assert_eq!(sym(&b, w - 1, 1), "─");
+        assert!(row(&b, 1).chars().all(|c| c != '╮'), "{}", row(&b, 1));
         // its left border is the menu's edge
         assert!((2..h - 2).all(|y| sym(&b, edge, y) == "│"));
-        // its bottom border runs out to both screen edges over the status bar, an inverted T at each corner
+        // its bottom border runs out to both screen edges over the status bar, an inverted T at the menu's edge
         let base = h - 2;
         assert!(
             (0..edge).all(|x| sym(&b, x, base) == "─" || sym(&b, x, base) == "┬"),
@@ -979,12 +981,14 @@ mod tests {
             row(&b, base)
         );
         assert_eq!(sym(&b, edge, base), "┴");
-        assert_eq!(sym(&b, w - 2, base), "┴");
         assert_eq!(sym(&b, w - 1, base), "─");
-        assert_eq!(
-            sym(&b, w - 1, base - 1),
-            " ",
-            "only the base line reaches the last column"
+        assert!(
+            row(&b, base)
+                .chars()
+                .skip(usize::from(edge) + 1)
+                .all(|c| c == '─' || c == '┬'),
+            "{}",
+            row(&b, base)
         );
         // the last status field is closed off from the empty rest of the bar, joined to the line above
         let status = row(&b, h - 1);
@@ -997,16 +1001,6 @@ mod tests {
         a.settings.sidebar_width = Some(sep + 1);
         let b = draw_buf(&mut a, w, h);
         assert_eq!(sym(&b, sep, base), "┼", "{}", row(&b, base));
-        // resized so a status separator lands under the box's right border: a cross there too
-        let seps: Vec<u16> = (0..w).filter(|&x| sym(&b, x, h - 1) == "│").collect();
-        let narrow = seps[seps.len() - 2] + 2;
-        let b = draw_buf(&mut a, narrow, h);
-        assert_eq!(
-            sym(&b, narrow - 2, base),
-            "┼",
-            "{}",
-            (0..narrow).map(|x| sym(&b, x, base)).collect::<String>()
-        );
         // no menu: the box starts at the left edge, its corner as drawn
         a.settings.sidebar_visible = false;
         let b = draw_buf(&mut a, w, h);

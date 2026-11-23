@@ -627,7 +627,7 @@ impl Page for Summary {
 
     fn draw(&mut self, f: &mut Frame, area: Rect, ctx: &mut Ctx) {
         let t = ctx.theme;
-        let block = t.block(self.title());
+        let block = t.page_block(self.title());
         let inner = block.inner(area);
         f.render_widget(block, area);
         self.cards.clear();

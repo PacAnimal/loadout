@@ -137,13 +137,20 @@ wait_for "marker PID $MARKER_PID is gone after confirming End task" 15 exited "$
 wait_for "confirmation dialog closed" 10 not_on_screen 'END 1 PROCESS?'
 
 # --- 8. resize ----------------------------------------------------------------------------------------
-# relaid out, not just clipped: the panel title row ends in its own top-right corner at the new width
+# relaid out, not just clipped or reflowed: the page box's bottom border, run out to both edges over the status bar
+# (and the filter row), is a row of box drawing exactly the new width, and the row under it does not go on with it
+# as an old, wider line wrapped by kitty would. Not the box's top row: kitty's text leaves out the cells of the sized
+# wordmark, which reaches into that row
 relaid() {
-	local t l
+	local t prev='' line
 	t="$(screen)" || return 1
-	l="$(grep -F '[ PROCESSES ]' <<<"$t" | head -n 1)"
-	l="${l%"${l##*[! ]}"}"
-	[[ $l == *╮ ]] && [ "${#l}" -le "$COLS" ]
+	while IFS= read -r line; do
+		if [[ $prev =~ ^[─┬┴┼]+$ ]] && [ "${#prev}" -eq "$COLS" ] && ! [[ $line =~ ^[─┬┴┼] ]]; then
+			return 0
+		fi
+		prev=$line
+	done <<<"$t"
+	return 1
 }
 small() { geometry && [ "$VIEW_W" -le 900 ] && on_screen LOADOUT && relaid && running; }
 big() { geometry && [ "$VIEW_W" -gt 900 ]; }

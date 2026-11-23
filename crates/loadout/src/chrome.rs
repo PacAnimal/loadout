@@ -37,9 +37,9 @@ pub fn wordmark_end(sized: bool) -> u16 {
 }
 
 /// Splits the screen. The sidebar narrows so the body keeps `BODY_MIN_WIDTH`; tiny screens drop it. The page's box
-/// is the frame between them: its left border is the sidebar's last column, its top border the header's
-/// second row (where the wordmark, ending at `mark_end`, leaves it free) and the screen's last column is left for its
-/// bottom border to run out to ([`draw_base_line`]).
+/// is the frame between them: its left border is the sidebar's last column and its top border the header's
+/// second row (where the wordmark, ending at `mark_end`, leaves it free). It has no right border: its top and bottom
+/// borders run out of the screen's right edge, and its bottom border out of the left one too ([`draw_base_line`]).
 pub fn split(screen: Rect, sidebar: Option<u16>, status: bool, mark_end: u16) -> Areas {
     let header_h = HEADER_HEIGHT.min(screen.height);
     let status_h = if status && screen.height > header_h + STATUS_HEIGHT {
@@ -76,7 +76,7 @@ pub fn split(screen: Rect, sidebar: Option<u16>, status: bool, mark_end: u16) ->
     let body = Rect {
         x: box_x,
         y: mid_y - u16::from(raised),
-        width: screen.right().saturating_sub(box_x + 1),
+        width: screen.right().saturating_sub(box_x),
         height: mid_h + u16::from(raised),
     };
     Areas {
@@ -162,7 +162,7 @@ pub fn draw_sidebar(f: &mut Frame, area: Rect, titles: &[&str], current: usize, 
 }
 
 /// The page box's bottom border (`page_box`'s last row) run out to both screen edges: the line over the status bar.
-/// Where it meets the box's sides and the status bar's separators the junction pass joins them (`┴`, `┬`, `┼`).
+/// Where it meets the box's left side and the status bar's separators the junction pass joins them (`┴`, `┬`, `┼`).
 pub fn draw_base_line(f: &mut Frame, page_box: Rect, screen: Rect, theme: &Theme) {
     if page_box.height == 0 {
         return;
@@ -344,20 +344,20 @@ mod tests {
         let a = split(s, Some(18), true, 0);
         assert_eq!(a.header, Rect::new(0, 0, 100, 2));
         assert_eq!(a.sidebar, Rect::new(0, 2, 18, 27));
-        // the page box: left border on the sidebar's last column, top border on the header's second row, and the
-        // last column left for its bottom border to run out to
-        assert_eq!(a.body, Rect::new(17, 1, 82, 28));
+        // the page box: left border on the sidebar's last column, top border on the header's second row, out to the
+        // right edge
+        assert_eq!(a.body, Rect::new(17, 1, 83, 28));
         assert_eq!(a.status, Rect::new(0, 29, 100, 1));
         let b = split(s, None, false, 0);
         assert_eq!(b.sidebar.width, 0);
-        assert_eq!(b.body, Rect::new(0, 1, 99, 29));
+        assert_eq!(b.body, Rect::new(0, 1, 100, 29));
         assert_eq!(b.status.height, 0);
         // a sized wordmark takes the header's second row: a box that would reach under it starts a row lower
         let mark = wordmark_end(true);
         assert_eq!(mark, 15);
-        assert_eq!(split(s, Some(18), true, mark).body, Rect::new(17, 1, 82, 28));
-        assert_eq!(split(s, Some(10), true, mark).body, Rect::new(9, 2, 90, 27));
-        assert_eq!(split(s, None, true, mark).body, Rect::new(0, 2, 99, 27));
+        assert_eq!(split(s, Some(18), true, mark).body, Rect::new(17, 1, 83, 28));
+        assert_eq!(split(s, Some(10), true, mark).body, Rect::new(9, 2, 91, 27));
+        assert_eq!(split(s, None, true, mark).body, Rect::new(0, 2, 100, 27));
         // clamp and narrow screens
         assert_eq!(split(s, Some(200), true, 0).sidebar.width, SIDEBAR_MAX);
         assert_eq!(split(s, Some(1), true, 0).sidebar.width, SIDEBAR_MIN);
