@@ -26,8 +26,21 @@ pub struct Areas {
     pub status: Rect,
 }
 
-/// Splits the screen. The sidebar narrows so the body keeps `BODY_MIN_WIDTH`; tiny screens drop it.
-pub fn split(screen: Rect, sidebar: Option<u16>, status: bool) -> Areas {
+/// Columns from the screen's left edge that the wordmark takes on the header's second row: a sized wordmark is two
+/// rows high.
+pub fn wordmark_end(sized: bool) -> u16 {
+    if sized {
+        1 + WORDMARK.chars().count() as u16 * 2
+    } else {
+        0
+    }
+}
+
+/// Splits the screen. The sidebar narrows so the body keeps `BODY_MIN_WIDTH`; tiny screens drop it. The page's box
+/// is the frame between them: its left border is the sidebar's last column, its top border the header's
+/// second row (where the wordmark, ending at `mark_end`, leaves it free) and the screen's last column is left for its
+/// bottom border to run out to ([`draw_base_line`]).
+pub fn split(screen: Rect, sidebar: Option<u16>, status: bool, mark_end: u16) -> Areas {
     let header_h = HEADER_HEIGHT.min(screen.height);
     let status_h = if status && screen.height > header_h + STATUS_HEIGHT {
         STATUS_HEIGHT
@@ -58,11 +71,13 @@ pub fn split(screen: Rect, sidebar: Option<u16>, status: bool) -> Areas {
         width: side_w,
         height: mid_h,
     };
+    let box_x = screen.x + side_w.saturating_sub(1);
+    let raised = header_h == HEADER_HEIGHT && mid_h > 0 && box_x >= screen.x + mark_end;
     let body = Rect {
-        x: screen.x + side_w,
-        y: mid_y,
-        width: screen.width.saturating_sub(side_w),
-        height: mid_h,
+        x: box_x,
+        y: mid_y - u16::from(raised),
+        width: screen.right().saturating_sub(box_x + 1),
+        height: mid_h + u16::from(raised),
     };
     Areas {
         header,
@@ -142,20 +157,36 @@ pub fn draw_sidebar(f: &mut Frame, area: Rect, titles: &[&str], current: usize, 
             ]));
         }
     }
+    // its last column is the page box's left border
     f.render_widget(Paragraph::new(lines), inner);
-    let edge = Rect {
-        x: area.x + area.width - 1,
-        width: 1,
-        ..area
-    };
-    let bar: Vec<Line> = (0..area.height)
-        .map(|_| Line::from(Span::styled("│", theme.border())))
-        .collect();
-    f.render_widget(Paragraph::new(bar), edge);
 }
 
-/// Draws the header; returns the area reserved for the OSC 66 wordmark when `sized` is true.
-pub fn draw_header(f: &mut Frame, area: Rect, frame: Option<&EngineFrame>, sized: bool, theme: &Theme) -> Option<Rect> {
+/// The page box's bottom border (`page_box`'s last row) run out to both screen edges: the line over the status bar.
+/// Where it meets the box's sides and the status bar's separators the junction pass joins them (`┴`, `┬`, `┼`).
+pub fn draw_base_line(f: &mut Frame, page_box: Rect, screen: Rect, theme: &Theme) {
+    if page_box.height == 0 {
+        return;
+    }
+    let y = page_box.bottom() - 1;
+    for (from, to) in [(screen.x, page_box.x), (page_box.right(), screen.right())] {
+        if to > from {
+            let line = "─".repeat(usize::from(to - from));
+            let row = Rect::new(from, y, to - from, 1);
+            f.render_widget(Paragraph::new(Span::styled(line, theme.border())), row);
+        }
+    }
+}
+
+/// Draws the header: the wordmark, then host, OS and (`uptime`) the uptime on the right. Its second row is the page
+/// box's top border ([`split`]). Returns the area reserved for the OSC 66 wordmark when `sized` is true.
+pub fn draw_header(
+    f: &mut Frame,
+    area: Rect,
+    frame: Option<&EngineFrame>,
+    sized: bool,
+    uptime: bool,
+    theme: &Theme,
+) -> Option<Rect> {
     if area.height == 0 {
         return None;
     }
@@ -194,13 +225,23 @@ pub fn draw_header(f: &mut Frame, area: Rect, frame: Option<&EngineFrame>, sized
         })
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| loadout_render::format::MISSING.into());
-    let info = Line::from(vec![
+    let mut info = vec![
         Span::styled("HOST ", theme.label()),
         Span::styled(host, theme.value()),
         Span::styled("   OS ", theme.label()),
         Span::styled(os, theme.value()),
-        Span::raw(" "),
-    ]);
+    ];
+    if uptime {
+        let up = frame
+            .and_then(|f| f.derived.uptime_s.shown())
+            .map_or_else(|| loadout_render::format::MISSING.into(), format_uptime);
+        info.extend([
+            Span::styled("   UPTIME ", theme.label()),
+            Span::styled(up, theme.highlight()),
+        ]);
+    }
+    info.push(Span::raw(" "));
+    let info = Line::from(info);
     let right = Rect {
         x: area.x + mark_w + 2,
         width: area.width.saturating_sub(mark_w + 2),
@@ -208,16 +249,6 @@ pub fn draw_header(f: &mut Frame, area: Rect, frame: Option<&EngineFrame>, sized
         ..area
     };
     f.render_widget(Paragraph::new(info).alignment(Alignment::Right), right);
-    if area.height > 1 {
-        let rule = Rect {
-            x: right.x,
-            y: area.y + 1,
-            width: right.width,
-            height: 1,
-        };
-        let line = "─".repeat(usize::from(rule.width));
-        f.render_widget(Paragraph::new(Span::styled(line, theme.border())), rule);
-    }
     reserved
 }
 
@@ -279,6 +310,8 @@ pub fn status_spans<'a>(info: &StatusInfo, gauges: &mut Gauges, theme: &Theme) -
     if info.paused {
         v.extend([sep(), Span::styled("❚❚ PAUSED", theme.warning())]);
     }
+    // the last field closed off from the empty rest of the bar
+    v.push(Span::styled(" │", theme.border()));
     v
 }
 
@@ -308,21 +341,29 @@ mod tests {
     #[test]
     fn layout_split() {
         let s = Rect::new(0, 0, 100, 30);
-        let a = split(s, Some(18), true);
+        let a = split(s, Some(18), true, 0);
         assert_eq!(a.header, Rect::new(0, 0, 100, 2));
         assert_eq!(a.sidebar, Rect::new(0, 2, 18, 27));
-        assert_eq!(a.body, Rect::new(18, 2, 82, 27));
+        // the page box: left border on the sidebar's last column, top border on the header's second row, and the
+        // last column left for its bottom border to run out to
+        assert_eq!(a.body, Rect::new(17, 1, 82, 28));
         assert_eq!(a.status, Rect::new(0, 29, 100, 1));
-        let b = split(s, None, false);
+        let b = split(s, None, false, 0);
         assert_eq!(b.sidebar.width, 0);
-        assert_eq!(b.body, Rect::new(0, 2, 100, 28));
+        assert_eq!(b.body, Rect::new(0, 1, 99, 29));
         assert_eq!(b.status.height, 0);
+        // a sized wordmark takes the header's second row: a box that would reach under it starts a row lower
+        let mark = wordmark_end(true);
+        assert_eq!(mark, 15);
+        assert_eq!(split(s, Some(18), true, mark).body, Rect::new(17, 1, 82, 28));
+        assert_eq!(split(s, Some(10), true, mark).body, Rect::new(9, 2, 90, 27));
+        assert_eq!(split(s, None, true, mark).body, Rect::new(0, 2, 99, 27));
         // clamp and narrow screens
-        assert_eq!(split(s, Some(200), true).sidebar.width, SIDEBAR_MAX);
-        assert_eq!(split(s, Some(1), true).sidebar.width, SIDEBAR_MIN);
-        assert_eq!(split(Rect::new(0, 0, 25, 10), Some(18), true).sidebar.width, 0);
-        assert_eq!(split(Rect::new(0, 0, 35, 10), Some(18), true).sidebar.width, 15);
-        let tiny = split(Rect::new(0, 0, 10, 2), Some(18), true);
+        assert_eq!(split(s, Some(200), true, 0).sidebar.width, SIDEBAR_MAX);
+        assert_eq!(split(s, Some(1), true, 0).sidebar.width, SIDEBAR_MIN);
+        assert_eq!(split(Rect::new(0, 0, 25, 10), Some(18), true, 0).sidebar.width, 0);
+        assert_eq!(split(Rect::new(0, 0, 35, 10), Some(18), true, 0).sidebar.width, 15);
+        let tiny = split(Rect::new(0, 0, 10, 2), Some(18), true, 0);
         assert_eq!(tiny.body.height, 0);
         assert_eq!(tiny.status.height, 0);
     }

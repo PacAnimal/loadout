@@ -627,21 +627,7 @@ impl Page for Summary {
 
     fn draw(&mut self, f: &mut Frame, area: Rect, ctx: &mut Ctx) {
         let t = ctx.theme;
-        let mut block = t.block(self.title());
-        if ctx.settings.uptime_visible {
-            let up = ctx
-                .frame
-                .and_then(|fr| fr.derived.uptime_s.shown())
-                .map_or_else(|| format::MISSING.to_string(), uptime_text);
-            block = block.title_top(
-                Line::from(vec![
-                    Span::styled(" UPTIME ", t.label()),
-                    Span::styled(up, t.highlight()),
-                    Span::styled(" ", t.label()),
-                ])
-                .right_aligned(),
-            );
-        }
+        let block = t.block(self.title());
         let inner = block.inner(area);
         f.render_widget(block, area);
         self.cards.clear();
@@ -781,11 +767,6 @@ fn clock_pct(fr: &EngineFrame) -> Option<f64> {
     let max = c.per_cpu_max_hz.iter().filter_map(|h| h.shown()).max()?;
     let min = c.policy_min_clock_hz.shown().unwrap_or(0);
     (max > min).then(|| (cur.saturating_sub(min) as f64 / (max - min) as f64 * 100.0).clamp(0.0, 100.0))
-}
-
-/// `d:hh:mm:ss`.
-pub fn uptime_text(s: u64) -> String {
-    format!("{}:{:02}:{:02}:{:02}", s / 86_400, s / 3600 % 24, s / 60 % 60, s % 60)
 }
 
 fn kv_line(label: &str, value: String, width: u16, t: &Theme) -> Line<'static> {
@@ -1503,8 +1484,6 @@ mod tests {
 
     #[test]
     fn helpers() {
-        assert_eq!(uptime_text(93_784), "1:02:03:04");
-        assert_eq!(uptime_text(59), "0:00:00:59");
         assert_eq!(peak_pct(Some(50.0), Some(25.0), 100.0), Some(50.0));
         assert_eq!(peak_pct(None, Some(500.0), 100.0), Some(100.0));
         assert_eq!(peak_pct(None, None, 100.0), None);

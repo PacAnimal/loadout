@@ -559,7 +559,7 @@ fn the_tab_strip_separators_join_the_page_border() {
     let mut app = crate::app::App::new(Settings::default(), Caps::default(), Some("performance"));
     app.settings.sidebar_visible = false;
     app.on_frame(w.frame.clone());
-    // narrow: the strip of tabs under the page's top border (row 2)
+    // narrow: the strip of tabs under the page's top border (the header's second row, 1)
     let mut t = Terminal::new(TestBackend::new(90, 30)).unwrap();
     let mut rows = Vec::new();
     t.draw(|f| {
@@ -570,10 +570,10 @@ fn the_tab_strip_separators_join_the_page_border() {
             .collect();
     })
     .unwrap();
-    let past_title = rows[2].iter().position(|c| c == "]").unwrap() + 1;
-    let seps: Vec<usize> = (past_title..89).filter(|&x| rows[3][x] == "│").collect();
-    assert!(!seps.is_empty(), "{:?}", rows[3].concat());
+    let past_title = rows[1].iter().position(|c| c == "]").unwrap() + 1;
+    let seps: Vec<usize> = (past_title..88).filter(|&x| rows[2][x] == "│").collect();
+    assert!(!seps.is_empty(), "{:?}", rows[2].concat());
     for x in seps {
-        assert_eq!(rows[2][x], "┬", "at {x}: {}", rows[2].concat());
+        assert_eq!(rows[1][x], "┬", "at {x}: {}", rows[1].concat());
     }
 }

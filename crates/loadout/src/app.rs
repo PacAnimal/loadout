@@ -641,9 +641,17 @@ impl App {
         let theme = self.theme.clone();
         f.render_widget(Block::new().style(theme.panel()), screen);
         let sidebar = self.settings.sidebar_visible.then(|| self.sidebar_width());
-        self.areas = chrome::split(screen, sidebar, self.settings.status_bar_visible);
+        let mark_end = chrome::wordmark_end(self.caps.text_sizing);
+        self.areas = chrome::split(screen, sidebar, self.settings.status_bar_visible, mark_end);
         let a = self.areas;
-        self.wordmark = chrome::draw_header(f, a.header, self.frame.as_ref(), self.caps.text_sizing, &theme);
+        self.wordmark = chrome::draw_header(
+            f,
+            a.header,
+            self.frame.as_ref(),
+            self.caps.text_sizing,
+            self.settings.uptime_visible,
+            &theme,
+        );
         let titles: Vec<&str> = self.pages.iter().map(|p| p.title()).collect();
         chrome::draw_sidebar(f, a.sidebar, &titles, self.current, &theme);
 
@@ -687,6 +695,7 @@ impl App {
             };
             self.pages[self.current].draw(f, body, &mut ctx);
         }
+        chrome::draw_base_line(f, body, screen, &theme);
         if show_filter && a.body.height > 1 {
             let row = Rect {
                 y: a.body.bottom() - 1,
@@ -948,23 +957,61 @@ mod tests {
     }
 
     #[test]
-    fn the_header_rule_joins_the_sidebar_edge() {
+    fn the_page_box_frames_the_menu_and_runs_out_to_both_edges() {
         let mut a = app();
-        let b = draw_buf(&mut a, 120, 30);
+        let (w, h) = (120, 30);
+        let b = draw_buf(&mut a, w, h);
+        let row = |b: &ratatui::buffer::Buffer, y: u16| (0..w).map(|x| sym(b, x, y)).collect::<String>();
         let edge = chrome::SIDEBAR_DEFAULT - 1;
-        assert_eq!(sym(&b, edge, 1), "┬");
-        assert_eq!(sym(&b, edge - 1, 1), "─");
-        assert_eq!(sym(&b, edge, 2), "│");
-        // dragged wider
-        a.settings.sidebar_width = Some(30);
-        let b = draw_buf(&mut a, 120, 30);
-        assert_eq!(sym(&b, 29, 1), "┬");
-        assert_eq!(sym(&b, edge, 1), "─");
-        // hidden: the rule runs on unbroken
+        // no rule under the header: the box's top border, title and all, is the header's second row
+        assert!(row(&b, 0).contains("UPTIME"), "{}", row(&b, 0));
+        assert_eq!(sym(&b, edge - 1, 1), " ");
+        assert_eq!(sym(&b, edge, 1), "╭");
+        assert!(row(&b, 1).contains("[ SUMMARY ]"), "{}", row(&b, 1));
+        assert_eq!(sym(&b, w - 2, 1), "╮");
+        // its left border is the menu's edge
+        assert!((2..h - 2).all(|y| sym(&b, edge, y) == "│"));
+        // its bottom border runs out to both screen edges over the status bar, an inverted T at each corner
+        let base = h - 2;
+        assert!(
+            (0..edge).all(|x| sym(&b, x, base) == "─" || sym(&b, x, base) == "┬"),
+            "{}",
+            row(&b, base)
+        );
+        assert_eq!(sym(&b, edge, base), "┴");
+        assert_eq!(sym(&b, w - 2, base), "┴");
+        assert_eq!(sym(&b, w - 1, base), "─");
+        assert_eq!(
+            sym(&b, w - 1, base - 1),
+            " ",
+            "only the base line reaches the last column"
+        );
+        // the last status field is closed off from the empty rest of the bar, joined to the line above
+        let status = row(&b, h - 1);
+        let last = status.trim_end();
+        assert!(last.ends_with('│'), "{status}");
+        let end = last.chars().count() as u16 - 1;
+        assert_eq!(sym(&b, end, base), "┬", "{}", row(&b, base));
+        // a status separator under the box's left border: a cross
+        let sep = (0..w).find(|&x| sym(&b, x, h - 1) == "│").expect("a status separator");
+        a.settings.sidebar_width = Some(sep + 1);
+        let b = draw_buf(&mut a, w, h);
+        assert_eq!(sym(&b, sep, base), "┼", "{}", row(&b, base));
+        // resized so a status separator lands under the box's right border: a cross there too
+        let seps: Vec<u16> = (0..w).filter(|&x| sym(&b, x, h - 1) == "│").collect();
+        let narrow = seps[seps.len() - 2] + 2;
+        let b = draw_buf(&mut a, narrow, h);
+        assert_eq!(
+            sym(&b, narrow - 2, base),
+            "┼",
+            "{}",
+            (0..narrow).map(|x| sym(&b, x, base)).collect::<String>()
+        );
+        // no menu: the box starts at the left edge, its corner as drawn
         a.settings.sidebar_visible = false;
-        let b = draw_buf(&mut a, 120, 30);
-        let rule: String = (16..120).map(|x| sym(&b, x, 1)).collect();
-        assert!(rule.chars().all(|c| c == '─'), "{rule}");
+        let b = draw_buf(&mut a, w, h);
+        assert_eq!(sym(&b, 0, 1), "╭");
+        assert!(matches!(sym(&b, 0, base), "╰" | "├"), "{}", row(&b, base));
     }
 
     #[test]
@@ -989,8 +1036,9 @@ mod tests {
                 assert_eq!(sym(&b, x, y), " ");
             }
         }
-        // the sidebar edge sits under the mark, where there is no rule: nothing to join
-        assert_eq!(sym(&b, chrome::SIDEBAR_MIN - 1, 2), "│");
+        // the box would reach under the mark on the header's second row: it starts a row lower
+        assert_eq!(sym(&b, chrome::SIDEBAR_MIN - 1, 2), "╭");
+        assert_eq!(sym(&b, chrome::SIDEBAR_MIN - 1, 3), "│");
     }
 
     #[test]
@@ -999,7 +1047,7 @@ mod tests {
         a.settings.sidebar_visible = false;
         // wide: the list / detail divider meets the top and bottom borders
         let b = draw_buf(&mut a, 140, 30);
-        let (top, bottom) = (2, 28);
+        let (top, bottom) = (1, 28);
         let div = (1..139)
             .find(|&x| sym(&b, x, top + 3) == "│" && sym(&b, x, top + 10) == "│")
             .expect("divider");
