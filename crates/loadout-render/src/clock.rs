@@ -90,6 +90,11 @@ impl GraphClock {
         self.target
     }
 
+    /// The monotonic time of the last tick, if any.
+    pub fn last_tick(&self) -> Option<u64> {
+        self.last_tick
+    }
+
     pub fn last_painted(&self) -> u64 {
         self.last_painted
     }

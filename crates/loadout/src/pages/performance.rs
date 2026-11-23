@@ -461,6 +461,7 @@ fn memory_range(ctx: &Ctx, cols: u16) -> RangeKind {
         ns_per_pixel: v.ns_per_pixel,
         multiplier: v.multiplier,
         smooth: v.smooth,
+        tail_ease_ns: v.tail_ease_ns,
     };
     let total = ctx.frame.and_then(|f| f.derived.memory.total.shown()).map(|b| b as f64);
     let r = memory_range_for(&pts, &geo, total, false);

@@ -168,6 +168,9 @@ pub struct GraphGeometry {
     pub multiplier: u32,
     /// `smoothGraphCurves`.
     pub smooth: bool,
+    /// Time over which the tangent at the newest point but one eases to its final value ([`tail_weight`]);
+    /// 0: at once, as a plain line draws it.
+    pub tail_ease_ns: u64,
 }
 
 impl GraphGeometry {
@@ -213,26 +216,91 @@ pub fn build_series_path(points: &VecDeque<Point>, range: AxisRange, geo: &Graph
     let mut run: Vec<(f64, f64)> = Vec::new();
     for p in points.range(start..) {
         if !p.is_drawable() {
-            flush_run(&mut run, geo.smooth, &mut out);
+            flush_run(&mut run, geo.smooth, 1.0, &mut out);
             continue;
         }
         let x = map.x_for(p.timestamp_ns, geo.shown_ns, live, geo.plot.x, geo.plot.w);
         let y = range.y_for(p.value, &geo.plot);
         run.push((x, y));
     }
-    flush_run(&mut run, geo.smooth, &mut out);
+    // only the run that ends at the newest point has a tail still settling
+    flush_run(
+        &mut run,
+        geo.smooth,
+        series_tail_weight(points, geo.shown_ns, geo.tail_ease_ns),
+        &mut out,
+    );
     out
 }
 
-fn flush_run(run: &mut Vec<(f64, f64)>, smooth: bool, out: &mut SeriesPath) {
+/// [`tail_weight`] of a series' newest two points at `shown_ns` (1 when they cannot both be drawn).
+pub fn series_tail_weight(points: &VecDeque<Point>, shown_ns: u64, ease_ns: u64) -> f64 {
+    let mut newest = points.iter().rev();
+    match (newest.next(), newest.next()) {
+        (Some(last), Some(prev)) if last.is_drawable() && prev.is_drawable() => {
+            tail_weight(prev.timestamp_ns, last.timestamp_ns, shown_ns, ease_ns)
+        }
+        _ => 1.0,
+    }
+}
+
+/// How far the tangent at the newest point but one (`prev_ns`) has eased from the newest-point rule
+/// (`m = d`
+/// reaches that point, so a new sample never reshapes the line in one frame, and is done `ease_ns` later,
+/// or by the newest point (`last_ns`) when that comes sooner: the clock is there when the next sample
+/// arrives, which makes this point final. A smoothstep, so the bend starts and ends at rest.
+/// `ease_ns` 0: at once (the plain curve).
+pub fn tail_weight(prev_ns: u64, last_ns: u64, shown_ns: u64, ease_ns: u64) -> f64 {
+    let span = ease_ns.min(last_ns.saturating_sub(prev_ns));
+    if span == 0 {
+        return 1.0;
+    }
+    let t = (shown_ns.saturating_sub(prev_ns) as f64 / span as f64).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// How many steps of [`tail_weight`] are worth redrawing a graph for: two per device pixel the settling bend
+/// moves (its control points move by `|joint − incoming slope| · dx / 3`), 1–32; 1 for a bend too small to
+/// see, so a flat or gentle line is only warped. `px_per_ns` maps time to device px near the right edge,
+/// `plot_h` is the plot height in device px.
+pub fn tail_steps(points: &VecDeque<Point>, range: AxisRange, plot_h: f64, px_per_ns: f64) -> u32 {
+    let mut newest = points.iter().rev().filter(|p| p.is_drawable());
+    let (Some(c), Some(b), Some(a)) = (newest.next(), newest.next(), newest.next()) else {
+        return 1;
+    };
+    let plot = PlotRect::new(0.0, 0.0, 1.0, plot_h);
+    let xy = |p: &Point| (p.timestamp_ns as f64 * px_per_ns, range.y_for(p.value, &plot));
+    let (a, b, c) = (xy(a), xy(b), xy(c));
+    let slope = |p: (f64, f64), q: (f64, f64)| {
+        if q.0 - p.0 > 1e-9 {
+            (q.1 - p.1) / (q.0 - p.0)
+        } else {
+            0.0
+        }
+    };
+    let (dm, dn) = (slope(a, b), slope(b, c));
+    let shift = (harmonic(dm, dn) - dm).abs() * (b.0 - a.0).max(c.0 - b.0) / 3.0;
+    if shift.is_finite() {
+        (shift * 2.0).ceil().clamp(1.0, 32.0) as u32
+    } else {
+        1
+    }
+}
+
+fn flush_run(run: &mut Vec<(f64, f64)>, smooth: bool, tail: f64, out: &mut SeriesPath) {
     if run.is_empty() {
         return;
     }
+    // the newest two samples in one pixel column: decimation may not keep the one that settles
+    let tail = match run[..] {
+        [.., a, b] if a.0.floor() != b.0.floor() => tail,
+        _ => 1.0,
+    };
     let pts = decimate(run);
     run.clear();
     out.point_count += pts.len();
     out.last_point = pts.last().copied();
-    out.cmds.extend(run_to_cmds(&pts, smooth));
+    out.cmds.extend(run_to_cmds(&pts, smooth, tail));
 }
 
 /// Per-pixel-column decimation to first, min y, max y, last in original order, duplicates removed.
@@ -276,7 +344,9 @@ pub fn decimate(points: &[(f64, f64)]) -> Vec<(f64, f64)> {
 }
 
 /// One run → subpath; straight lines or monotone cubic Béziers.
-pub fn run_to_cmds(pts: &[(f64, f64)], smooth: bool) -> Vec<PathCmd> {
+/// `tail` ([`tail_weight`]) eases the tangent at the last point but one from the newest-point rule to its
+/// final value; 1 is the plain curve.
+pub fn run_to_cmds(pts: &[(f64, f64)], smooth: bool, tail: f64) -> Vec<PathCmd> {
     let mut cmds = Vec::with_capacity(pts.len());
     let Some(&(x0, y0)) = pts.first() else {
         return cmds;
@@ -286,6 +356,16 @@ pub fn run_to_cmds(pts: &[(f64, f64)], smooth: bool) -> Vec<PathCmd> {
         let dx = b.0 - a.0;
         if dx.abs() <= 1e-12 { 0.0 } else { (b.1 - a.1) / dx }
     };
+    // the tangent at the last point but one eases from its incoming slope to the plain curve's: one value for both
+    // of its segments, so the line stays smooth through it. While it settles the newest segment starts on it
+    // unclamped, overshooting a little where the line turns (a clamp there would leave a corner), and the
+    // segment before keeps its shape. At `tail` 1 both are the plain curve's.
+    let settling = pts.len().saturating_sub(2);
+    let joint = (settling >= 1).then(|| {
+        let dm = slope(pts[settling - 1], pts[settling]);
+        dm + tail * (harmonic(dm, slope(pts[settling], pts[settling + 1])) - dm)
+    });
+    let easing = tail < 1.0 && joint.is_some();
     for i in 1..pts.len() {
         let p1 = pts[i - 1];
         let p2 = pts[i];
@@ -297,23 +377,36 @@ pub fn run_to_cmds(pts: &[(f64, f64)], smooth: bool) -> Vec<PathCmd> {
         let d = slope(p1, p2);
         let (mut m1, mut m2) = (d, d);
         if i >= 2 {
-            let dm = slope(pts[i - 2], p1);
-            m1 = harmonic(dm, d);
+            m1 = match joint {
+                Some(j) if i - 1 == settling => j,
+                _ => harmonic(slope(pts[i - 2], p1), d),
+            };
         }
         if i + 1 < pts.len() {
-            let dp = slope(p2, pts[i + 1]);
-            m2 = harmonic(d, dp);
+            m2 = match joint {
+                Some(j) if i == settling => j,
+                _ => harmonic(d, slope(p2, pts[i + 1])),
+            };
         }
+        let free_start = easing && i - 1 == settling;
         if d.abs() <= 1e-4 {
-            m1 = 0.0;
+            m1 = if free_start { m1 } else { 0.0 };
             m2 = 0.0;
         } else {
-            m1 = clamp_tangent(m1, d);
+            m1 = if free_start { m1 } else { clamp_tangent(m1, d) };
             m2 = clamp_tangent(m2, d);
         }
         let (ylo, yhi) = (p1.1.min(p2.1), p1.1.max(p2.1));
         let clamp_y = |y: f64| if y.is_finite() { y.clamp(ylo, yhi) } else { p1.1 };
-        let c1 = (p1.0 + dx / 3.0, clamp_y(p1.1 + m1 * dx / 3.0));
+        let c1y = p1.1 + m1 * dx / 3.0;
+        let c1 = (
+            p1.0 + dx / 3.0,
+            if free_start && c1y.is_finite() {
+                c1y
+            } else {
+                clamp_y(c1y)
+            },
+        );
         let c2 = (p2.0 - dx / 3.0, clamp_y(p2.1 - m2 * dx / 3.0));
         cmds.push(PathCmd::CubicTo { c1, c2, to: p2 });
     }
@@ -346,6 +439,7 @@ mod tests {
             ns_per_pixel: NPP,
             multiplier: 4,
             smooth,
+            tail_ease_ns: 0,
         }
     }
 
@@ -460,7 +554,7 @@ mod tests {
             (40.0, 44.0),
             (50.0, 0.0),
         ];
-        let cmds = run_to_cmds(&p, true);
+        let cmds = run_to_cmds(&p, true, 1.0);
         for (i, c) in cmds.iter().enumerate().skip(1) {
             let PathCmd::CubicTo { c1, c2, to } = *c else { panic!() };
             let from = p[i - 1];
@@ -475,14 +569,14 @@ mod tests {
     fn tangents_zero_at_extrema_and_monotone() {
         // local max at index 1: tangents there are 0
         let p = [(0.0, 10.0), (10.0, 0.0), (20.0, 10.0)];
-        let cmds = run_to_cmds(&p, true);
+        let cmds = run_to_cmds(&p, true, 1.0);
         let PathCmd::CubicTo { c2, .. } = cmds[1] else { panic!() };
         assert_eq!(c2.1, 0.0);
         let PathCmd::CubicTo { c1, .. } = cmds[2] else { panic!() };
         assert_eq!(c1.1, 0.0);
         // monotone data: controls move in the direction of the segment
         let p = [(0.0, 0.0), (10.0, 5.0), (20.0, 30.0), (30.0, 31.0)];
-        let cmds = run_to_cmds(&p, true);
+        let cmds = run_to_cmds(&p, true, 1.0);
         for c in &cmds[1..] {
             let PathCmd::CubicTo { c1, c2, to } = *c else { panic!() };
             assert!(c1.1 <= c2.1 + 1e-9 && c2.1 <= to.1 + 1e-9);
@@ -495,7 +589,7 @@ mod tests {
     #[test]
     fn flat_segment_has_zero_tangents() {
         let p = [(0.0, 0.0), (10.0, 5.0), (20.0, 5.0), (30.0, 0.0)];
-        let PathCmd::CubicTo { c1, c2, .. } = run_to_cmds(&p, true)[2] else {
+        let PathCmd::CubicTo { c1, c2, .. } = run_to_cmds(&p, true, 1.0)[2] else {
             panic!()
         };
         assert_eq!((c1.1, c2.1), (5.0, 5.0));
@@ -504,7 +598,7 @@ mod tests {
     #[test]
     fn tiny_dx_is_straight() {
         let p = [(0.0, 0.0), (0.0005, 5.0)];
-        assert!(matches!(run_to_cmds(&p, true)[1], PathCmd::LineTo(..)));
+        assert!(matches!(run_to_cmds(&p, true, 1.0)[1], PathCmd::LineTo(..)));
     }
 
     #[test]
@@ -568,10 +662,99 @@ mod tests {
         let cmds = run_to_cmds(
             &[(0.0, 0.0), (10.0, f64::NAN), (20.0, 5.0), (30.0, f64::INFINITY)],
             true,
+            1.0,
         );
         assert_eq!(cmds.len(), 4);
         assert_eq!(clamp_tangent(1.0, f64::INFINITY), 0.0);
         assert_eq!(clamp_tangent(f64::NAN, 1.0), 0.0);
+    }
+
+    #[test]
+    fn the_tail_weight_eases_in_as_the_clock_passes_the_point() {
+        // a point at 100, the newest at 1100
+        assert_eq!(tail_weight(100, 1100, 50, 0), 1.0, "no ease: the plain curve at once");
+        assert_eq!(
+            tail_weight(100, 1100, 50, 400),
+            0.0,
+            "the clock has not reached the point"
+        );
+        assert_eq!(tail_weight(100, 1100, 100, 400), 0.0);
+        assert_eq!(tail_weight(100, 1100, 300, 400), 0.5);
+        assert!(tail_weight(100, 1100, 120, 400) < 0.05, "a smoothstep starts at rest");
+        assert_eq!(tail_weight(100, 1100, 500, 400), 1.0);
+        assert_eq!(tail_weight(100, 1100, 9_000, 400), 1.0);
+        // samples closer than the ease: done by the time the clock reaches the newest point
+        assert_eq!(tail_weight(100, 300, 200, 400), 0.5);
+        assert_eq!(tail_weight(100, 300, 300, 400), 1.0);
+        assert_eq!(tail_weight(100, 100, 100, 400), 1.0, "no gap: nothing to ease");
+    }
+
+    #[test]
+    fn a_new_point_leaves_the_line_before_it_as_it_was() {
+        let old = [(0.0, 40.0), (10.0, 20.0), (20.0, 30.0), (30.0, 10.0)];
+        let mut new = old.to_vec();
+        new.push((40.0, 35.0));
+        let before = run_to_cmds(&old, true, 1.0);
+        // weight 0: every segment up to the old newest point is drawn exactly as it was
+        assert_eq!(run_to_cmds(&new, true, 0.0)[..before.len()], before[..]);
+        // weight 1: the plain curve, which reshapes the bend at the old newest point
+        assert_ne!(run_to_cmds(&new, true, 1.0)[..before.len()], before[..]);
+        // in between, the bend moves part of the way: its control y lies between the two
+        let c2y = |w: f64| match run_to_cmds(&new, true, w)[3] {
+            PathCmd::CubicTo { c2, .. } => c2.1,
+            _ => f64::NAN,
+        };
+        let (a, b, mid) = (c2y(0.0), c2y(1.0), c2y(0.5));
+        assert!(
+            (a.min(b)..=a.max(b)).contains(&mid) && mid != a && mid != b,
+            "{a} {mid} {b}"
+        );
+    }
+
+    // slopes of the line into and out of `pts[k]`, from the control points of the two segments there
+    fn join_slopes(cmds: &[PathCmd], pts: &[(f64, f64)], k: usize) -> (f64, f64) {
+        let (PathCmd::CubicTo { c2, .. }, PathCmd::CubicTo { c1, .. }) = (cmds[k], cmds[k + 1]) else {
+            panic!("curves on both sides of point {k}");
+        };
+        let p = pts[k];
+        ((p.1 - c2.1) / (p.0 - c2.0), (c1.1 - p.1) / (c1.0 - p.0))
+    }
+
+    #[test]
+    fn a_settling_bend_stays_smooth_where_the_line_turns() {
+        // up, then the newest sample turns down; and a steep rise into a much gentler one (past the 3·|d| cap)
+        for new in [
+            [(0.0, 40.0), (10.0, 30.0), (20.0, 10.0), (30.0, 35.0)],
+            [(0.0, 40.0), (10.0, 30.0), (20.0, 2.0), (30.0, 1.5)],
+        ] {
+            for w in [0.0, 0.1, 0.3, 0.6, 0.9] {
+                let (into, out) = join_slopes(&run_to_cmds(&new, true, w), &new, 2);
+                assert!(
+                    (into - out).abs() < 1e-9,
+                    "w={w}: a corner at the settling point: {into} vs {out}"
+                );
+            }
+            // settled: the plain curve, as before
+            let spec: Vec<PathCmd> = run_to_cmds(&new, true, 1.0);
+            assert!(matches!(spec[3], PathCmd::CubicTo { .. }));
+        }
+    }
+
+    #[test]
+    fn a_settling_bend_redraws_by_how_far_it_moves() {
+        let line = |vals: &[f64]| -> VecDeque<Point> {
+            vals.iter()
+                .enumerate()
+                .map(|(i, &v)| Point::value(i as u64 * 1000, v))
+                .collect()
+        };
+        // 1000 ns per sample at 0.016 px/ns: 16 px apart, on a 100 px plot
+        let steps = |vals: &[f64]| tail_steps(&line(vals), AxisRange::PERCENT, 100.0, 0.016);
+        assert_eq!(steps(&[50.0, 50.0, 50.0]), 1, "a flat line has no bend to move");
+        assert_eq!(steps(&[50.0, 50.2, 50.4]), 1, "a straight line neither");
+        assert!(steps(&[20.0, 60.0, 30.0]) > 8, "a turn moves its bend by pixels");
+        assert!(steps(&[0.0, 100.0, 0.0]) <= 32);
+        assert_eq!(steps(&[50.0]), 1);
     }
 
     #[test]

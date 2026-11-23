@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use loadout_core::History;
 use loadout_core::history::Point;
 use loadout_kitty::graphics::{self, Delete, Format, ImageManager, Medium, Place};
-use loadout_render::path::throughput_range;
+use loadout_render::path::{series_tail_weight, tail_steps, throughput_range};
 use loadout_render::{AxisRange, GraphSpec, MeterSpec, Orientation, RgbaImage, SeriesSpec, TimeMap};
 use loadout_render::{render_graph, render_meter, timex};
 use ratatui::Frame;
@@ -37,6 +37,8 @@ pub struct GraphView {
     /// history multiplier m
     pub multiplier: u32,
     pub smooth: bool,
+    /// time over which a new sample's bend settles (loadout_render::path::tail_weight); 0: at once
+    pub tail_ease_ns: u64,
     pub bloom: f32,
     /// secondary series drawn filled down to the floor, in the ramp's deeper colour
     pub filled_secondary: bool,
@@ -50,6 +52,7 @@ impl Default for GraphView {
             ns_per_pixel: 500_000_000 / 16,
             multiplier: 4,
             smooth: true,
+            tail_ease_ns: 0,
             bloom: 0.6,
             filled_secondary: false,
             color_keyed: false,
@@ -132,6 +135,15 @@ impl ImageSlot {
                     s.filled.hash(&mut h);
                     hash_f64(&mut h, s.range.min);
                     hash_f64(&mut h, s.range.max);
+                    // a settling bend redraws while it moves, as often as it moves by half a pixel
+                    if v.tail_ease_ns > 0 && v.smooth {
+                        let tail = series_tail_weight(&s.points, v.shown_ns, v.tail_ease_ns);
+                        let px_per_ns = f64::from(scale) / v.ns_per_pixel.max(1) as f64;
+                        let steps = tail_steps(&s.points, s.range, f64::from(px.1), px_per_ns);
+                        if steps > 1 {
+                            ((tail * f64::from(steps)).round() as u32).hash(&mut h);
+                        }
+                    }
                     match s.points.back() {
                         Some(p) => {
                             (p.timestamp_ns, p.has_value, p.brk).hash(&mut h);
@@ -1479,6 +1491,7 @@ fn graph_spec<'a>(g: &'a GraphData, theme: &Theme, overscan: f64) -> GraphSpec<'
     let mut spec = GraphSpec::new(g.view.shown_ns, g.view.ns_per_pixel);
     spec.multiplier = g.view.multiplier;
     spec.smooth = g.view.smooth;
+    spec.tail_ease_ns = g.view.tail_ease_ns;
     spec.bloom = g.view.bloom;
     spec.overscan = overscan as f32;
     spec.series = g
@@ -2397,6 +2410,34 @@ mod tests {
     // clock: 1 ms per device-independent px, a sample every P px (graphPixelsPerUpdate)
     const NPP: u64 = 1_000_000;
     const P: u64 = 16;
+
+    #[test]
+    fn a_settling_bend_redraws_only_while_it_moves() {
+        let (prev, newest) = (1000 * P * NPP, 1001 * P * NPP);
+        // `period` samples per wave: 3 turns at the newest samples (50, 76, 24), 1200 is all but straight
+        let fp = |period: f64, shown: u64, ease: u64| {
+            let mut g = wave_period(period, shown, newest, 4);
+            g.view.tail_ease_ns = ease;
+            let slot = ImageSlot {
+                key: "g".into(),
+                area: Rect::new(0, 0, 40, 6),
+                render: Render::Graph(g),
+            };
+            slot.fingerprint((320, 96), 1.0)
+        };
+        // off (the terminal): the clock alone never redraws a graph
+        assert_eq!(fp(3.0, prev, 0), fp(3.0, prev + P * NPP / 2, 0));
+        // on: nothing moves before the clock reaches the turn, it redraws while the bend settles, and once
+        // settled the graph is only warped again
+        let ease = P * NPP;
+        assert_eq!(fp(3.0, prev - NPP, ease), fp(3.0, prev, ease));
+        assert_ne!(fp(3.0, prev, ease), fp(3.0, prev + ease / 2, ease));
+        assert_ne!(fp(3.0, prev + ease / 2, ease), fp(3.0, newest, ease));
+        assert_eq!(fp(3.0, newest, ease), fp(3.0, newest + 5 * NPP, ease));
+        // a line with no visible bend to settle is never redrawn for it
+        assert_eq!(fp(1200.0, prev, ease), fp(1200.0, prev + ease / 2, ease));
+        assert_eq!(fp(1200.0, prev, ease), fp(1200.0, newest, ease));
+    }
 
     fn wave(shown: u64, newest: u64, m: u32) -> GraphData {
         wave_period(1200.0, shown, newest, m)

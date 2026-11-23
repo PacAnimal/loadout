@@ -123,6 +123,8 @@ pub struct GraphSpec<'a> {
     /// History multiplier m (4 = uncompressed); clamped to 4–63.
     pub multiplier: u32,
     pub smooth: bool,
+    /// [`crate::path::GraphGeometry::tail_ease_ns`]
+    pub tail_ease_ns: u64,
     /// Bloom multiplier b.
     pub bloom: f32,
     pub show_grid: bool,
@@ -145,6 +147,7 @@ impl<'a> GraphSpec<'a> {
             ns_per_pixel,
             multiplier: 4,
             smooth: true,
+            tail_ease_ns: 0,
             bloom: 0.6,
             show_grid: true,
             show_frame: true,
@@ -225,6 +228,7 @@ impl<'a> GraphSpec<'a> {
             ns_per_pixel: self.ns_per_pixel,
             multiplier: self.multiplier.clamp(4, 63),
             smooth: self.smooth,
+            tail_ease_ns: self.tail_ease_ns,
         }
     }
 }

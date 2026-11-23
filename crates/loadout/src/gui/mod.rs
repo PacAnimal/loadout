@@ -410,7 +410,7 @@ struct Running {
     /// the display's refresh interval ([`Running::measure_refresh`])
     refresh: Duration,
     /// when the graph clock last ticked at a vsync-paced frame
-    last_graph_frame: Option<Instant>,
+    last_graph_frame: Option<GraphFrame>,
     last_present: Option<Instant>,
     /// minimised as of the last window event ([`Running::track_window`]); asking per frame costs an X11
     /// round trip
@@ -436,6 +436,10 @@ fn exposes(event: &WindowEvent) -> bool {
 fn redraw_due(animating: bool, last_draw: Option<Instant>, now: Instant) -> bool {
     animating && last_draw.is_none_or(|t| now.saturating_duration_since(t) >= ANIMATION_FRAME)
 }
+
+/// How long a new sample's bend takes to settle in the GUI (loadout_render::path::tail_weight): the
+/// graph is redrawn for it meanwhile, which the terminal, where each redraw is an upload, does not do.
+const TAIL_EASE: Duration = Duration::from_millis(400);
 
 /// Refresh interval assumed when the monitor does not report one.
 const DEFAULT_REFRESH: Duration = Duration::from_micros(16_667);
@@ -472,11 +476,52 @@ fn paced_redraw_at(paced: bool, last_present: Option<Instant>, refresh: Duration
     last_present.filter(|_| paced).map(|t| t + refresh / 2)
 }
 
-/// The vsync nearest `now` on the grid of whole `refresh` intervals from `last`: a frame's start jitters
-/// by a few ms, its vsync does not.
-fn vsync_grid(last: Instant, now: Instant, refresh: Duration) -> Instant {
-    let since = now.saturating_duration_since(last).as_secs_f64();
-    last + refresh.mul_f64((since / refresh.as_secs_f64()).round())
+/// When the frame drawn `now` reaches the screen: a paced present returns at a vsync, so the frame after
+/// it shows one refresh later, whenever in between its redraw starts; `now` when no present is that recent.
+fn shown_at(last_present: Option<Instant>, now: Instant, refresh: Duration) -> Instant {
+    match last_present {
+        Some(t) if now.saturating_duration_since(t) < refresh * 2 => t + refresh,
+        _ => now,
+    }
+}
+
+/// A graph frame: when it showed and the engine time the clock was ticked to.
+#[derive(Clone, Copy, Debug)]
+struct GraphFrame {
+    at: Instant,
+    ns: u64,
+}
+
+/// The engine time to tick the graph clock to for a frame that shows at `shows` (engine time `real`), or
+/// `None` when that vsync is not the clock's next frame ([`graph_frame_due`]). Frames are counted in
+/// whole refreshes since the last one, measured from when it actually showed, so a display whose true
+/// rate differs from its reported one never drifts the count; the clock advances by exactly those
+/// refreshes and is put back on `real` once it strays by more than one. Never before the clock's last tick
+/// (`ticked`, which a timer may have moved on since), as its time is monotonic.
+fn next_graph_frame(
+    last: Option<GraphFrame>,
+    shows: Instant,
+    real: u64,
+    ticked: Option<u64>,
+    interval: Duration,
+    refresh: Duration,
+) -> Option<u64> {
+    let floor = ticked.unwrap_or(0);
+    let Some(last) = last else {
+        return Some(real.max(floor));
+    };
+    let frames = (shows.saturating_duration_since(last.at).as_secs_f64() / refresh.as_secs_f64()).round();
+    let since = refresh.mul_f64(frames);
+    if !graph_frame_due(since, interval, refresh) {
+        return None;
+    }
+    let ns = last.ns + since.as_nanos() as u64;
+    let ns = if ns.abs_diff(real) > refresh.as_nanos() as u64 {
+        real
+    } else {
+        ns
+    };
+    Some(ns.max(floor))
 }
 
 /// Whether a redraw may skip presenting: the app asked for it (`asked`), nothing visible changed, no
@@ -663,8 +708,8 @@ impl Running {
         Ok(())
     }
 
-    /// Ticks the graph clock when this vsync is its next frame ([`graph_frame_due`]), at the frame's
-    /// time on the vsync grid ([`vsync_grid`]), so every step covers whole refreshes.
+    /// Ticks the graph clock when the vsync this frame shows at ([`shown_at`]) is its next frame, by whole
+    /// refreshes ([`next_graph_frame`]).
     fn tick_at_vsync(&mut self) {
         let now = Instant::now();
         let interval = self
@@ -672,21 +717,23 @@ impl Running {
             .clock
             .tick_interval_ms()
             .map_or(ANIMATION_FRAME, |ms| Duration::from_secs_f64(ms / 1000.0));
-        let frame = self.last_graph_frame.map_or(now, |t| vsync_grid(t, now, self.refresh));
-        if self
-            .last_graph_frame
-            .is_none_or(|t| graph_frame_due(frame.saturating_duration_since(t), interval, self.refresh))
-        {
-            self.last_graph_frame = Some(frame);
+        let shows = shown_at(self.last_present, now, self.refresh);
+        // engine time of the instant the frame shows
+        let real = {
             let ns = self.session.now_ns();
-            let ns = match frame.checked_duration_since(now) {
+            match shows.checked_duration_since(now) {
                 Some(ahead) => ns + ahead.as_nanos() as u64,
-                None => ns.saturating_sub(now.duration_since(frame).as_nanos() as u64),
-            };
-            // graphs follow the clock between pixels (`gfx::Motion::Exact`): any advance redraws
-            let shown = self.app.clock.shown();
-            self.dirty |= self.session.tick_at_frame(&mut self.app, ns) || self.app.clock.shown() != shown;
-        }
+                None => ns.saturating_sub(now.duration_since(shows).as_nanos() as u64),
+            }
+        };
+        let ticked = self.app.clock.last_tick();
+        let Some(ns) = next_graph_frame(self.last_graph_frame, shows, real, ticked, interval, self.refresh) else {
+            return;
+        };
+        self.last_graph_frame = Some(GraphFrame { at: shows, ns });
+        // graphs follow the clock between pixels (`gfx::Motion::Exact`): any advance redraws
+        let shown = self.app.clock.shown();
+        self.dirty |= self.session.tick_at_frame(&mut self.app, ns) || self.app.clock.shown() != shown;
     }
 
     fn redraw(&mut self, event_loop: &ActiveEventLoop, dump: Option<&Path>, shot: Option<&Path>) -> io::Result<()> {
@@ -849,6 +896,7 @@ impl Gui {
         let bg = crate::theme::Theme::new(loaded.settings.tint()).bg_rgb();
         let caps = screen::caps(&screen.metrics, px, bg);
         let mut app = App::new(loaded.settings, caps, self.page.as_deref());
+        app.tail_ease_ns = TAIL_EASE.as_nanos() as u64;
         app.settings_path = self.settings_path.take();
         app.notice = loaded.errors.first().cloned();
         let proxy = Mutex::new(self.proxy.clone());
@@ -1228,18 +1276,77 @@ mod tests {
     }
 
     #[test]
-    fn vsync_grid_absorbs_frame_jitter() {
+    fn a_frame_shows_at_the_vsync_after_the_last_present() {
         let t0 = Instant::now();
         let refresh = Duration::from_micros(16_667);
         let us = Duration::from_micros;
-        // two refreshes later, give or take a few ms: exactly two refreshes
-        for jitter in [0i64, 3000, -3000, 7000, -7000] {
-            let now = t0 + us((33_334 + jitter) as u64);
-            assert_eq!(vsync_grid(t0, now, refresh), t0 + refresh * 2, "{jitter}");
+        // the redraw may start just after the present returned or late in the frame: the same vsync
+        for start in [100, 4_000, 9_000, 15_000] {
+            assert_eq!(shown_at(Some(t0), t0 + us(start), refresh), t0 + refresh, "{start}");
         }
-        // within half a refresh it snaps; the rounding is by whole refreshes, so it never drifts past that
-        assert_eq!(vsync_grid(t0, t0 + us(1000), refresh), t0);
-        assert_eq!(vsync_grid(t0, t0, refresh), t0);
+        // no present lately (the timer paced the last frames): now
+        let late = t0 + refresh * 3;
+        assert_eq!(shown_at(Some(t0), late, refresh), late);
+        assert_eq!(shown_at(None, t0, refresh), t0);
+        // two frames from redraws at either end of their frames still show two vsyncs apart
+        let first = shown_at(Some(t0), t0 + us(500), refresh);
+        let p2 = t0 + refresh * 2;
+        assert_eq!(shown_at(Some(p2), p2 + us(14_000), refresh) - first, refresh * 2);
+    }
+
+    #[test]
+    fn graph_frames_count_whole_refreshes_without_drifting() {
+        let t0 = Instant::now();
+        let ms = |v: u64| Duration::from_micros(v * 1000);
+        let refresh = Duration::from_micros(16_667);
+        let interval = ms(34);
+        let r_ns = refresh.as_nanos() as u64;
+        assert_eq!(
+            next_graph_frame(None, t0, 5_000, None, interval, refresh),
+            Some(5_000),
+            "the first frame: real time"
+        );
+        let last = GraphFrame { at: t0, ns: 5_000 };
+        // one refresh later is not the next frame of a 34 ms clock; two are, give or take a few ms
+        assert_eq!(
+            next_graph_frame(Some(last), t0 + refresh, 0, None, interval, refresh),
+            None
+        );
+        for jitter in [0i64, 4, -4, 7, -7] {
+            let shows = t0 + Duration::from_micros((33_334 + jitter * 1000) as u64);
+            let real = 5_000 + 2 * r_ns;
+            assert_eq!(
+                next_graph_frame(Some(last), shows, real, None, interval, refresh),
+                Some(5_000 + 2 * r_ns)
+            );
+        }
+        // a display slower than it reports (59.9 Hz against 60): a long run of frames, each counted from when the
+        // last one really showed, stays two refreshes apart; a grid of whole reported refreshes would slip a frame
+        let true_refresh = Duration::from_secs_f64(1.0 / 59.9);
+        let mut last = GraphFrame { at: t0, ns: 0 };
+        for i in 1..=2000u32 {
+            let shows = t0 + true_refresh * (2 * i);
+            let real = (true_refresh * (2 * i)).as_nanos() as u64;
+            let ns = next_graph_frame(Some(last), shows, real, None, interval, refresh);
+            assert!(ns.is_some(), "frame {i} two true refreshes on was not taken");
+            last = GraphFrame {
+                at: shows,
+                ns: ns.unwrap(),
+            };
+            assert!(
+                last.ns.abs_diff(real) <= r_ns,
+                "frame {i}: the clock strayed from real time"
+            );
+        }
+        // a timer tick since (the window hidden a moment): never before it, so no gap is counted twice
+        let last = GraphFrame { at: t0, ns: 5_000 };
+        let ticked = Some(5_000 + 3 * r_ns);
+        let shows = t0 + refresh * 2;
+        assert_eq!(
+            next_graph_frame(Some(last), shows, 5_000 + 2 * r_ns, ticked, interval, refresh),
+            ticked
+        );
+        assert_eq!(next_graph_frame(None, t0, 5_000, ticked, interval, refresh), ticked);
     }
 
     #[test]
