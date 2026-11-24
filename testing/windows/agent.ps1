@@ -1,6 +1,7 @@
 # Runs beside loadout.exe in the desktop user's session (started by run.cmd). gui-smoke.ps1 runs as SYSTEM in
 # session 0, where no window of this session is visible, so it asks for things by dropping request files here:
-#   capture.req  a real screen copy of loadout's window: window.png when this session is connected (Active),
+#   capture.req  a real screen copy of loadout's window: window.png (and backdrop.png, the same region with the
+#                window hidden) when this session is connected (Active),
 #                unlocked, and loadout's window is in front, else window.txt saying why it was skipped;
 #                answered with capture.ok, or capture.err when the window could not be shown in front
 #   close.req    close the window: answered with close.ok or close.err
@@ -110,6 +111,8 @@ public static class LoadoutWin {
 	[DllImport("user32.dll")] public static extern int GetClassName(IntPtr h, StringBuilder s, int n);
 
 	[DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int index);
+	[DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr h, int attr, ref int value, int size);
+	[DllImport("dwmapi.dll")] public static extern int DwmFlush();
 
 	// the visible top-level windows of process pid that no other window owns, that are not tool windows
 	// and have a client area: an app window, not a helper (winit's own "Winit Thread Event Target" is
@@ -276,6 +279,23 @@ function Capture {
 		if ((Get-Date) -ge $until) {
 			throw "no clean screen copy in $tries tries in 30 s (last: frames $prev, $shown, $now)"
 		}
+	}
+	# what shows through the translucent window: the same region with the window hidden, without DWM's hide
+	# animation, once DWM has composed the desktop without it (two composition passes)
+	$off = 1
+	[void][LoadoutWin]::DwmSetWindowAttribute($h, 3, [ref]$off, 4)  # DWMWA_TRANSITIONS_FORCEDISABLED
+	[void][LoadoutWin]::ShowWindow($h, 0)  # SW_HIDE
+	try {
+		[void][LoadoutWin]::DwmFlush(); [void][LoadoutWin]::DwmFlush()
+		$bmp = New-Object System.Drawing.Bitmap $cw, $ch
+		try {
+			$g = [System.Drawing.Graphics]::FromImage($bmp)
+			try { $g.CopyFromScreen($x0, $y0, 0, 0, $bmp.Size) } finally { $g.Dispose() }
+			$bmp.Save((Here 'backdrop.png'), [System.Drawing.Imaging.ImageFormat]::Png)
+		} finally { $bmp.Dispose() }
+	} finally {
+		[void][LoadoutWin]::ShowWindow($h, 5)  # SW_SHOW
+		[void][LoadoutWin]::SetForegroundWindow($h)
 	}
 	# where window.png sits in those frames
 	Answer 'window-clip.txt' "$($x0 - $pt.X) $($y0 - $pt.Y) $cw $ch"

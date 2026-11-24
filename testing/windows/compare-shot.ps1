@@ -1,10 +1,11 @@
 # Compares a screen copy of loadout's window (agent.ps1's window.png: the visible part of the client
 # area) with the same region of the frames loadout wrote itself (LOADOUT_GUI_SHOT), as SYSTEM.
-#   powershell.exe -File compare-shot.ps1 <window.png> <ref.png> <prev.png> <before.png> <after.png> <x> <y> <w> <h>
+#   powershell.exe -File compare-shot.ps1 <window.png> <ref.png> <prev.png> <before.png> <after.png> <x> <y> <w> <h> <backdrop.png>
 # ref: loadout's frame from at least 5 s before the screen copy (agent.ps1 takes it first);
 # prev / before / after: loadout's frames around the screen copy (agent.ps1 asks for all three; the copy
 # is taken while before's frame is the latest presented, so the desktop shows it or, lagging, prev's);
-# x, y, w, h: where window.png sits in them (agent.ps1's window-clip.txt).
+# x, y, w, h: where window.png sits in them (agent.ps1's window-clip.txt); backdrop: the same screen region
+# with the window hidden (agent.ps1), what a translucent window shows through.
 #
 # Live values (percentages, meters, process rows) change
 # from frame to frame and graphs scroll a pixel or so, so pixels are not compared one by one: all three
@@ -24,7 +25,13 @@
 # more than the tolerance, i.e. what changed in the last 5 s or more. At least max(40, 0.2 % of all
 # blocks) must be live, and at least 98 % of them must match the screen. Exit code 2 (not 1) when only
 # the live count is short: nothing changed lately, and the caller may capture again.
-param([string]$Window, [string]$Ref, [string]$Prev, [string]$Before, [string]$After, [int]$X, [int]$Y, [int]$W, [int]$H)
+#
+# The translucent part counts apart: blocks where loadout's frame has no opaque pixel and the three frames
+# agree. Each frame pixel composited (straight alpha, as DWM blends) over the backdrop gives the block mean the
+# screen must show; at least 98 % of those blocks must match. A surface under the window's content that is
+# not the desktop (a stale GDI surface) shows there.
+param([string]$Window, [string]$Ref, [string]$Prev, [string]$Before, [string]$After, [int]$X, [int]$Y, [int]$W, [int]$H,
+	[string]$Backdrop)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
 
@@ -83,6 +90,51 @@ public static class BlockCompare {
 			for (int x = 0; x < size; x++, m += 4) if (can[m] == 255) n++;
 		}
 		return n;
+	}
+
+	// mean B, G, R of the block at (bx, by) of frame can (offset by (ox, oy)) composited over back (at 0, 0)
+	static double[] Over(byte[] can, int stride, int ox, int oy, byte[] back, int bstride, int bx, int by, int size) {
+		double b = 0, g = 0, r = 0;
+		for (int y = by; y < by + size; y++) {
+			int i = (oy + y) * stride + 4 * (ox + bx);
+			int j = y * bstride + 4 * bx;
+			for (int x = 0; x < size; x++, i += 4, j += 4) {
+				int a = can[i + 3];
+				b += (can[i] * a + back[j] * (255 - a)) / 255.0;
+				g += (can[i + 1] * a + back[j + 1] * (255 - a)) / 255.0;
+				r += (can[i + 2] * a + back[j + 2] * (255 - a)) / 255.0;
+			}
+		}
+		int n = size * size;
+		return new double[] { b / n, g / n, r / n };
+	}
+
+	// mean B, G, R of the block at (bx, by) of the 32bpp image bytes/stride
+	static double[] Plain(byte[] bytes, int stride, int bx, int by, int size) {
+		long b = 0, g = 0, r = 0;
+		for (int y = by; y < by + size; y++) {
+			int i = y * stride + 4 * bx;
+			for (int x = 0; x < size; x++, i += 4) { b += bytes[i]; g += bytes[i + 1]; r += bytes[i + 2]; }
+		}
+		double n = size * size;
+		return new double[] { b / n, g / n, r / n };
+	}
+
+	// translucent blocks and those the screen shows as the frame over the backdrop: see compare-shot.ps1
+	public static int[] Translucent(byte[] win, int winStride, byte[] back, int backStride, byte[] pre, byte[] can,
+			byte[] aft, int stride, int x, int y, int w, int h, int size, double tol) {
+		int blocks = 0, matched = 0;
+		for (int by = 0; by + size <= h; by += size) {
+			for (int bx = 0; bx + size <= w; bx += size) {
+				if (Opaque(can, stride, x, y, bx, by, size) > 0) continue;
+				var c = Over(can, stride, x, y, back, backStride, bx, by, size);
+				if (!Near(c, Over(aft, stride, x, y, back, backStride, bx, by, size), tol) ||
+					!Near(c, Over(pre, stride, x, y, back, backStride, bx, by, size), tol)) continue;
+				blocks++;
+				if (Near(Plain(win, winStride, bx, by, size), c, tol)) matched++;
+			}
+		}
+		return new int[] { blocks, matched };
 	}
 
 	static bool Near(double[] p, double[] q, double tol) {
@@ -176,3 +228,14 @@ if ($live -lt $liveMin) {
 	exit 2
 }
 if ($livePct -lt 98) { throw "the screen does not show loadout's current frame (stale?): only $livePct % of live blocks match" }
+$back = Pixels $Backdrop
+if ($back.Width -ne $W -or $back.Height -ne $H) { throw "backdrop.png is $($back.Width)x$($back.Height), the clip says ${W}x${H}" }
+$t = [BlockCompare]::Translucent($win.Bytes, $win.Stride, $back.Bytes, $back.Stride, $pre.Bytes, $can.Bytes, $aft.Bytes,
+	$can.Stride, $X, $Y, $W, $H, $Block, $Tolerance)
+if ($t[0] -eq 0) {
+	Write-Output 'no translucent blocks: an opaque frame'
+	exit 0
+}
+$overPct = [math]::Round(100.0 * $t[1] / $t[0], 1)
+Write-Output ("{0} translucent blocks, {1} of them show the frame over the backdrop ({2} %)" -f $t[0], $t[1], $overPct)
+if ($overPct -lt 98) { throw "the translucent window does not show loadout's frame over the desktop: only $overPct % of translucent blocks match" }

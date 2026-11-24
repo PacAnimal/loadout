@@ -5,9 +5,10 @@
 # session token; no password needed). run.cmd starts loadout.exe with a scratch APPDATA and the
 # LOADOUT_GUI_DUMP / LOADOUT_GUI_SHOT seams, and agent.ps1 beside it captures and closes the window on
 # request, since only that session can see its windows.
-# Two runs: the default one (the GPU renderer), then one with LOADOUT_GUI_FAIL_GPU_AFTER, where the GPU device is
-# destroyed after a few frames and the same window must go on with the CPU painter (softbuffer).
-# Everything lands in test-output\win-gui\ (the second run's files in test-output\win-gui-fallback\).
+# Three runs: the default one (the GPU renderer), then one with LOADOUT_GUI_FAIL_GPU_AFTER, where the GPU device is
+# destroyed after a few frames and the same window must go on with the CPU painter (softbuffer), then one with
+# LOADOUT_GUI_RENDERER=cpu, which starts on the CPU painter (a window with a GDI surface, as without DX12).
+# Everything lands in test-output\win-gui\ (the others' files in test-output\win-gui-fallback\ and -cpu\).
 #   pwsh -File testing/windows/gui-smoke.ps1 <desktop user>
 param([string]$User)
 $ErrorActionPreference = 'Stop'
@@ -162,10 +163,10 @@ function Launch([string]$Command) {
     }
 }
 
-# one run of loadout.exe in the desktop session: gpu (the default renderer) or fallback (the GPU device
-# destroyed after 3 frames)
+# one run of loadout.exe in the desktop session: gpu (the default renderer), fallback (the GPU device destroyed
+# after 3 frames) or cpu (the CPU painter from the start)
 function Smoke([string]$Mode) {
-    $script:dir = if ($Mode -eq 'gpu') { $base } else { "$base-fallback" }
+    $script:dir = if ($Mode -eq 'gpu') { $base } else { "$base-$Mode" }
     $script:launched = $null
     if (Test-Path -LiteralPath $script:dir) {
         try {
@@ -185,7 +186,8 @@ function Smoke([string]$Mode) {
     # cmd.exe misparses some LF-only scripts, so run.cmd goes up with CRLF
     $cmd = (Get-Content -Raw -LiteralPath (Join-Path $root 'testing\windows\run.cmd')) -replace "`r?`n", "`r`n"
     [IO.File]::WriteAllText((Here 'run.cmd'), $cmd)
-    if ($Mode -ne 'gpu') { [IO.File]::WriteAllText((Here 'fail-gpu-after.txt'), "3`r`n") }
+    if ($Mode -eq 'fallback') { [IO.File]::WriteAllText((Here 'fail-gpu-after.txt'), "3`r`n") }
+    if ($Mode -eq 'cpu') { [IO.File]::WriteAllText((Here 'renderer.txt'), "cpu`r`n") }
     # the desktop user runs loadout and the agent here and must be able to write
     icacls $script:dir /grant "${User}:(OI)(CI)M" /grant 'SYSTEM:(OI)(CI)F' /T /Q | Out-Null
     if ($LASTEXITCODE -ne 0) { Fail "could not grant $User access to $script:dir" }
@@ -220,6 +222,10 @@ function Smoke([string]$Mode) {
             Fail "dump says 'transparent: $(if ($t) { $t[1] } else { '<none>' })', expected 'transparent: yes'"
         }
         Write-Output "   transparent: yes"
+    } elseif ($Mode -eq 'cpu') {
+        $r = Renderer
+        if ($r -ne 'cpu') { Fail "dump says 'renderer: $(if ($r) { $r } else { '<none>' })', expected 'renderer: cpu'" }
+        Write-Output "   renderer: cpu"
     } else {
         # the device was destroyed after 3 frames: the dump reports the CPU painter, and it keeps presenting
         WaitFor 30 "dump switching to 'renderer: cpu' after the GPU device was destroyed" {
@@ -265,7 +271,7 @@ function Smoke([string]$Mode) {
         if ($clip.Count -ne 4) { Fail 'agent.ps1 wrote no window-clip.txt' }
         $shots = 'window.png', 'canvas-ref.png', 'canvas-prev.png', 'canvas-before.png', 'canvas-after.png' |
             ForEach-Object { Here $_ }
-        $cmp = (Helper 'compare-shot.ps1' @shots @clip 2>&1 | Out-String).Trim()
+        $cmp = (Helper 'compare-shot.ps1' @shots @clip (Here 'backdrop.png') 2>&1 | Out-String).Trim()
         $crc = $LASTEXITCODE
         if ($crc -ne 2) { break }
         Write-Output "   capture ${attempt}: $cmp; capturing again"
@@ -293,7 +299,7 @@ function Smoke([string]$Mode) {
     if ($rc -ne '0') { Fail "loadout.exe exited $rc after a graceful close; stderr: $(Text 'stderr.txt')" }
     $err = (Text 'stderr.txt').TrimEnd("`n")
     $lines = @($err -split "`n")
-    if ($Mode -eq 'gpu') {
+    if ($Mode -ne 'fallback') {
         if ($err -ne 'loadout: gui display win32') { Fail "stderr is not exactly the display line: $err" }
         Write-Output '   closed gracefully, rc 0, stderr is the display line'
     } else {
@@ -310,9 +316,10 @@ try {
     # a leftover from an interrupted run would hold files open in either run's directory
     Get-ScheduledTask -TaskName 'loadout-gui-smoke-*' -ErrorAction SilentlyContinue |
         Unregister-ScheduledTask -Confirm:$false
-    foreach ($d in $base, "$base-fallback") { StopOurs $d | Out-Null }
+    foreach ($d in $base, "$base-fallback", "$base-cpu") { StopOurs $d | Out-Null }
     Smoke 'gpu'
     Smoke 'fallback'
+    Smoke 'cpu'
 } catch [SmokeFailure] {
     [Console]::Error.WriteLine("   gui smoke: $($_.Exception.Message)")
     exit 1

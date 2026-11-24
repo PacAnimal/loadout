@@ -320,7 +320,12 @@ fn window_attributes() -> WindowAttributes {
         .with_window_icon(window_icon());
     // win32 shows the window icon (ICON_SMALL) in the title bar only; the taskbar and Alt+Tab take ICON_BIG
     #[cfg(windows)]
-    let attrs = winit::platform::windows::WindowAttributesExtWindows::with_taskbar_icon(attrs, window_icon());
+    let attrs = {
+        use winit::platform::windows::WindowAttributesExtWindows;
+        // no GDI surface under the DirectComposition swapchain: winit's blur-behind shows it, at the window's
+        // first size, through the translucent frame ([`redirected`] for any other output)
+        attrs.with_taskbar_icon(window_icon()).with_no_redirection_bitmap(true)
+    };
     attrs
 }
 
@@ -384,10 +389,18 @@ impl WindowState {
     }
 }
 
+/// `attrs` for a window with a GDI surface (win32): only a DirectComposition swapchain shows without one,
+/// softbuffer and wgpu's other Windows backends present through it.
+fn redirected(attrs: WindowAttributes) -> WindowAttributes {
+    #[cfg(windows)]
+    let attrs = winit::platform::windows::WindowAttributesExtWindows::with_no_redirection_bitmap(attrs, false);
+    attrs
+}
+
 /// A window like the one `state` was taken from: same title, place, size (in device px, so the grid
 /// stays), maximised or fullscreen state, focus and pointer.
 fn replacement_attributes(state: &WindowState) -> WindowAttributes {
-    let attrs = window_attributes()
+    let attrs = redirected(window_attributes())
         .with_title(state.title.clone())
         .with_inner_size(state.inner)
         .with_maximized(state.maximized)
@@ -927,14 +940,35 @@ impl Gui {
             Some(p) => placement::apply(window_attributes(), p),
             None => window_attributes(),
         };
-        let window = Arc::new(event_loop.create_window(attrs).map_err(gui_error)?);
-        if let Some(p) = &place {
-            placement::move_to(&window, p);
-        }
+        let open = |attrs: WindowAttributes| -> io::Result<Arc<Window>> {
+            let window = Arc::new(event_loop.create_window(attrs).map_err(gui_error)?);
+            if let Some(p) = &place {
+                placement::move_to(&window, p);
+            }
+            Ok(window)
+        };
+        let mut window = open(attrs.clone())?;
         let display = window.window_handle().map_or("other", |h| display_name(&h.as_raw()));
         eprintln!("loadout: gui display {display}");
         #[cfg(target_os = "macos")]
         titlebar::keep_system_title_bar(&window);
+        let fonts = Fonts::load()?;
+        let size = window.inner_size();
+        let px = (size.width, size.height);
+        let mut screen = Screen::new(fonts, window.scale_factor(), px);
+        let (output, renderer) = output(&window, &mut screen)?;
+        let (output, renderer) = if replaces_window(display)
+            && !screen
+                .gpu()
+                .is_some_and(|r| matches!(&output, Output::Gpu(p) if p.can_be_translucent(r)))
+        {
+            // the surface goes before its window
+            drop(output);
+            window = open(redirected(attrs))?;
+            self::output(&window, &mut screen)?
+        } else {
+            (output, renderer)
+        };
         let link = {
             let proxy = Mutex::new(self.proxy.clone());
             vsync::DisplayLink::new(&window, move |shows| {
@@ -943,11 +977,6 @@ impl Gui {
                 }
             })
         };
-        let fonts = Fonts::load()?;
-        let size = window.inner_size();
-        let px = (size.width, size.height);
-        let mut screen = Screen::new(fonts, window.scale_factor(), px);
-        let (output, renderer) = output(&window, &mut screen)?;
         if let Some(r) = screen.gpu() {
             // a device lost or an error while the GUI is idle wakes it to switch to the CPU painter
             let proxy = Mutex::new(self.proxy.clone());

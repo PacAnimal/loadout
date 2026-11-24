@@ -1260,13 +1260,22 @@ impl Presenter {
     /// Whether the window shows the frame's opacity: a translucent window on a surface that composites
     /// alpha. Known once the first frame configured the surface.
     pub fn translucent(&self) -> bool {
-        self.config.as_ref().is_some_and(|c| {
-            !matches!(
-                c.alpha_mode,
-                wgpu::CompositeAlphaMode::Opaque | wgpu::CompositeAlphaMode::Auto | wgpu::CompositeAlphaMode::Inherit
-            )
-        })
+        self.config.as_ref().is_some_and(|c| composites(c.alpha_mode))
     }
+
+    /// Whether the surface can show a translucent window's opacity, known before the first frame.
+    pub fn can_be_translucent(&self, renderer: &Renderer) -> bool {
+        let caps = self.surface.get_capabilities(&renderer.device().adapter);
+        composites(alpha_mode(&caps.alpha_modes, true))
+    }
+}
+
+/// Whether a surface in `mode` composites the frame's alpha.
+fn composites(mode: wgpu::CompositeAlphaMode) -> bool {
+    !matches!(
+        mode,
+        wgpu::CompositeAlphaMode::Opaque | wgpu::CompositeAlphaMode::Auto | wgpu::CompositeAlphaMode::Inherit
+    )
 }
 
 /// The surface's alpha mode: one that composites the frame's opacity when the window is

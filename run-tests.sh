@@ -310,18 +310,18 @@ win_desktop_smoke() {
 	win_ps "$smoke" || rc=$?
 	out="test-output/$(date -u +%Y%m%dT%H%M%SZ)-windows"
 	mkdir -p "$out" || return 1
-	# both runs: the default one into $out/, the GPU-fallback one into $out/fallback/
+	# the runs: the default one into $out/, the GPU-fallback one into $out/fallback/, the CPU one into $out/cpu/
 	local src dst
-	for src in win-gui win-gui-fallback; do
+	for src in win-gui win-gui-fallback win-gui-cpu; do
 		dst="$out"
-		[ "$src" = win-gui ] || dst="$out/fallback"
+		[ "$src" = win-gui ] || dst="$out/${src#win-gui-}"
 		mkdir -p "$dst" || return 1
 		# into a file first, so a dropped link fails here instead of half-extracting; missing files are skipped.
 		# The box's tar writes to a file, which goes out as raw bytes (a native pipe through pwsh would not)
 		if ! win_ps "\$dir = Join-Path $(ps_quote "$WIN_DIR") 'test-output\\$src'
 			if (-not (Test-Path -LiteralPath \$dir)) { exit 0 }
 			\$names = @('dump.txt', 'stderr.txt', 'rc.txt', 'canvas.png', 'canvas-ref.png', 'canvas-prev.png',
-				'canvas-before.png', 'canvas-after.png', 'window.png', 'window.txt', 'window-clip.txt', 'close.err',
+				'canvas-before.png', 'canvas-after.png', 'window.png', 'backdrop.png', 'window.txt', 'window-clip.txt', 'close.err',
 				'agent.log') |
 				Where-Object { Test-Path -LiteralPath (Join-Path \$dir \$_) }
 			if (\$names.Count -eq 0) { exit 0 }
@@ -343,7 +343,7 @@ win_desktop_smoke() {
 		fi
 		rm -f "$dst/artifacts.tar"
 	done
-	echo "   gui smoke artifacts: $out/ (fallback run: $out/fallback/)"
+	echo "   gui smoke artifacts: $out/ (fallback run: $out/fallback/, cpu run: $out/cpu/)"
 	return "$rc"
 }
 

@@ -8,6 +8,8 @@ set "LOADOUT_GUI_DUMP=%~dp0dump.txt"
 set "LOADOUT_GUI_SHOT=%~dp0canvas.png"
 rem the fallback run: gui-smoke.ps1 writes the frame count after which the GPU device is destroyed
 if exist "%~dp0fail-gpu-after.txt" set /p LOADOUT_GUI_FAIL_GPU_AFTER=<"%~dp0fail-gpu-after.txt"
+rem the cpu run: gui-smoke.ps1 writes the renderer to force
+if exist "%~dp0renderer.txt" set /p LOADOUT_GUI_RENDERER=<"%~dp0renderer.txt"
 set "APPDATA=%~dp0appdata\Roaming"
 set "LOCALAPPDATA=%~dp0appdata\Local"
 mkdir "%APPDATA%" "%LOCALAPPDATA%" 2>nul
