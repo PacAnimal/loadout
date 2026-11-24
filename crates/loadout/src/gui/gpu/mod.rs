@@ -69,61 +69,52 @@ pub fn describe(info: &wgpu::AdapterInfo) -> String {
     format!("gpu {:?} {}", info.backend, info.name)
 }
 
-/// The backends tried first. GL comes only when none of these has a usable adapter: an instance
-/// with GL probes EGL, which makes Mesa print warnings to stderr wherever its DRI2 screen fails
-/// (a KMS VM) even when Vulkan works.
-pub fn primary_backends() -> wgpu::Backends {
-    wgpu::Backends::METAL | wgpu::Backends::VULKAN | wgpu::Backends::DX12
+/// The backends tried in turn, each on its own instance. On Windows DX12 comes before Vulkan: its
+/// DirectComposition swapchain composites alpha (`windowOpacity`), Vulkan's Win32 surfaces opaque only.
+/// GL comes last, only when nothing before it has a usable adapter: an instance with GL probes EGL,
+/// which makes Mesa print warnings to stderr wherever its DRI2 screen fails (a KMS VM) even when
+/// Vulkan works.
+const TIERS: &[wgpu::Backends] = if cfg!(windows) {
+    &[wgpu::Backends::DX12, wgpu::Backends::VULKAN, wgpu::Backends::GL]
+} else {
+    &[wgpu::Backends::METAL.union(wgpu::Backends::VULKAN), wgpu::Backends::GL]
+};
+
+/// Every backend the GUI may use.
+fn backends() -> wgpu::Backends {
+    TIERS.iter().fold(wgpu::Backends::empty(), |all, &b| all | b)
 }
 
-/// Every backend the GUI may use: the primary ones, then GL.
-pub fn backends() -> wgpu::Backends {
-    primary_backends() | wgpu::Backends::GL
-}
-
-/// Which process-wide instance: the primary backends, or GL alone.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Backends {
-    Primary,
-    Gl,
-}
-
-/// The process-wide wgpu instance for `which`, made on first use and never dropped. Renderers,
+/// The process-wide wgpu instance for `TIERS[tier]`, made on first use and never dropped. Renderers,
 /// devices and surfaces come and go; the instance does not, because dropping the last one makes the
 /// Vulkan loader unload the driver (on Windows NVIDIA's nvoglv64.dll), and a driver worker thread
 /// another instance just started then runs freed code: an access violation seen with parallel GPU
 /// tests on an NVIDIA T550, and possible in the GUI whenever its renderer is dropped.
-fn instance(which: Backends) -> &'static wgpu::Instance {
-    static PRIMARY: OnceLock<wgpu::Instance> = OnceLock::new();
-    static GL: OnceLock<wgpu::Instance> = OnceLock::new();
-    let (cell, backends) = match which {
-        Backends::Primary => (&PRIMARY, primary_backends()),
-        Backends::Gl => (&GL, wgpu::Backends::GL),
-    };
-    cell.get_or_init(|| {
-        wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends,
+fn instance(tier: usize) -> &'static wgpu::Instance {
+    static INSTANCES: [OnceLock<wgpu::Instance>; 3] = [const { OnceLock::new() }; 3];
+    INSTANCES[tier].get_or_init(|| {
+        let mut desc = wgpu::InstanceDescriptor {
+            backends: TIERS[tier],
             ..wgpu::InstanceDescriptor::new_without_display_handle()
-        })
+        };
+        // a swapchain on a composition visual: the only DX12 surface with an alpha mode but opaque
+        desc.backend_options.dx12.presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual;
+        wgpu::Instance::new(desc)
     })
 }
 
-/// Opens a device with `try_open` on the primary backends' instance, and only when that fails on a
-/// GL instance; the error names every adapter seen.
+/// Opens a device with `try_open` on each tier's instance in turn until one works; the error names
+/// every adapter seen.
 fn open_any<T>(mut try_open: impl FnMut(&'static wgpu::Instance) -> io::Result<T>) -> io::Result<T> {
-    let primary = instance(Backends::Primary);
-    let first = match try_open(primary) {
-        Ok(v) => return Ok(v),
-        Err(e) => e,
-    };
-    let seen = adapters_report(primary);
-    let gl = instance(Backends::Gl);
-    try_open(gl).map_err(|e| {
-        io::Error::other(format!(
-            "{first}; adapters: {seen}; GL: {e}, adapters: {}",
-            adapters_report(gl)
-        ))
-    })
+    let mut errors = Vec::new();
+    for (tier, backends) in TIERS.iter().enumerate() {
+        let instance = instance(tier);
+        match try_open(instance) {
+            Ok(v) => return Ok(v),
+            Err(e) => errors.push(format!("{backends:?}: {e}, adapters: {}", adapters_report(instance))),
+        }
+    }
+    Err(io::Error::other(errors.join("; ")))
 }
 
 /// A device on the best adapter `instance` offers that can present to `surface` (any, without one):
@@ -1488,9 +1479,8 @@ mod tests {
             "the same instance after the others were dropped"
         );
         assert!(
-            std::ptr::eq(c.instance(), instance(Backends::Primary))
-                || std::ptr::eq(c.instance(), instance(Backends::Gl)),
-            "one of the two process-wide instances"
+            (0..TIERS.len()).any(|t| std::ptr::eq(c.instance(), instance(t))),
+            "one of the process-wide instances"
         );
     }
 

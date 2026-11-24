@@ -214,6 +214,12 @@ function Smoke([string]$Mode) {
             Fail "dump says 'renderer: $(if ($r) { $r } else { '<none>' })', expected 'renderer: gpu …'"
         }
         Write-Output "   renderer: $r"
+        # windowOpacity shows: DX12 on a DirectComposition swapchain composites the frame's alpha
+        $t = DumpLine '^transparent: (.*)$'
+        if (-not $t -or $t[1] -ne 'yes') {
+            Fail "dump says 'transparent: $(if ($t) { $t[1] } else { '<none>' })', expected 'transparent: yes'"
+        }
+        Write-Output "   transparent: yes"
     } else {
         # the device was destroyed after 3 frames: the dump reports the CPU painter, and it keeps presenting
         WaitFor 30 "dump switching to 'renderer: cpu' after the GPU device was destroyed" {

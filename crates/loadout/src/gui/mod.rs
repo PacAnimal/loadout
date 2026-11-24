@@ -306,9 +306,8 @@ fn output(window: &Arc<Window>, screen: &mut Screen) -> io::Result<(Output, Stri
     Ok((cpu_output(window)?, "cpu".into()))
 }
 
-/// Whether the window is made translucent, for `windowOpacity`: not on Windows, where the DX12
-/// swapchain on an HWND composites opaque only and the CPU fallback's GDI blits know no alpha.
-const TRANSLUCENT: bool = !cfg!(windows);
+/// The window is made translucent, for `windowOpacity`; whether it shows it is up to the surface.
+const TRANSLUCENT: bool = true;
 
 /// The attributes of loadout's window when it opens.
 fn window_attributes() -> WindowAttributes {

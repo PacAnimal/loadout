@@ -8,7 +8,9 @@
 #
 # Live values (percentages, meters, process rows) change
 # from frame to frame and graphs scroll a pixel or so, so pixels are not compared one by one: all three
-# are reduced to 8x8-pixel block means. A block is content where either frame's mean differs from the
+# are reduced to 8x8-pixel block means, over the pixels loadout's frame (before) has opaque: in a translucent
+# window (windowOpacity) the desktop shows through the rest. A block with fewer than 8 of them is not
+# compared. A block is content where either frame's mean differs from the
 # background (the most common colour) by more than the tolerance. A content block is stable when the
 # three frames' means agree within the tolerance: only those are well defined at the moment of the
 # screen copy; volatile ones (a value changed in between) are skipped and counted. A stable block matches
@@ -57,15 +59,30 @@ Add-Type @'
 using System;
 using System.Collections.Generic;
 public static class BlockCompare {
-	// mean B, G, R of the size x size block at (bx, by) of the 32bpp image bytes/stride, offset by (ox, oy)
-	static double[] Mean(byte[] bytes, int stride, int ox, int oy, int bx, int by, int size) {
-		long b = 0, g = 0, r = 0;
+	// mean B, G, R of the size x size block at (bx, by) of the 32bpp image bytes/stride, offset by (ox, oy),
+	// over the pixels mask (a frame, offset by (mx, my)) has opaque (callers make sure there are some)
+	static double[] Mean(byte[] bytes, int stride, int ox, int oy, int bx, int by, int size,
+			byte[] mask, int mstride, int mx, int my) {
+		long b = 0, g = 0, r = 0, n = 0;
 		for (int y = by; y < by + size; y++) {
 			int i = (oy + y) * stride + 4 * (ox + bx);
-			for (int x = 0; x < size; x++, i += 4) { b += bytes[i]; g += bytes[i + 1]; r += bytes[i + 2]; }
+			int m = (my + y) * mstride + 4 * (mx + bx) + 3;
+			for (int x = 0; x < size; x++, i += 4, m += 4) {
+				if (mask[m] != 255) continue;
+				b += bytes[i]; g += bytes[i + 1]; r += bytes[i + 2]; n++;
+			}
 		}
-		double n = size * size;
-		return new double[] { b / n, g / n, r / n };
+		return new double[] { b / (double)n, g / (double)n, r / (double)n };
+	}
+
+	// the opaque pixels of the block at (bx, by) of the frame can, offset by (ox, oy)
+	static int Opaque(byte[] can, int stride, int ox, int oy, int bx, int by, int size) {
+		int n = 0;
+		for (int y = by; y < by + size; y++) {
+			int m = (oy + y) * stride + 4 * (ox + bx) + 3;
+			for (int x = 0; x < size; x++, m += 4) if (can[m] == 255) n++;
+		}
+		return n;
 	}
 
 	static bool Near(double[] p, double[] q, double tol) {
@@ -88,6 +105,9 @@ public static class BlockCompare {
 		return new int[] { best & 0xFF, (best >> 8) & 0xFF, (best >> 16) & 0xFF };
 	}
 
+	// a block with fewer opaque pixels in the frame is not compared: the desktop shows through it
+	const int MinOpaque = 8;
+
 	// blocks, content, stable, matched: see the header of compare-shot.ps1
 	public static int[] Count(byte[] win, int winStride, byte[] refb, byte[] pre, byte[] can, byte[] aft, int stride,
 			int x, int y, int w, int h, int size, double tol, int[] bg) {
@@ -96,15 +116,16 @@ public static class BlockCompare {
 		for (int by = 0; by + size <= h; by += size) {
 			for (int bx = 0; bx + size <= w; bx += size) {
 				blocks++;
-				var c = Mean(can, stride, x, y, bx, by, size);
-				var a = Mean(aft, stride, x, y, bx, by, size);
+				if (Opaque(can, stride, x, y, bx, by, size) < MinOpaque) continue;
+				var c = Mean(can, stride, x, y, bx, by, size, can, stride, x, y);
+				var a = Mean(aft, stride, x, y, bx, by, size, can, stride, x, y);
 				if (Near(c, bgc, tol) && Near(a, bgc, tol)) continue;
 				content++;
-				if (!Near(c, a, tol) || !Near(c, Mean(pre, stride, x, y, bx, by, size), tol)) continue;
+				if (!Near(c, a, tol) || !Near(c, Mean(pre, stride, x, y, bx, by, size, can, stride, x, y), tol)) continue;
 				stable++;
-				bool match = Near(Mean(win, winStride, 0, 0, bx, by, size), c, tol);
+				bool match = Near(Mean(win, winStride, 0, 0, bx, by, size, can, stride, x, y), c, tol);
 				if (match) matched++;
-				if (Near(c, Mean(refb, stride, x, y, bx, by, size), tol)) continue;
+				if (Near(c, Mean(refb, stride, x, y, bx, by, size, can, stride, x, y), tol)) continue;
 				live++;
 				if (match) liveMatched++;
 			}
