@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 use loadout_core::raw::{AppGroup, ProcCategory, ProcStatus, ProcessRecord};
 use loadout_core::value::{State, Value};
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_NONE_MAPPED, FILETIME, HWND, LPARAM, NTSTATUS,
-    STATUS_BUFFER_TOO_SMALL, STATUS_INFO_LENGTH_MISMATCH,
+    ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA, ERROR_NONE_MAPPED, FILETIME, HWND, LPARAM,
+    NTSTATUS, STATUS_BUFFER_TOO_SMALL, STATUS_INFO_LENGTH_MISMATCH,
 };
 use windows_sys::Win32::Security::{GetLengthSid, GetTokenInformation, LookupAccountSidW, TOKEN_QUERY, TokenUser};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -17,6 +17,10 @@ use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS
 use windows_sys::Win32::System::RemoteDesktop::{
     ProcessIdToSessionId, WTS_CURRENT_SERVER_HANDLE, WTS_INFO_CLASS, WTSDomainName, WTSFreeMemory,
     WTSQuerySessionInformationW, WTSUserName,
+};
+use windows_sys::Win32::System::Services::{
+    CloseServiceHandle, ENUM_SERVICE_STATUS_PROCESSW, EnumServicesStatusExW, OpenSCManagerW, SC_ENUM_PROCESS_INFO,
+    SC_MANAGER_ENUMERATE_SERVICE, SERVICE_ACTIVE, SERVICE_WIN32,
 };
 use windows_sys::Win32::System::SystemInformation::{
     GetNativeSystemInfo, IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM, IMAGE_FILE_MACHINE_ARM64,
@@ -168,6 +172,86 @@ pub fn display_name(pid: u32, image: &str) -> String {
         _ if image.is_empty() => format!("Process {pid}"),
         _ => image.to_string(),
     }
+}
+
+/// A `svchost.exe` row named with the services it hosts, `svchost.exe - Dnscache, nsi`, so the rows tell apart;
+/// any other row, or a svchost whose services are not known, keeps its name.
+pub fn with_services(name: String, services: Option<&Vec<String>>) -> String {
+    match services {
+        Some(s) if !s.is_empty() && name.eq_ignore_ascii_case("svchost.exe") => format!("{name} - {}", s.join(", ")),
+        _ => name,
+    }
+}
+
+/// Bytes per `EnumServicesStatusExW` call; more services continue through its resume handle.
+const SERVICES_BUF: usize = 64 << 10;
+
+/// The running Win32 services by host process id, each list sorted by name. Empty when the service manager
+/// cannot be read.
+pub fn services_by_pid() -> HashMap<u32, Vec<String>> {
+    let mut out: HashMap<u32, Vec<String>> = HashMap::new();
+    // SAFETY: null machine and database names open the local machine's active database.
+    let scm = unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_ENUMERATE_SERVICE) };
+    if scm.is_null() {
+        return out;
+    }
+    // u64s: the records need pointer alignment
+    let mut buf = vec![0u64; SERVICES_BUF / 8];
+    let mut resume = 0u32;
+    loop {
+        let (mut needed, mut count) = (0u32, 0u32);
+        // SAFETY: `buf` has SERVICES_BUF writable bytes; the out pointers are valid; no group filter.
+        let ok = unsafe {
+            EnumServicesStatusExW(
+                scm,
+                SC_ENUM_PROCESS_INFO,
+                SERVICE_WIN32,
+                SERVICE_ACTIVE,
+                buf.as_mut_ptr().cast(),
+                SERVICES_BUF as u32,
+                &mut needed,
+                &mut count,
+                &mut resume,
+                std::ptr::null(),
+            )
+        } != 0;
+        if !ok && last_error() != ERROR_MORE_DATA {
+            break;
+        }
+        // SAFETY: the call wrote `count` records at the start of `buf`; their strings point into `buf`.
+        let recs =
+            unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<ENUM_SERVICE_STATUS_PROCESSW>(), count as usize) };
+        for r in recs {
+            let pid = r.ServiceStatusProcess.dwProcessId;
+            if pid != 0 && !r.lpServiceName.is_null() {
+                // SAFETY: a NUL-terminated string inside `buf`, written by the call.
+                out.entry(pid).or_default().push(unsafe { pwstr(r.lpServiceName) });
+            }
+        }
+        if ok || count == 0 {
+            break;
+        }
+    }
+    // SAFETY: `scm` was opened above and is closed once.
+    unsafe { CloseServiceHandle(scm) };
+    for names in out.values_mut() {
+        names.sort_by_key(|n| n.to_lowercase());
+    }
+    out
+}
+
+/// A NUL-terminated UTF-16 string.
+///
+/// # Safety
+/// `p` points to a readable NUL-terminated UTF-16 string.
+unsafe fn pwstr(p: *const u16) -> String {
+    let mut n = 0;
+    // SAFETY: the caller guarantees a terminator.
+    while unsafe { *p.add(n) } != 0 {
+        n += 1;
+    }
+    // SAFETY: `n` units before the terminator are readable.
+    String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(p, n) })
 }
 
 /// 100 ns → ns, negatives as 0, saturating.
@@ -583,6 +667,12 @@ impl ProcCollector {
         }
         self.compressed = compressed_of(&rows);
         classify(&mut rows, &matched, &top_windows());
+        let services = services_by_pid();
+        for r in &mut rows {
+            if let Some(name) = r.name.get_ref().cloned() {
+                r.name = Value::ok(with_services(name, services.get(&r.pid)));
+            }
+        }
         Ok(rows)
     }
 
@@ -910,6 +1000,22 @@ mod tests {
         assert_eq!(display_name(4, "x"), "System");
         assert_eq!(display_name(9, ""), "Process 9");
         assert_eq!(display_name(9, "a.exe"), "a.exe");
+    }
+
+    #[test]
+    fn svchost_rows_name_their_services() {
+        let two = vec!["Dnscache".to_string(), "nsi".to_string()];
+        assert_eq!(
+            with_services("svchost.exe".into(), Some(&two)),
+            "svchost.exe - Dnscache, nsi"
+        );
+        assert_eq!(
+            with_services("SvcHost.exe".into(), Some(&two)),
+            "SvcHost.exe - Dnscache, nsi"
+        );
+        assert_eq!(with_services("svchost.exe".into(), Some(&vec![])), "svchost.exe");
+        assert_eq!(with_services("svchost.exe".into(), None), "svchost.exe");
+        assert_eq!(with_services("lsass.exe".into(), Some(&two)), "lsass.exe");
         assert_eq!(account("NT AUTHORITY", "SYSTEM"), "NT AUTHORITY\\SYSTEM");
         assert_eq!(account("", "bob"), "bob");
     }

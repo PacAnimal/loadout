@@ -130,6 +130,13 @@ fn processes_include_self_and_system() {
     let name_of = |pid| procs.iter().find(|r| r.pid == pid).and_then(|r| r.name.get());
     assert_eq!(name_of(0).as_deref(), Some("System Idle Process"));
     assert_eq!(name_of(4).as_deref(), Some("System"));
+    // a running Windows always has services in a svchost
+    assert!(
+        procs
+            .iter()
+            .any(|r| r.name.get_ref().is_some_and(|n| n.starts_with("svchost.exe - "))),
+        "no svchost row names its services"
+    );
 }
 
 /// This process's creation time, read independently of the provider.
