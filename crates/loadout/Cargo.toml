@@ -28,6 +28,9 @@ crossterm = "0.29.0"
 [lints]
 workspace = true
 
+[build-dependencies]
+embed-resource = "3.0.12"
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_System_Console"] }
 

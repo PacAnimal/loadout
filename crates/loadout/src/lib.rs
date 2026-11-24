@@ -2,6 +2,9 @@
 //! plus two front ends: the Kitty terminal UI (Unix only) and the native window (`--gui`, every OS;
 //! the only one on Windows).
 
+/// The app's name where people read it: window titles, menus, the Dock.
+pub const APP_NAME: &str = "LoadOut";
+
 pub mod app;
 pub mod chrome;
 pub mod demo;
@@ -42,7 +45,8 @@ pub const HELP: &str = "\
 usage: loadout [--gui] [--page <slug>] [--demo[=still]]
        loadout --dump [--demo]
 
-  --gui            open the native window instead of the terminal UI
+  --gui            open the native window instead of the terminal UI (the default
+                   without a terminal on stdin, and on Windows)
   --page <slug>    start page: summary, processes, performance, settings
   --demo           a made-up machine with lively readings (graphs prefilled);
                    default settings, the settings file is neither read nor written,
@@ -75,8 +79,9 @@ impl Args {
     }
 }
 
-/// Runs the front end `args` ask for until the user quits: the window for `--gui` and always on
-/// Windows (which has no terminal UI), else the full-screen TUI.
+/// Runs the front end `args` ask for until the user quits: the window for `--gui`, always on Windows
+/// (which has no terminal UI), and when stdin is no terminal (started from a menu, Spotlight or the
+/// Dock); else the full-screen TUI.
 pub fn run(args: Args) -> std::io::Result<()> {
     if args.help {
         print!("{HELP}");
@@ -84,7 +89,7 @@ pub fn run(args: Args) -> std::io::Result<()> {
     }
     demo::set(args.demo);
     #[cfg(unix)]
-    if !args.gui {
+    if !args.gui && std::io::IsTerminal::is_terminal(&std::io::stdin()) {
         return tui::run(args);
     }
     gui::run(args)

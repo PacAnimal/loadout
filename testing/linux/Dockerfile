@@ -6,7 +6,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     sway xwayland libwayland-client0 libwayland-cursor0 libxkbcommon0 libxkbcommon-x11-0 \
     libx11-xcb1 libxcursor1 libxrandr2 libxi6 jq \
     kwin-wayland gnome-shell gnome-settings-daemon systemd dbus-daemon libglib2.0-bin \
-    curl ca-certificates build-essential pkg-config procps iproute2 stress-ng sudo \
+    curl ca-certificates build-essential gcc-mingw-w64-x86-64 pkg-config procps iproute2 stress-ng sudo \
     && rm -rf /var/lib/apt/lists/*
 # kitty from its own release, the version the reference config was made with (Debian's is older and draws
 # OSC 66 text bold, which 0.49 does not): the parity test compares the GUI with that kitty

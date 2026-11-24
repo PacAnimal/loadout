@@ -73,7 +73,7 @@ fn setup_sequence(caps: &Caps, bg: [u8; 3]) -> String {
         s.push_str(mouse::IN_BAND_RESIZE_ON);
     }
     s.push_str(TITLE_PUSH);
-    s.push_str(&window_title("loadout"));
+    s.push_str(&window_title(crate::APP_NAME));
     s
 }
 
@@ -260,7 +260,7 @@ mod tests {
         let plain = setup_sequence(&c, [0x1c, 0x08, 0x03]);
         assert!(!plain.contains("\x1b]11"), "unknown default bg: no osc 11");
         assert!(plain.contains(TITLE_PUSH));
-        assert!(plain.find(TITLE_PUSH) < plain.find("\x1b]2;loadout"));
+        assert!(plain.find(TITLE_PUSH) < plain.find("\x1b]2;LoadOut"));
         assert!(!plain.contains(mouse::IN_BAND_RESIZE_ON));
         c.is_kitty = true;
         c.kitty_keyboard = Some(0);

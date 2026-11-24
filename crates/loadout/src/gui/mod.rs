@@ -312,11 +312,42 @@ const TRANSLUCENT: bool = !cfg!(windows);
 
 /// The attributes of loadout's window when it opens.
 fn window_attributes() -> WindowAttributes {
-    Window::default_attributes()
+    let attrs = Window::default_attributes()
         .with_transparent(TRANSLUCENT)
-        .with_title("loadout")
+        .with_title(crate::APP_NAME)
         .with_inner_size(LogicalSize::new(1280.0, 800.0))
         .with_min_inner_size(LogicalSize::new(480.0, 300.0))
+        .with_window_icon(window_icon());
+    // win32 shows the window icon (ICON_SMALL) in the title bar only; the taskbar and Alt+Tab take ICON_BIG
+    #[cfg(windows)]
+    let attrs = winit::platform::windows::WindowAttributesExtWindows::with_taskbar_icon(attrs, window_icon());
+    attrs
+}
+
+/// The app icon for the title bar and taskbar (X11, Windows). macOS takes the bundle's; Wayland the
+/// desktop entry's.
+fn window_icon() -> Option<winit::window::Icon> {
+    let (rgba, w, h) = decode_icon(ICON).ok()?;
+    winit::window::Icon::from_rgba(rgba, w, h).ok()
+}
+
+const ICON: &[u8] = include_bytes!("../../assets/icon/loadout-64.png");
+
+/// RGBA pixels and size of an RGBA PNG.
+fn decode_icon(png: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
+    let mut reader = png::Decoder::new(std::io::Cursor::new(png))
+        .read_info()
+        .map_err(|e| e.to_string())?;
+    let mut buf = vec![0; reader.output_buffer_size().ok_or("icon too large")?];
+    let info = reader.next_frame(&mut buf).map_err(|e| e.to_string())?;
+    if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
+        return Err(format!(
+            "icon is {:?} {:?}, not 8-bit RGBA",
+            info.color_type, info.bit_depth
+        ));
+    }
+    buf.truncate(info.buffer_size());
+    Ok((buf, info.width, info.height))
 }
 
 /// Whether the switch to the CPU painter needs a new window: on win32 a window that has had a DXGI
@@ -1170,6 +1201,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_window_icon_decodes() {
+        let (rgba, w, h) = decode_icon(ICON).unwrap();
+        assert_eq!((w, h, rgba.len()), (64, 64, 64 * 64 * 4));
+        assert!(window_icon().is_some());
+    }
+
+    #[test]
     fn a_failing_dump_write_is_reported_once_and_retried() {
         let dir = std::env::temp_dir().join(format!("loadout-dumpfail-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1468,7 +1506,7 @@ mod tests {
     #[test]
     fn a_replacement_window_carries_the_old_ones_state() {
         let state = WindowState {
-            title: "loadout".into(),
+            title: crate::APP_NAME.into(),
             inner: PhysicalSize::new(2560, 1600),
             position: Some(PhysicalPosition::new(62, -7)),
             maximized: true,
@@ -1477,7 +1515,7 @@ mod tests {
             cursor: CursorIcon::Pointer,
         };
         let a = replacement_attributes(&state);
-        assert_eq!(a.title, "loadout");
+        assert_eq!(a.title, crate::APP_NAME);
         assert_eq!(a.inner_size, Some(PhysicalSize::new(2560, 1600).into()));
         assert_eq!(a.position, Some(PhysicalPosition::new(62, -7).into()));
         assert!(a.maximized);

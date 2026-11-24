@@ -1,0 +1,2 @@
+// the exe's icon (build.rs)
+1 ICON "loadout.ico"
