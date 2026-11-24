@@ -202,7 +202,8 @@ impl Summary {
         }
     }
 
-    fn draw_cpu(&mut self, f: &mut Frame, r: Rect, ctx: &mut Ctx) {
+    /// `head`: rows above the graph shared with the memory card ([`shared_head`]), 0 for the card's own.
+    fn draw_cpu(&mut self, f: &mut Frame, r: Rect, head: u16, ctx: &mut Ctx) {
         let t = ctx.theme;
         let pct = cpu_pct(ctx.frame);
         let block = self
@@ -214,13 +215,7 @@ impl Summary {
         if inner.width == 0 || inner.height == 0 {
             return;
         }
-        let rh = if inner.height >= 9 {
-            5
-        } else if inner.height >= 3 {
-            3
-        } else {
-            0
-        };
+        let rh = readout_rows(inner.height);
         // big readout, integer percent, counting.
         let shown = ctx.gauges.follow(READOUT_KEY, pct, &Profile::READOUT);
         let text = shown.map_or_else(|| format::MISSING.to_string(), |v| format::percent_int(v.max(0.0)));
@@ -260,7 +255,7 @@ impl Summary {
         let side = Rect {
             x: inner.x + used,
             width: inner.width - used,
-            height: rh.max(1).min(inner.height),
+            height: rh.max(1).max(head).min(inner.height),
             ..inner
         };
         self.draw_cpu_meters(f, side, ctx);
@@ -326,7 +321,8 @@ impl Summary {
         }
     }
 
-    fn draw_memory(&mut self, f: &mut Frame, r: Rect, ctx: &mut Ctx) {
+    /// `head`: as [`Summary::draw_cpu`]'s.
+    fn draw_memory(&mut self, f: &mut Frame, r: Rect, facts: Vec<(&str, String)>, head: u16, ctx: &mut Ctx) {
         let t = ctx.theme;
         let block = self.card(t, "Memory", Focus::Memory);
         let inner = block.inner(r);
@@ -335,27 +331,11 @@ impl Summary {
         if inner.width == 0 || inner.height == 0 {
             return;
         }
-        let m = ctx.frame.map(|fr| &fr.derived.memory);
-        let bytes = |v: Option<u64>| v.map_or_else(|| format::MISSING.to_string(), |b| format::bytes(b as f64));
-        let mut facts = vec![
-            ("In use", bytes(m.and_then(|m| m.used.shown()))),
-            ("Available", bytes(m.and_then(|m| m.available.shown()))),
-            ("Total", bytes(m.and_then(|m| m.total.shown()))),
-        ];
-        if let Some(c) = m.and_then(|m| m.compressed.shown()) {
-            facts.push(("Compressed", format::bytes(c as f64)));
-        }
-        if let Some(total) = m.and_then(|m| m.swap_total.shown()).filter(|t| *t > 0) {
-            let used = m.and_then(|m| m.swap_used.shown()).unwrap_or(0);
-            facts.push((
-                "Swap",
-                format!("{} / {}", format::bytes(used as f64), format::bytes(total as f64)),
-            ));
-        }
         let info_rows = facts.len() as u16 + 1;
         // the graph under the figures, the card's full width: a graph reads by its width; beside them only
         // when the card is too short for both
         let (info, graph) = if inner.height >= info_rows + 3 {
+            let info_rows = info_rows.max(head);
             (
                 Rect {
                     height: info_rows,
@@ -635,9 +615,12 @@ impl Page for Summary {
         self.animating = false;
         self.update_glow(ctx.frame);
         let a = layout(inner);
-        self.draw_cpu(f, a.cpu, ctx);
+        let card_inner = self.card(t, "", Focus::Cpu).inner(a.cpu).height;
+        let facts = memory_facts(ctx.frame);
+        let head = shared_head(card_inner, a.memory.map(|_| facts.len() as u16 + 1));
+        self.draw_cpu(f, a.cpu, head, ctx);
         if let Some(r) = a.memory {
-            self.draw_memory(f, r, ctx);
+            self.draw_memory(f, r, facts, head, ctx);
         }
         if let Some(r) = a.disk {
             self.draw_tile(f, r, Focus::Disk, ctx);
@@ -740,6 +723,45 @@ fn layout(inner: Rect) -> Areas {
     }
     [a.top_cpu, a.top_mem] = Layout::horizontal([Constraint::Fill(1), Constraint::Fill(1)]).areas(lists);
     a
+}
+
+fn readout_rows(inner_h: u16) -> u16 {
+    match inner_h {
+        9.. => 5,
+        3.. => 3,
+        _ => 0,
+    }
+}
+
+/// Rows above both cards' graphs, so they line up: the taller header; 0 without a memory card or when its
+/// figures go beside its graph.
+fn shared_head(inner_h: u16, memory_rows: Option<u16>) -> u16 {
+    match memory_rows {
+        Some(rows) if inner_h >= rows + 3 => rows.max(readout_rows(inner_h)),
+        _ => 0,
+    }
+}
+
+/// The memory card's figures under its meter: label and value.
+fn memory_facts(frame: Option<&EngineFrame>) -> Vec<(&'static str, String)> {
+    let m = frame.map(|fr| &fr.derived.memory);
+    let bytes = |v: Option<u64>| v.map_or_else(|| format::MISSING.to_string(), |b| format::bytes(b as f64));
+    let mut facts = vec![
+        ("In use", bytes(m.and_then(|m| m.used.shown()))),
+        ("Available", bytes(m.and_then(|m| m.available.shown()))),
+        ("Total", bytes(m.and_then(|m| m.total.shown()))),
+    ];
+    if let Some(c) = m.and_then(|m| m.compressed.shown()) {
+        facts.push(("Compressed", format::bytes(c as f64)));
+    }
+    if let Some(total) = m.and_then(|m| m.swap_total.shown()).filter(|t| *t > 0) {
+        let used = m.and_then(|m| m.swap_used.shown()).unwrap_or(0);
+        facts.push((
+            "Swap",
+            format!("{} / {}", format::bytes(used as f64), format::bytes(total as f64)),
+        ));
+    }
+    facts
 }
 
 /// Max of two rates as % of the meter scale (the recent peak).
@@ -1111,6 +1133,27 @@ mod tests {
             graph.x <= meter.x && graph.right() >= meter.right(),
             "full width: {graph:?} vs {meter:?}"
         );
+    }
+
+    #[test]
+    fn the_cpu_and_memory_graphs_share_their_rows() {
+        // six memory rows (Compressed, Swap) over the readout's five, then four under it
+        for lean in [false, true] {
+            let (mut fr, hist) = frame();
+            if lean {
+                let m = &mut std::sync::Arc::make_mut(&mut fr.derived).memory;
+                m.compressed = Value::not_supported();
+                m.swap_total = Value::not_supported();
+            }
+            let mut app = App::new(Settings::default(), Caps::default(), None);
+            app.on_frame(fr);
+            for (w, h) in [(100, 32), (120, 40), (200, 60)] {
+                app_render(&mut app, &hist, w, h);
+                let at = |key: &str| app.slots.items.iter().find(|s| s.key == key).map(|s| s.area);
+                let (cpu, mem) = (at("summary.cpu.graph").unwrap(), at("summary.mem.graph").unwrap());
+                assert_eq!((cpu.y, cpu.height), (mem.y, mem.height), "{w}x{h}, lean {lean}");
+            }
+        }
     }
 
     #[test]
@@ -1491,5 +1534,16 @@ mod tests {
         assert!(p.reveal(&Target::Device("disk".into())));
         assert_eq!(p.focus(), Focus::Disk);
         assert!(!p.reveal(&Target::Process(pk(1))));
+    }
+
+    #[test]
+    fn shared_head_takes_the_taller_header() {
+        // the taller header wins: memory's six rows over the readout's five, the readout's over four figures
+        assert_eq!(shared_head(14, Some(6)), 6);
+        assert_eq!(shared_head(14, Some(4)), 5);
+        // the readout shrinks with the card; memory's figures beside its graph share nothing
+        assert_eq!(shared_head(8, Some(4)), 4);
+        assert_eq!(shared_head(8, Some(6)), 0);
+        assert_eq!(shared_head(14, None), 0);
     }
 }
