@@ -11,6 +11,11 @@ use loadout_core::UpdateSpeed;
 use serde_json::{Map, Value as Json};
 
 pub const SCHEMA_VERSION: u64 = 12;
+
+/// Lowest `windowOpacity` in percent: the most transparent the window gets.
+pub const MIN_WINDOW_OPACITY: u32 = 30;
+/// Highest `windowBlur` level.
+pub const MAX_WINDOW_BLUR: u32 = 10;
 pub const SIZE_LIMIT: u64 = 1_048_576;
 
 pub const DISPLAY_MODES: [&str; 7] = ["color", "mono", "green", "amber", "blue", "red", "purple"];
@@ -194,6 +199,8 @@ pub struct Settings {
     pub sidebar_width: Option<u16>,
     /// GUI window background opacity in percent (key `windowOpacity`, saved as 0.3..1.0)
     pub window_opacity: u32,
+    /// GUI blur of what shows through the window, 0 (none) to [`MAX_WINDOW_BLUR`] (key `windowBlur`)
+    pub window_blur: u32,
     /// where the GUI window was, per monitor configuration (key `windowPlacements`)
     pub window_placements: BTreeMap<String, WindowPlacement>,
     /// unknown keys, carried through on save
@@ -232,6 +239,7 @@ impl Default for Settings {
             status_bar_visible: true,
             sidebar_width: None,
             window_opacity: 85,
+            window_blur: 0,
             window_placements: BTreeMap::new(),
             extra: Map::new(),
         }
@@ -287,9 +295,10 @@ pub struct Loaded {
     pub errors: Vec<String>,
 }
 
-const KNOWN_KEYS: [&str; 34] = [
+const KNOWN_KEYS: [&str; 35] = [
     "schemaVersion",
     "windowOpacity",
+    "windowBlur",
     "updateSpeed",
     "visualFrameRate",
     "highFrequencyVisuals",
@@ -449,10 +458,13 @@ impl Settings {
         // is the reference kitty config's (testing/kitty/reference)
         match r.get("windowOpacity").map(Json::as_f64) {
             None => {}
-            Some(Some(v)) if (0.3..=1.0).contains(&v) => s.window_opacity = (v * 100.0).round() as u32,
+            Some(Some(v)) if (f64::from(MIN_WINDOW_OPACITY) / 100.0..=1.0).contains(&v) => {
+                s.window_opacity = (v * 100.0).round() as u32
+            }
             Some(Some(_)) => {}
             Some(None) => r.type_error("windowOpacity", "a number"),
         }
+        r.uint("windowBlur", 0..=u64::from(MAX_WINDOW_BLUR), &mut s.window_blur);
         r.bool("colorKeyedGraphs", &mut s.color_keyed_graphs);
         r.bool("highlightProcessUpdates", &mut s.highlight_process_updates);
         r.bool("showSelfInReports", &mut s.show_self_in_reports);
@@ -606,6 +618,7 @@ impl Settings {
         put("smoothGraphCurves", self.smooth_graph_curves.into());
         put("graphScrollMode", self.graph_scroll.token().into());
         put("windowOpacity", (f64::from(self.window_opacity) / 100.0).into());
+        put("windowBlur", self.window_blur.into());
         put("visualBloomLevel", self.visual_bloom_level.into());
         put("visualBloom", (self.visual_bloom_level > 1).into());
         put("colorKeyedGraphs", self.color_keyed_graphs.into());
@@ -670,6 +683,17 @@ impl Settings {
         result
     }
 
+    /// `--transparency` (percent) and `--blur`, clamped to what the settings allow; whether any was given.
+    pub fn apply_window_overrides(&mut self, transparency: Option<u32>, blur: Option<u32>) -> bool {
+        if let Some(t) = transparency {
+            self.window_opacity = 100 - t.min(100 - MIN_WINDOW_OPACITY);
+        }
+        if let Some(b) = blur {
+            self.window_blur = b.min(MAX_WINDOW_BLUR);
+        }
+        transparency.is_some() || blur.is_some()
+    }
+
     pub fn tint(&self) -> loadout_render::DisplayTint {
         loadout_render::DisplayTint::from_token(&self.display_mode)
     }
@@ -679,7 +703,8 @@ impl Settings {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Item {
     DisplayMode,
-    WindowOpacity,
+    WindowTransparency,
+    WindowBlur,
     VisualBloomLevel,
     TemperatureUnit,
     NetworkThroughputUnit,
@@ -710,7 +735,8 @@ pub const GROUPS: [(&str, &[Item]); 4] = [
             Item::VisualBloomLevel,
             Item::TemperatureUnit,
             Item::NetworkThroughputUnit,
-            Item::WindowOpacity,
+            Item::WindowTransparency,
+            Item::WindowBlur,
         ],
     ),
     (
@@ -760,6 +786,17 @@ fn step_clamped(cur: u32, delta: i32, min: u32, max: u32) -> u32 {
     (cur as i64 + delta as i64).clamp(min as i64, max as i64) as u32
 }
 
+/// One step of `step` (`delta` ±1); a value off the grid goes to the next grid value that way.
+fn step_on_grid(cur: u32, delta: i32, step: u32, min: u32, max: u32) -> u32 {
+    let off = cur % step;
+    let next = match (off, delta > 0) {
+        (0, _) => cur as i64 + i64::from(delta) * i64::from(step),
+        (_, true) => i64::from(cur - off + step),
+        (_, false) => i64::from(cur - off),
+    };
+    next.clamp(min as i64, max as i64) as u32
+}
+
 fn on_off(b: bool) -> String {
     if b { "On".into() } else { "Off".into() }
 }
@@ -789,7 +826,8 @@ impl Item {
             Item::GraphPixelsPerUpdate => "Pixels per update",
             Item::VisualFrameRate => "Visual frame rate",
             Item::GraphScroll => "Graph scrolling",
-            Item::WindowOpacity => "Window opacity (GUI)",
+            Item::WindowTransparency => "Window transparency (GUI)",
+            Item::WindowBlur => "Window blur (GUI)",
             Item::HighlightProcessUpdates => "Highlight process updates",
             Item::UpdateSpeed => "Real-time update speed",
             Item::DefaultPage => "Default start page",
@@ -807,7 +845,11 @@ impl Item {
         match self {
             Item::DisplayMode => title_case(&s.display_mode),
             Item::VisualBloomLevel => format!("{} of 11", s.visual_bloom_level),
-            Item::WindowOpacity => format!("{} %", s.window_opacity),
+            Item::WindowTransparency => format!("{} %", 100 - s.window_opacity),
+            Item::WindowBlur => match s.window_blur {
+                0 => "Off".into(),
+                n => format!("{n} of {MAX_WINDOW_BLUR}"),
+            },
             Item::TemperatureUnit => match s.temperature_unit {
                 TemperatureUnit::Celsius => "°C".into(),
                 TemperatureUnit::Fahrenheit => "°F".into(),
@@ -851,7 +893,10 @@ impl Item {
                 s.display_mode = step_in(&DISPLAY_MODES, DISPLAY_MODES[cur], delta).into();
             }
             Item::VisualBloomLevel => s.visual_bloom_level = step_clamped(s.visual_bloom_level, delta, 1, 11),
-            Item::WindowOpacity => s.window_opacity = step_clamped(s.window_opacity, delta * 5, 30, 100),
+            Item::WindowTransparency => {
+                s.window_opacity = 100 - step_on_grid(100 - s.window_opacity, delta, 5, 0, 100 - MIN_WINDOW_OPACITY)
+            }
+            Item::WindowBlur => s.window_blur = step_clamped(s.window_blur, delta, 0, MAX_WINDOW_BLUR),
             Item::TemperatureUnit => {
                 s.temperature_unit = step_in(
                     &[TemperatureUnit::Celsius, TemperatureUnit::Fahrenheit],
@@ -1329,14 +1374,69 @@ mod tests {
         let l = load_text(r#"{"schemaVersion":12,"windowOpacity":"x"}"#);
         assert_eq!((l.settings.window_opacity, l.errors.len()), (85, 1));
         let mut s = Settings::default();
+        assert_eq!(Item::WindowTransparency.value(&s), "15 %");
         for _ in 0..3 {
-            Item::WindowOpacity.adjust(&mut s, 1);
+            Item::WindowTransparency.adjust(&mut s, -1);
         }
         assert_eq!(s.window_opacity, 100);
         for _ in 0..20 {
-            Item::WindowOpacity.adjust(&mut s, -1);
+            Item::WindowTransparency.adjust(&mut s, 1);
         }
         assert_eq!(s.window_opacity, 30);
+    }
+
+    #[test]
+    fn transparency_off_the_five_percent_grid_steps_onto_it() {
+        let mut s = Settings {
+            window_opacity: 63,
+            ..Settings::default()
+        };
+        Item::WindowTransparency.adjust(&mut s, 1);
+        assert_eq!(s.window_opacity, 60);
+        s.window_opacity = 63;
+        Item::WindowTransparency.adjust(&mut s, -1);
+        assert_eq!(s.window_opacity, 65);
+        // a fraction from the file keeps its percent
+        let l = load_text(r#"{"schemaVersion":12,"windowOpacity":0.63}"#);
+        assert_eq!(l.settings.window_opacity, 63);
+        assert_eq!(l.settings.to_json()["windowOpacity"], 0.63);
+    }
+
+    #[test]
+    fn window_blur_is_off_by_default_and_kept_in_range() {
+        assert_eq!(Settings::default().window_blur, 0);
+        assert_eq!(Settings::default().to_json()["windowBlur"], 0);
+        assert_eq!(Item::WindowBlur.value(&Settings::default()), "Off");
+        assert_eq!(
+            load_text(r#"{"schemaVersion":12,"windowBlur":4}"#).settings.window_blur,
+            4
+        );
+        assert_eq!(
+            load_text(r#"{"schemaVersion":12,"windowBlur":11}"#)
+                .settings
+                .window_blur,
+            0
+        );
+        let mut s = Settings::default();
+        for _ in 0..12 {
+            Item::WindowBlur.adjust(&mut s, 1);
+        }
+        assert_eq!((s.window_blur, Item::WindowBlur.value(&s)), (10, "10 of 10".into()));
+        for _ in 0..12 {
+            Item::WindowBlur.adjust(&mut s, -1);
+        }
+        assert_eq!(s.window_blur, 0);
+    }
+
+    #[test]
+    fn window_overrides_apply_in_range() {
+        let mut s = Settings::default();
+        assert!(s.apply_window_overrides(Some(37), Some(3)));
+        assert_eq!((s.window_opacity, s.window_blur), (63, 3));
+        assert!(s.apply_window_overrides(Some(99), Some(99)));
+        assert_eq!((s.window_opacity, s.window_blur), (30, 10));
+        assert!(!s.apply_window_overrides(None, None));
+        assert_eq!((s.window_opacity, s.window_blur), (30, 10));
     }
 
     #[test]
@@ -1385,6 +1485,6 @@ mod tests {
         assert_eq!(Item::GraphScroll.value(&s), "Smooth");
         Item::GraphScroll.adjust(&mut s, 1);
         assert_eq!(Item::GraphScroll.value(&s), "Efficient — 20/sec");
-        assert_eq!(Item::all().count(), 22);
+        assert_eq!(Item::all().count(), 23);
     }
 }

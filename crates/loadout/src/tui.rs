@@ -128,9 +128,14 @@ fn run_session(
     if let Some(ws) = crate::term::winsize() {
         caps.apply_winsize(ws);
     }
-    let mut app = App::new(loaded.settings, caps.clone(), args.page.as_deref());
+    let mut settings = loaded.settings;
+    let overridden = settings.apply_window_overrides(args.transparency, args.blur);
+    let mut app = App::new(settings, caps.clone(), args.page.as_deref());
     app.settings_path = path;
     app.notice = loaded.errors.first().cloned();
+    if overridden {
+        app.save();
+    }
 
     let (tx, rx) = crossbeam_channel::unbounded();
     let waker = tx.clone();

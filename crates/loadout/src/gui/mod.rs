@@ -3,6 +3,7 @@
 //! images and sized text: on the GPU ([`gpu`], wgpu) when an adapter works, else by
 //! [`paint::paint`] into pixels presented with softbuffer (`LOADOUT_GUI_RENDERER` forces either).
 
+mod backdrop;
 pub mod font;
 pub mod gpu;
 pub mod input;
@@ -453,6 +454,8 @@ struct Running {
     /// the window's last normal (not maximised) placement this session and the monitor configuration it
     /// was under ([`placement::worth_saving`])
     normal: Option<(String, crate::settings::WindowPlacement)>,
+    /// the `windowBlur` level the window was given
+    blur: u32,
 }
 
 /// Whether `event` may leave window contents to repaint: winit merges such an expose with a pending
@@ -739,6 +742,7 @@ impl Running {
                 window.focus_window();
             }
             self.retired = Some(std::mem::replace(&mut self.window, window));
+            self.blur = 0;
             // the pointer and its buttons are the new window's to report
             self.release_buttons();
             self.relayout();
@@ -779,6 +783,10 @@ impl Running {
 
     fn redraw(&mut self, event_loop: &ActiveEventLoop, dump: Option<&Path>, shot: Option<&Path>) -> io::Result<()> {
         self.fall_back_if_gpu_failed(event_loop)?;
+        if self.blur != self.app.settings.window_blur {
+            self.blur = self.app.settings.window_blur;
+            backdrop::set_blur(&self.window, self.blur);
+        }
         // without a display link the present paces the loop: every vsync presents, and the graph clock ticks here
         let paced = self.paced() && self.link.is_none();
         if paced {
@@ -898,6 +906,9 @@ struct Gui {
     loaded: Option<Loaded>,
     settings_path: Option<PathBuf>,
     page: Option<String>,
+    /// `--transparency` and `--blur`
+    transparency: Option<u32>,
+    blur: Option<u32>,
     proxy: EventLoopProxy<UserEvent>,
     dump: Option<PathBuf>,
     shot: Option<PathBuf>,
@@ -946,13 +957,17 @@ impl Gui {
                 }
             }));
         }
-        let loaded = self.loaded.take().unwrap_or_default();
+        let mut loaded = self.loaded.take().unwrap_or_default();
+        let overridden = loaded.settings.apply_window_overrides(self.transparency, self.blur);
         let bg = crate::theme::Theme::new(loaded.settings.tint()).bg_rgb();
         let caps = screen::caps(&screen.metrics, px, bg);
         let mut app = App::new(loaded.settings, caps, self.page.as_deref());
         app.tail_ease_ns = TAIL_EASE.as_nanos() as u64;
         app.settings_path = self.settings_path.take();
         app.notice = loaded.errors.first().cloned();
+        if overridden {
+            app.save();
+        }
         let proxy = Mutex::new(self.proxy.clone());
         let session = Session::start(
             &app,
@@ -989,6 +1004,7 @@ impl Gui {
             last_present: None,
             minimized: false,
             normal: None,
+            blur: 0,
             link,
         })
     }
@@ -1173,6 +1189,8 @@ pub fn run(args: crate::Args) -> io::Result<()> {
         loaded: Some(loaded),
         settings_path: path,
         page: args.page,
+        transparency: args.transparency,
+        blur: args.blur,
         proxy: event_loop.create_proxy(),
         dump: std::env::var_os(DUMP_ENV).filter(|v| !v.is_empty()).map(PathBuf::from),
         shot: std::env::var_os(SHOT_ENV).filter(|v| !v.is_empty()).map(PathBuf::from),

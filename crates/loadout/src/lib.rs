@@ -38,16 +38,23 @@ pub struct Args {
     pub demo: Option<demo::Demo>,
     /// `--help` / `-h`
     pub help: bool,
+    /// `--transparency <percent>`: the window's, set and saved
+    pub transparency: Option<u32>,
+    /// `--blur <0-10>`: of what shows through the window, set and saved
+    pub blur: Option<u32>,
 }
 
 /// `--help` text.
 pub const HELP: &str = "\
-usage: loadout [--gui] [--page <slug>] [--demo[=still]]
+usage: loadout [--gui] [--page <slug>] [--demo[=still]] [--transparency <%>] [--blur <0-10>]
        loadout --dump [--demo]
 
   --gui            open the native window instead of the terminal UI (the default
                    without a terminal on stdin, and on Windows)
   --page <slug>    start page: summary, processes, performance, settings
+  --transparency <%>
+                   window transparency in percent, 0 to 70 (GUI; saved)
+  --blur <0-10>    blur of what shows through the window, 0 = none (GUI; saved)
   --demo           a made-up machine with lively readings (graphs prefilled);
                    default settings, the settings file is neither read nor written,
                    and process actions do nothing
@@ -57,8 +64,8 @@ usage: loadout [--gui] [--page <slug>] [--demo[=still]]
 ";
 
 impl Args {
-    /// Recognises `--page <slug>`, `--page=<slug>`, `--gui`, `--demo[=still]` and `--help`; the first
-    /// item is the program name.
+    /// Recognises `--page`, `--transparency` and `--blur` (each `<flag> <value>` or `<flag>=<value>`),
+    /// `--gui`, `--demo[=still]` and `--help`; the first item is the program name.
     pub fn parse(args: impl IntoIterator<Item = String>) -> Self {
         let mut out = Args::default();
         let mut it = args.into_iter().skip(1);
@@ -69,14 +76,24 @@ impl Args {
                 out.help = true;
             } else if let Some(mode) = demo::Demo::parse(&a) {
                 out.demo = mode;
-            } else if a == "--page" {
-                out.page = it.next();
-            } else if let Some(v) = a.strip_prefix("--page=") {
-                out.page = Some(v.to_string());
+            } else if let Some(v) = value("--page", &a, &mut it) {
+                out.page = Some(v);
+            } else if let Some(v) = value("--transparency", &a, &mut it) {
+                out.transparency = v.parse().ok();
+            } else if let Some(v) = value("--blur", &a, &mut it) {
+                out.blur = v.parse().ok();
             }
         }
         out
     }
+}
+
+/// The value of `flag` when `arg` is `flag=<value>`, or `flag` followed by `<value>`.
+fn value(flag: &str, arg: &str, rest: &mut impl Iterator<Item = String>) -> Option<String> {
+    if arg == flag {
+        return rest.next();
+    }
+    arg.strip_prefix(flag)?.strip_prefix('=').map(str::to_string)
 }
 
 /// Runs the front end `args` ask for until the user quits: the window for `--gui`, always on Windows
@@ -123,5 +140,15 @@ mod tests {
             Some(demo::Demo::Still)
         );
         assert!(parse(&["loadout", "-h"]).help);
+    }
+
+    #[test]
+    fn window_args() {
+        let a = parse(&["loadout", "--gui", "--transparency", "37", "--blur=4"]);
+        assert_eq!((a.transparency, a.blur), (Some(37), Some(4)));
+        let a = parse(&["loadout", "--transparency=20", "--blur", "0"]);
+        assert_eq!((a.transparency, a.blur), (Some(20), Some(0)));
+        let a = parse(&["loadout", "--transparency", "lots", "--blur"]);
+        assert_eq!((a.transparency, a.blur), (None, None));
     }
 }
