@@ -12,8 +12,10 @@ use std::time::Duration;
 #[cfg(unix)]
 use std::time::Instant;
 
-/// Default total time to wait for replies.
-pub const DETECT_TIMEOUT: Duration = Duration::from_millis(200);
+/// Default total time to wait for replies. Detection ends at the primary attributes reply, which every
+/// terminal of note sends; this bounds only a terminal that sends none. A reply after the deadline loses
+/// every capability, the theme background with them, so the bound is generous for a loaded machine.
+pub const DETECT_TIMEOUT: Duration = Duration::from_secs(1);
 
 const GRAPHICS_PROBE_ID: u32 = 31;
 const SHM_PROBE_ID: u32 = 32;
