@@ -42,7 +42,9 @@ use screen::Screen;
 
 /// Test seam: after each presented frame the grid is written here as text.
 pub const DUMP_ENV: &str = "LOADOUT_GUI_DUMP";
-/// Test seam: while `<path>.req` exists, the next presented frame is written to `<path>` as a PNG.
+/// Test seam: while `<path>.req` exists, the next presented frame is written to `<path>` as a PNG. While
+/// `<path>.hold` exists nothing new is presented, and requests are served from the frame on screen: a screen
+/// copy then shows the same frame as the shots around it.
 pub const SHOT_ENV: &str = "LOADOUT_GUI_SHOT";
 /// Test seam: on the GPU renderer, the device is destroyed (as a driver reset would) after this many
 /// presented frames, so the switch to the CPU painter can be checked on a real window.
@@ -82,6 +84,13 @@ pub fn shot_request(path: &Path) -> PathBuf {
     let mut req = path.as_os_str().to_owned();
     req.push(".req");
     PathBuf::from(req)
+}
+
+/// The hold file of a screenshot path: `<path>.hold`.
+pub fn shot_hold(path: &Path) -> PathBuf {
+    let mut hold = path.as_os_str().to_owned();
+    hold.push(".hold");
+    PathBuf::from(hold)
 }
 
 /// Serves a pending screenshot request: when `<path>.req` exists, writes `png()` to `path`
@@ -165,6 +174,9 @@ pub struct DumpHeader<'a> {
     pub renderer: &'a str,
     /// the window shows `windowOpacity`
     pub transparent: bool,
+    /// the `windowBlur` level set and the level shown (none behind an inactive window on Windows); `None` where
+    /// the window system cannot blur
+    pub blur: Option<(u32, u32)>,
     pub grid: (u16, u16),
     /// cells the graph images cover: (col, row, width, height)
     pub images: Vec<(u16, u16, u16, u16)>,
@@ -181,6 +193,7 @@ pub fn dump_text(h: &DumpHeader<'_>, rows: &[String]) -> String {
         display,
         renderer,
         transparent,
+        blur,
         grid,
         images,
         cell: ((cw, ch), (cx, cy)),
@@ -189,6 +202,10 @@ pub fn dump_text(h: &DumpHeader<'_>, rows: &[String]) -> String {
         frame,
     } = h;
     let transparent = if *transparent { "yes" } else { "no" };
+    let blur = blur.map_or_else(
+        || "unavailable".to_string(),
+        |(level, shown)| format!("available, level {level}, shown {shown}"),
+    );
     let images = if images.is_empty() {
         "-".to_string()
     } else {
@@ -196,7 +213,7 @@ pub fn dump_text(h: &DumpHeader<'_>, rows: &[String]) -> String {
         images.iter().map(at).collect::<Vec<_>>().join(" ")
     };
     let mut s = format!(
-        "display: {display}\nrenderer: {renderer}\ntransparent: {transparent}\nsize: {}x{} {}x{} scale {scale}\n\
+        "display: {display}\nrenderer: {renderer}\ntransparent: {transparent}\nblur: {blur}\nsize: {}x{} {}x{} scale {scale}\n\
          cell: {cw}x{ch} at {cx},{cy}\nimages: {images}\nframe: {frame}\n",
         grid.0, grid.1, px.0, px.1
     );
@@ -467,8 +484,7 @@ struct Running {
     /// the window's last normal (not maximised) placement this session and the monitor configuration it
     /// was under ([`placement::worth_saving`])
     normal: Option<(String, crate::settings::WindowPlacement)>,
-    /// the `windowBlur` level the window was given
-    blur: u32,
+    backdrop: backdrop::Backdrop,
 }
 
 /// Whether `event` may leave window contents to repaint: winit merges such an expose with a pending
@@ -755,7 +771,7 @@ impl Running {
                 window.focus_window();
             }
             self.retired = Some(std::mem::replace(&mut self.window, window));
-            self.blur = 0;
+            self.backdrop = backdrop::Backdrop::new(&self.window);
             // the pointer and its buttons are the new window's to report
             self.release_buttons();
             self.relayout();
@@ -796,10 +812,15 @@ impl Running {
 
     fn redraw(&mut self, event_loop: &ActiveEventLoop, dump: Option<&Path>, shot: Option<&Path>) -> io::Result<()> {
         self.fall_back_if_gpu_failed(event_loop)?;
-        if self.blur != self.app.settings.window_blur {
-            self.blur = self.app.settings.window_blur;
-            backdrop::set_blur(&self.window, self.blur);
+        if let Some(path) = shot.filter(|p| shot_hold(p).exists()) {
+            // as if drawn: an animating page waits its frame instead of asking again at once
+            self.dirty = false;
+            self.last_draw = Some(Instant::now());
+            return self.shot(path);
         }
+        // a changed blur shows from the next present on
+        self.exposed |= self.backdrop.sync(&self.window, self.app.settings.window_blur);
+        self.app.window_blur = Some(self.backdrop.available());
         // without a display link the present paces the loop: every vsync presents, and the graph clock ticks here
         let paced = self.paced() && self.link.is_none();
         if paced {
@@ -882,6 +903,10 @@ impl Running {
                     display: self.display,
                     renderer: &self.renderer,
                     transparent: matches!(&self.output, Output::Gpu(p) if p.translucent()),
+                    blur: self
+                        .backdrop
+                        .available()
+                        .then(|| (self.app.settings.window_blur, self.backdrop.shown())),
                     grid: self.screen.grid(),
                     images: self
                         .app
@@ -1007,6 +1032,7 @@ impl Gui {
             }),
         )?;
         app.resize(screen.grid().0);
+        let backdrop = backdrop::Backdrop::new(&window);
         Ok(Running {
             window,
             retired: None,
@@ -1033,7 +1059,7 @@ impl Gui {
             last_present: None,
             minimized: false,
             normal: None,
-            blur: 0,
+            backdrop,
             link,
         })
     }
@@ -1045,6 +1071,14 @@ impl Gui {
 }
 
 impl ApplicationHandler<UserEvent> for Gui {
+    /// Ends the session while the display connection is still open: what holds on to it (the window, its
+    /// surfaces, the blur's Wayland objects) must go before the event loop closes it.
+    fn exiting(&mut self, _: &ActiveEventLoop) {
+        if let Some(r) = self.running.take() {
+            r.session.shutdown();
+        }
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.running.is_some() || self.error.is_some() {
             return;
@@ -1142,7 +1176,13 @@ impl ApplicationHandler<UserEvent> for Gui {
                     r.on_input(ev);
                 }
             }
+            WindowEvent::Focused(true) => {
+                r.backdrop.set_focused(true);
+                r.dirty = true;
+            }
             WindowEvent::Focused(false) => {
+                r.backdrop.set_focused(false);
+                r.dirty = true;
                 r.release_buttons();
                 r.mods = ModifiersState::empty();
                 r.mouse.mods = input::modifiers(r.mods);
@@ -1186,11 +1226,17 @@ impl ApplicationHandler<UserEvent> for Gui {
         if redraw_due(animating, r.last_draw, now) {
             r.dirty = true;
         }
+        // the window system started or stopped offering blur (Xwayland come up, transparency effects toggled)
+        if r.app.window_blur != Some(r.backdrop.available()) {
+            r.dirty = true;
+        }
         // a screenshot request is served at a redraw, even of a frame that never changes (`--demo=still`)
         let shot = self.shot.as_deref();
         if shot.is_some_and(|p| shot_request(p).exists()) {
             r.dirty = true;
         }
+        // a held screen presents nothing, so the paced loop waits too
+        let paced = paced && !shot.is_some_and(|p| shot_hold(p).exists());
         let vsync_wait = paced_redraw_at(paced, r.last_present, r.refresh).filter(|&t| t > now);
         if r.dirty || (paced && vsync_wait.is_none()) {
             r.window.request_redraw();
@@ -1227,7 +1273,11 @@ pub fn run(args: crate::Args) -> io::Result<()> {
         error: None,
     };
     let result = event_loop.run_app(&mut gui).map_err(gui_error);
+    // the loop ended without `exiting` (an error out of it): the display is closed, so the blur's Wayland
+    // objects on it are left alone
     if let Some(r) = gui.running.take() {
+        #[cfg(all(unix, not(target_os = "macos")))]
+        std::mem::forget(r.backdrop);
         r.session.shutdown();
     }
     match gui.error.take() {
@@ -1597,6 +1647,7 @@ mod tests {
                 display: "appkit",
                 renderer: "gpu Metal Apple M1",
                 transparent: true,
+                blur: Some((3, 0)),
                 grid: (110, 34),
                 images: vec![(2, 7, 46, 6), (50, 3, 10, 1)],
                 cell: ((17, 35), (9, 9)),
@@ -1608,7 +1659,7 @@ mod tests {
         );
         assert_eq!(
             t,
-            "display: appkit\nrenderer: gpu Metal Apple M1\ntransparent: yes\nsize: 110x34 1280x800 scale 2\n\
+            "display: appkit\nrenderer: gpu Metal Apple M1\ntransparent: yes\nblur: available, level 3, shown 0\nsize: 110x34 1280x800 scale 2\n\
              cell: 17x35 at 9,9\nimages: 2,7 46x6 50,3 10x1\nframe: 3\nLOADOUT\n\nx\n"
         );
         let dir = std::env::temp_dir().join(format!("loadout-dump-{}", std::process::id()));
@@ -1627,6 +1678,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let shot = dir.join("shot.png");
         assert_eq!(shot_request(&shot), dir.join("shot.png.req"));
+        assert_eq!(shot_hold(&shot), dir.join("shot.png.hold"));
         let calls = std::cell::Cell::new(0);
         let png = || {
             calls.set(calls.get() + 1);

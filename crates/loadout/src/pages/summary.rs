@@ -1202,6 +1202,7 @@ mod tests {
                 focused: true,
                 now_ns: 0,
                 gauges: &mut gauges,
+                window_blur: None,
             };
             page.draw(f, f.area(), &mut ctx);
         })
@@ -1400,6 +1401,7 @@ mod tests {
                     focused: true,
                     now_ns,
                     gauges,
+                    window_blur: None,
                 };
                 page.draw(f, f.area(), &mut ctx);
             })

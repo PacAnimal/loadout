@@ -58,10 +58,11 @@ $script:launched = $null
 # are ours by their script paths
 function StopOurs($dir) {
     $exe = Join-Path $dir 'loadout.exe'
+    $pattern = Join-Path $dir 'pattern.exe'
     $agent = Join-Path $dir 'agent.ps1'
     $cmd = Join-Path $dir 'run.cmd'
     Get-CimInstance Win32_Process | Where-Object {
-        $_.ProcessId -ne $PID -and ($_.ProcessId -eq $script:launched -or $_.ExecutablePath -ieq $exe -or
+        $_.ProcessId -ne $PID -and ($_.ProcessId -eq $script:launched -or $_.ExecutablePath -ieq $exe -or $_.ExecutablePath -ieq $pattern -or
             $_.CommandLine -like "*$agent*" -or $_.CommandLine -like "*$cmd*")
     } | ForEach-Object {
         Write-Output "   gui smoke: stopping pid $($_.ProcessId) ($($_.Name))"
@@ -89,9 +90,11 @@ function WaitFor([int]$Secs, [string]$What, [scriptblock]$Check) {
     $end = [DateTime]::UtcNow.AddSeconds($Secs)
     while (-not (& $Check)) {
         if ([DateTime]::UtcNow -ge $end) {
-            [Console]::Error.WriteLine("   run.cmd was started as pid $script:launched in session $script:session")
-            $dump = ReadShared (Join-Path $script:dir 'dump.txt')
-            if ($dump) { [Console]::Error.WriteLine("   last dump:`n$dump") }
+            if ($script:dir) {
+                [Console]::Error.WriteLine("   run.cmd was started as pid $script:launched in session $script:session")
+                $dump = ReadShared (Join-Path $script:dir 'dump.txt')
+                if ($dump) { [Console]::Error.WriteLine("   last dump:`n$dump") }
+            }
             Fail "no $What within ${Secs}s"
         }
         Start-Sleep -Milliseconds 200
@@ -164,7 +167,8 @@ function Launch([string]$Command) {
 }
 
 # one run of loadout.exe in the desktop session: gpu (the default renderer), fallback (the GPU device destroyed
-# after 3 frames) or cpu (the CPU painter from the start)
+# after 3 frames), cpu (the CPU painter from the start), settings (the Settings page's step arrows clicked), or
+# blur0 / blur5 (--demo --transparency 50 at --blur 0 or 5 over the pattern example, judged by blurcheck after both)
 function Smoke([string]$Mode) {
     $script:dir = if ($Mode -eq 'gpu') { $base } else { "$base-$Mode" }
     $script:launched = $null
@@ -188,6 +192,16 @@ function Smoke([string]$Mode) {
     [IO.File]::WriteAllText((Here 'run.cmd'), $cmd)
     if ($Mode -eq 'fallback') { [IO.File]::WriteAllText((Here 'fail-gpu-after.txt'), "3`r`n") }
     if ($Mode -eq 'cpu') { [IO.File]::WriteAllText((Here 'renderer.txt'), "cpu`r`n") }
+    # --demo, not --demo=still: the checks below want a window that keeps presenting
+    if ($Mode -eq 'settings') { [IO.File]::WriteAllText((Here 'args.txt'), "--demo --page settings`r`n") }
+    if ($Mode -like 'blur*') {
+        [IO.File]::WriteAllText((Here 'args.txt'), "--demo --transparency 50 --blur $($Mode.Substring(4))`r`n")
+        try {
+            Copy-Item -LiteralPath (Join-Path $root 'target\debug\examples\pattern.exe') -Destination $script:dir
+        } catch {
+            Fail 'no target\debug\examples\pattern.exe to run'
+        }
+    }
     # the desktop user runs loadout and the agent here and must be able to write
     icacls $script:dir /grant "${User}:(OI)(CI)M" /grant 'SYSTEM:(OI)(CI)F' /T /Q | Out-Null
     if ($LASTEXITCODE -ne 0) { Fail "could not grant $User access to $script:dir" }
@@ -209,7 +223,7 @@ function Smoke([string]$Mode) {
     $first = Frame
     WaitFor 30 "frame after $first (the window stopped redrawing)" { (Running) -and (LaterFrame $first) }
     Write-Output "   frames $first -> $(Frame)"
-    if ($Mode -eq 'gpu') {
+    if ($Mode -notin 'fallback', 'cpu') {
         # graphics-accelerated: wgpu on the hardware adapter, or WARP in a session without one
         $r = Renderer
         if (-not $r.StartsWith('gpu ')) {
@@ -222,6 +236,18 @@ function Smoke([string]$Mode) {
             Fail "dump says 'transparent: $(if ($t) { $t[1] } else { '<none>' })', expected 'transparent: yes'"
         }
         Write-Output "   transparent: yes"
+        if ($Mode -like 'blur*') {
+            # the level set; what is shown follows the focus, which agent.ps1 settles before each copy
+            $want = "available, level $($Mode.Substring(4))"
+            $b = DumpLine '^blur: (.*)$'
+            if (-not $b -or -not $b[1].StartsWith("$want, shown ")) {
+                Fail ("dump says 'blur: $(if ($b) { $b[1] } else { '<none>' })', expected 'blur: $want': Windows has " +
+                    'transparency effects off in this session (UISettings.AdvancedEffectsEnabled), as over Remote ' +
+                    'Desktop or after a Remote Desktop logon; turn on Settings > Personalisation > Colours > ' +
+                    'Transparency effects, with no Remote Desktop client attached')
+            }
+            Write-Output "   blur: $want"
+        }
     } elseif ($Mode -eq 'cpu') {
         $r = Renderer
         if ($r -ne 'cpu') { Fail "dump says 'renderer: $(if ($r) { $r } else { '<none>' })', expected 'renderer: cpu'" }
@@ -271,9 +297,14 @@ function Smoke([string]$Mode) {
         if ($clip.Count -ne 4) { Fail 'agent.ps1 wrote no window-clip.txt' }
         $shots = 'window.png', 'canvas-ref.png', 'canvas-prev.png', 'canvas-before.png', 'canvas-after.png' |
             ForEach-Object { Here $_ }
-        $cmp = (Helper 'compare-shot.ps1' @shots @clip (Here 'backdrop.png') 2>&1 | Out-String).Trim()
+        # a blurred window does not show the desktop as it is behind it
+        # @( ): an if yields a lone path as a string, which splatting refuses
+        $backdrop = @(if ($Mode -ne 'blur5') { Here 'backdrop.png' })
+        $cmp = (Helper 'compare-shot.ps1' @shots @clip @backdrop 2>&1 | Out-String).Trim()
         $crc = $LASTEXITCODE
         if ($crc -ne 2) { break }
+        # the Settings page shows little that changes by itself; the clicks below show the window is live
+        if ($Mode -eq 'settings') { $crc = 0; $cmp += '; a still page: liveness is the clicks'; break }
         Write-Output "   capture ${attempt}: $cmp; capturing again"
     }
     if ($why.StartsWith('captured ')) {
@@ -289,6 +320,12 @@ function Smoke([string]$Mode) {
     } else {
         Write-Output "   window capture skipped: $why"
     }
+
+    if ($Mode -eq 'settings' -or $Mode -like 'blur*') {
+        if (-not $why.StartsWith('captured ')) { Fail "the $Mode run needs the window on screen: $why" }
+    }
+    if ($Mode -eq 'settings') { SettingsClicks }
+    if ($Mode -eq 'blur5') { InactiveCapture }
 
     Running | Out-Null
     Touch 'close.req'
@@ -312,14 +349,121 @@ function Smoke([string]$Mode) {
     }
 }
 
+# the Window transparency row of the Settings page, as the dump shows it
+function TransparencyRow {
+    foreach ($l in (Text 'dump.txt') -split "`n") { if ($l.Contains('Window transparency')) { return $l } }
+    ''
+}
+# a click on GLYPH (a step arrow) of that row, through agent.ps1, in client pixels from the dump's cell grid
+function ClickArrow([string]$Glyph) {
+    $cell = DumpLine '^cell: (\d+)x(\d+) at (\d+),(\d+)$'
+    if (-not $cell) { Fail "the dump has no 'cell: WxH at X,Y' line" }
+    $rows = @(((Text 'dump.txt') -split "`n") | Where-Object { $_ -notmatch '^[a-z]+: ' })
+    $row = [array]::FindIndex([string[]]$rows, [Predicate[string]] { param($l) $l.Contains('Window transparency') })
+    $col = if ($row -ge 0) { $rows[$row].IndexOf($Glyph) } else { -1 }
+    if ($col -lt 0) { Fail "no $Glyph on the Window transparency row" }
+    $x = [int]$cell[3] + $col * [int]$cell[1] + [int][math]::Floor([int]$cell[1] / 2)
+    $y = [int]$cell[4] + $row * [int]$cell[2] + [int][math]::Floor([int]$cell[2] / 2)
+    foreach ($f in 'click.ok', 'click.err') { Remove-Item -Force -LiteralPath (Here $f) -ErrorAction SilentlyContinue }
+    [IO.File]::WriteAllText((Here 'click.req'), "$x $y")
+    WaitFor 30 'click answer from agent.ps1' { (Running) -and ((Exists 'click.ok') -or (Exists 'click.err')) }
+    if (Exists 'click.err') { Fail "could not click $Glyph at $x,${y}: $(Text 'click.err')" }
+}
+# a second screen copy of the blur run with the focus on the pattern window: Windows draws every blur backdrop
+# solid behind an inactive window, so loadout must have dropped it. The first copy is kept as window-active.png,
+# canvas-active.png and clip-active.txt, the second as window-inactive.png, canvas-inactive.png, clip-inactive.txt
+function InactiveCapture {
+    Copy-Item -Force -LiteralPath (Here 'window.png') -Destination (Here 'window-active.png')
+    Copy-Item -Force -LiteralPath (Here 'canvas-after.png') -Destination (Here 'canvas-active.png')
+    Copy-Item -Force -LiteralPath (Here 'window-clip.txt') -Destination (Here 'clip-active.txt')
+    foreach ($f in 'capture.ok', 'capture.err', 'window.txt', 'window-clip.txt') {
+        Remove-Item -Force -LiteralPath (Here $f) -ErrorAction SilentlyContinue
+    }
+    [IO.File]::WriteAllText((Here 'capture.req'), 'inactive')
+    WaitFor 60 'capture answer from agent.ps1 (focus on the pattern)' {
+        (Running) -and ((Exists 'capture.ok') -or (Exists 'capture.err'))
+    }
+    if (Exists 'capture.err') { Fail "could not capture the window with the focus elsewhere: $(Text 'capture.err')" }
+    $why = (Text 'window.txt').Trim()
+    if (-not $why.StartsWith('captured ')) { Fail "the window with the focus elsewhere was not captured: $why" }
+    Copy-Item -Force -LiteralPath (Here 'window.png') -Destination (Here 'window-inactive.png')
+    Copy-Item -Force -LiteralPath (Here 'canvas-after.png') -Destination (Here 'canvas-inactive.png')
+    Copy-Item -Force -LiteralPath (Here 'window-clip.txt') -Destination (Here 'clip-inactive.txt')
+    Write-Output "   window capture with the focus on the pattern: $why"
+}
+function SettingsClicks {
+    WaitFor 15 "settings page shows 'Window transparency (GUI) ‹ 15 % ›'" { (TransparencyRow).Contains('‹ 15 % ›') }
+    ClickArrow '‹'
+    WaitFor 10 'a click on ‹ steps the transparency down to 10 %' { (Running) -and (TransparencyRow).Contains('‹ 10 % ›') }
+    Write-Output '   a click on ‹ stepped the transparency down to 10 %'
+    ClickArrow '›'
+    WaitFor 10 'a click on › steps it back up to 15 %' { (Running) -and (TransparencyRow).Contains('‹ 15 % ›') }
+    Write-Output '   a click on › stepped it back up to 15 %'
+}
+
+# the desktop user's session onto the physical console when it is a Remote Desktop one: Windows draws no blur
+# there (transparency effects off), and a remote client gets in the way of the window's input and capture
+function ToConsole {
+    $line = (query session 2>&1 | Out-String) -split "`r?`n" | Where-Object {
+        $f = ($_.Trim() -split '\s+'); $f.Count -ge 2 -and ($f[1] -ieq $bare -or $f[0].TrimStart('>') -ieq $bare)
+    } | Select-Object -First 1
+    if (-not $line) { Fail "'$bare' has no session to move to the console" }
+    $f = $line.Trim().TrimStart('>') -split '\s+'
+    $id = if ($f[0] -ieq 'console' -or $f[0] -like 'rdp-tcp*') { $f[2] } else { $f[1] }
+    $locked = @(Get-Process LogonUI -ErrorAction SilentlyContinue | Where-Object SessionId -eq ([int]$id)).Count -gt 0
+    if ($f[0] -ieq 'console') {
+        if ($locked) {
+            Fail ("session $id is on the console and locked, where tscon cannot reach it: sign it in once over " +
+                'Remote Desktop (run-tests.sh does with LOADOUT_WINDOWS_VIEWER), or unlock it at the box')
+        }
+        Write-Output "   session $id is on the console"
+        return
+    }
+    tscon $id /dest:console | Out-Null
+    if ($LASTEXITCODE -ne 0) { Fail "tscon could not move session $id to the console" }
+    # disconnected again when done (finally below): a session the lane moved is not left signed in at the box
+    $script:consoleId = $id
+    WaitFor 15 "session $id on the console" {
+        ((query session 2>&1 | Out-String) -split "`r?`n" | Where-Object { $_ -match "^\s*>?console\s+$bare\s+$id\s" }).Count -gt 0
+    }
+    Write-Output "   session $id moved to the console from $(if ($f[0] -like 'rdp-tcp*') { $f[0] } else { 'disconnected' })"
+}
+
 try {
     # a leftover from an interrupted run would hold files open in either run's directory
     Get-ScheduledTask -TaskName 'loadout-gui-smoke-*' -ErrorAction SilentlyContinue |
         Unregister-ScheduledTask -Confirm:$false
-    foreach ($d in $base, "$base-fallback", "$base-cpu") { StopOurs $d | Out-Null }
+    $modes = 'gpu', 'fallback', 'cpu', 'settings', 'blur0', 'blur5'
+    foreach ($m in $modes) { StopOurs $(if ($m -eq 'gpu') { $base } else { "$base-$m" }) | Out-Null }
+    ToConsole
     Smoke 'gpu'
     Smoke 'fallback'
     Smoke 'cpu'
+    Smoke 'settings'
+    Smoke 'blur0'
+    Smoke 'blur5'
+    # the blur runs' screen copies, each against its own frame where the copy sits in it
+    $b0 = "$base-blur0"; $b5 = "$base-blur5"
+    $clip = { param($d, $f) (Get-Content -Raw -LiteralPath (Join-Path $d $f)).Trim() }
+    $at = { param($d, $f) $c = (& $clip $d $f) -split '\s+'; "$($c[0]),$($c[1])" }
+    foreach ($f in 'clip-active.txt', 'clip-inactive.txt') {
+        # the same place over the pattern each time, so the copies see the same bands
+        if ((& $clip $b0 'window-clip.txt') -ne (& $clip $b5 $f)) {
+            Fail "loadout's window moved between the blur runs: $(& $clip $b0 'window-clip.txt'), then $(& $clip $b5 $f)"
+        }
+    }
+    $judge = {
+        param($copy, $frame, $clipFile, $more)
+        (& (Join-Path $root 'target\debug\examples\blurcheck.exe') compare (Join-Path $b0 'window.png') `
+            "$(Join-Path $b0 'canvas-after.png')@$(& $at $b0 'window-clip.txt')" (Join-Path $b5 $copy) `
+            "$(Join-Path $b5 $frame)@$(& $at $b5 $clipFile)" @more 2>&1 | Out-String).Trim()
+    }
+    $verdict = & $judge 'window-active.png' 'canvas-active.png' 'clip-active.txt' @()
+    if ($LASTEXITCODE -ne 0) { Fail "blurcheck: $verdict" }
+    Write-Output "   blur: $verdict"
+    $verdict = & $judge 'window-inactive.png' 'canvas-inactive.png' 'clip-inactive.txt' @('--unblurred')
+    if ($LASTEXITCODE -ne 0) { Fail "blurcheck, the focus elsewhere: $verdict" }
+    Write-Output "   blur, the focus elsewhere: $verdict"
 } catch [SmokeFailure] {
     [Console]::Error.WriteLine("   gui smoke: $($_.Exception.Message)")
     exit 1
@@ -328,4 +472,6 @@ try {
     exit 1
 } finally {
     Cleanup
+    # a session the lane moved to the console goes back to disconnected, as it was
+    if ($script:consoleId) { tsdiscon $script:consoleId 2>&1 | Out-Null }
 }

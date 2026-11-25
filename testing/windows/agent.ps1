@@ -1,9 +1,11 @@
 # Runs beside loadout.exe in the desktop user's session (started by run.cmd). gui-smoke.ps1 runs as SYSTEM in
 # session 0, where no window of this session is visible, so it asks for things by dropping request files here:
 #   capture.req  a real screen copy of loadout's window: window.png (and backdrop.png, the same region with the
-#                window hidden) when this session is connected (Active),
+#                window hidden) when this session is connected (Active); "inactive" in it: with the focus on
+#                the pattern window instead, loadout still in front of it,
 #                unlocked, and loadout's window is in front, else window.txt saying why it was skipped;
 #                answered with capture.ok, or capture.err when the window could not be shown in front
+#   click.req    "X Y": a left click at client pixel X, Y of loadout's window, raised first: click.ok or click.err
 #   close.req    close the window: answered with close.ok or close.err
 #   agent.stop   stop at once (gui-smoke.ps1's cleanup)
 # It runs until loadout has exited (run.cmd writes rc.txt), loadout.exe is gone for a grace period, or
@@ -113,6 +115,10 @@ public static class LoadoutWin {
 	[DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int index);
 	[DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr h, int attr, ref int value, int size);
 	[DllImport("dwmapi.dll")] public static extern int DwmFlush();
+	[DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+	[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+	[DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+	[DllImport("user32.dll")] public static extern void mouse_event(uint flags, int dx, int dy, uint data, UIntPtr extra);
 
 	// the visible top-level windows of process pid that no other window owns, that are not tool windows
 	// and have a client area: an app window, not a helper (winit's own "Winit Thread Event Target" is
@@ -171,10 +177,26 @@ public static class LoadoutWin {
 # display (RDP from a Retina Mac is usually 200 %) would give logical coordinates and a logical-size copy
 if (-not [LoadoutWin]::SetProcessDpiAwarenessContext([IntPtr](-4))) { [void][LoadoutWin]::SetProcessDPIAware() }
 
+# Window $h in front: restored, raised (a topmost round trip raises it even when the foreground lock refuses
+# SetForegroundWindow to a background process)
+function Raise($h) {
+	[void][LoadoutWin]::ShowWindow($h, $(if ([LoadoutWin]::IsIconic($h)) { 9 } else { 5 }))  # SW_RESTORE / SW_SHOW
+	[void][LoadoutWin]::SetForegroundWindow($h)
+	if ([LoadoutWin]::GetForegroundWindow() -ne $h) {
+		# refused (the foreground lock): an Alt tap lets this background process hand the foreground on; only
+		# then, as a lone Alt can put a window in menu mode
+		[LoadoutWin]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero); [LoadoutWin]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)
+		[void][LoadoutWin]::SetForegroundWindow($h)
+	}
+	$flags = 0x0001 -bor 0x0002 -bor 0x0040  # SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW
+	[void][LoadoutWin]::SetWindowPos($h, [IntPtr](-1), 0, 0, 0, 0, $flags)  # HWND_TOPMOST
+	[void][LoadoutWin]::SetWindowPos($h, [IntPtr](-2), 0, 0, 0, 0, $flags)  # HWND_NOTOPMOST
+}
+
 # A screen copy of loadout's client area into window.png, or the reason it was not taken in window.txt.
 # CopyFromScreen copies what the desktop shows, so a window that presents nothing visible is caught, which
 # loadout's own canvas screenshot cannot do; it needs a connected, unlocked session with the window in front.
-function Capture {
+function Capture([bool]$Inactive) {
 	$p = Loadout
 	$session = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
 	if ([LoadoutWin]::State($session) -ne 0) { Answer 'window.txt' 'session disconnected'; return }
@@ -182,14 +204,52 @@ function Capture {
 	if ([LoadoutWin]::Locked() -or $logonui) { Answer 'window.txt' 'session locked'; return }
 	$h = Window $p
 	Log "capture: loadout pid $($p.Id), window $h"
-	# in front: restored, raised (a topmost round trip raises it even when the foreground lock refuses
-	# SetForegroundWindow to a background process); then a frame presented after the raise is awaited
+	# in front, then a frame presented after the raise is awaited
 	$before = Frame
-	[void][LoadoutWin]::ShowWindow($h, $(if ([LoadoutWin]::IsIconic($h)) { 9 } else { 5 }))  # SW_RESTORE / SW_SHOW
-	[void][LoadoutWin]::SetForegroundWindow($h)
-	$flags = 0x0001 -bor 0x0002 -bor 0x0040  # SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW
-	[void][LoadoutWin]::SetWindowPos($h, [IntPtr](-1), 0, 0, 0, 0, $flags)  # HWND_TOPMOST
-	[void][LoadoutWin]::SetWindowPos($h, [IntPtr](-2), 0, 0, 0, 0, $flags)  # HWND_NOTOPMOST
+	Raise $h
+	# a window larger than the work area (its default size on a small or high-scale screen) is maximised: the
+	# copy must show all of the client area
+	$cr = New-Object LoadoutWin+RECT
+	$wmi = New-Object LoadoutWin+MONITORINFO
+	$wmi.cbSize = [System.Runtime.InteropServices.Marshal]::SizeOf($wmi)
+	if ([LoadoutWin]::GetClientRect($h, [ref]$cr) -and
+		[LoadoutWin]::GetMonitorInfo([LoadoutWin]::MonitorFromWindow($h, 2), [ref]$wmi) -and
+		(($cr.Right - $cr.Left) -gt ($wmi.rcWork.Right - $wmi.rcWork.Left) -or
+			($cr.Bottom - $cr.Top) -gt ($wmi.rcWork.Bottom - $wmi.rcWork.Top))) {
+		Log 'capture: the window is larger than the work area, maximising it'
+		[void][LoadoutWin]::ShowWindow($h, 3)  # SW_MAXIMIZE
+	}
+	if ($Inactive) {
+		# the foreground to the pattern window (testing/windows/run.cmd's), loadout still above it
+		$pat = Get-Process pattern -ErrorAction SilentlyContinue | Where-Object Path -eq (Here 'pattern.exe') |
+			Select-Object -First 1
+		if (-not $pat -or $pat.MainWindowHandle -eq [IntPtr]::Zero) { throw 'no pattern window to give the focus to' }
+		[LoadoutWin]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero); [LoadoutWin]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)
+		[void][LoadoutWin]::SetForegroundWindow($pat.MainWindowHandle)
+		$flags = 0x0001 -bor 0x0002 -bor 0x0010 -bor 0x0040  # SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_SHOWWINDOW
+		[void][LoadoutWin]::SetWindowPos($h, [IntPtr](-1), 0, 0, 0, 0, $flags)  # HWND_TOPMOST
+		[void][LoadoutWin]::SetWindowPos($h, [IntPtr](-2), 0, 0, 0, 0, $flags)  # HWND_NOTOPMOST
+		if ([LoadoutWin]::GetForegroundWindow() -eq $h) { throw 'loadout kept the focus' }
+	}
+	# with blur set, the copy waits for loadout to have shown it for this focus (Windows blurs only behind the
+	# focused window): the level set when focused, none when not, as the dump reports it after its present
+	$until = (Get-Date).AddSeconds(10)
+	while ($null -eq ($set = Blur)) {
+		if ((Get-Date) -ge $until) { throw 'the dump could not be read within 10 s' }
+		Start-Sleep -Milliseconds 50
+	}
+	if ($set.Count -eq 2 -and $set[0] -gt 0) {
+		if (-not $Inactive -and [LoadoutWin]::GetForegroundWindow() -ne $h) { throw 'loadout did not get the focus' }
+		$want = if ($Inactive) { 0 } else { $set[0] }
+		$until = (Get-Date).AddSeconds(10)
+		# $null: the read met loadout's rename of the dump, so not yet
+		while (-not ($b = Blur) -or $b[1] -ne $want) {
+			if ((Get-Date) -ge $until) {
+				throw "the dump does not show blur $want for this focus within 10 s: $(if ($b) { $b -join ', ' } else { '<none>' })"
+			}
+			Start-Sleep -Milliseconds 50
+		}
+	}
 	# a deadline poll of the real condition, not a sleep: the dump's frame count moves past $before
 	$until = (Get-Date).AddSeconds(5)
 	while ((Frame) -le $before) {
@@ -259,26 +319,34 @@ function Capture {
 	}
 	$until = (Get-Date).AddSeconds(30)
 	$tries = 0
-	while ($true) {
-		$tries++
-		Shot 'canvas-prev.png'
-		$prev = Frame
-		Shot 'canvas-before.png'
-		$shown = Frame
-		$bmp = New-Object System.Drawing.Bitmap $cw, $ch
-		try {
-			$g = [System.Drawing.Graphics]::FromImage($bmp)
-			try { $g.CopyFromScreen($x0, $y0, 0, 0, $bmp.Size) } finally { $g.Dispose() }
-			Shot 'canvas-after.png'
-			$now = Frame
-			if ($prev -ge 0 -and ($shown - $prev) -le 1 -and ($now - $shown) -le 1) {
-				$bmp.Save((Here 'window.tmp.png'), [System.Drawing.Imaging.ImageFormat]::Png)
-				break
+	# loadout holds its frame meanwhile (canvas.png.hold, LOADOUT_GUI_SHOT's seam), so the copy and the shots
+	# around it show one frame whatever loadout's frame rate; DWM composes it twice before the copy
+	Answer 'canvas.png.hold' 'agent'
+	[void][LoadoutWin]::DwmFlush(); [void][LoadoutWin]::DwmFlush()
+	try {
+		while ($true) {
+			$tries++
+			Shot 'canvas-prev.png'
+			$prev = Frame
+			Shot 'canvas-before.png'
+			$shown = Frame
+			$bmp = New-Object System.Drawing.Bitmap $cw, $ch
+			try {
+				$g = [System.Drawing.Graphics]::FromImage($bmp)
+				try { $g.CopyFromScreen($x0, $y0, 0, 0, $bmp.Size) } finally { $g.Dispose() }
+				Shot 'canvas-after.png'
+				$now = Frame
+				if ($prev -ge 0 -and ($shown - $prev) -le 1 -and ($now - $shown) -le 1) {
+					$bmp.Save((Here 'window.tmp.png'), [System.Drawing.Imaging.ImageFormat]::Png)
+					break
+				}
+			} finally { $bmp.Dispose() }
+			if ((Get-Date) -ge $until) {
+				throw "no clean screen copy in $tries tries in 30 s (last: frames $prev, $shown, $now)"
 			}
-		} finally { $bmp.Dispose() }
-		if ((Get-Date) -ge $until) {
-			throw "no clean screen copy in $tries tries in 30 s (last: frames $prev, $shown, $now)"
 		}
+	} finally {
+		Remove-Item -Force -LiteralPath (Here 'canvas.png.hold') -ErrorAction SilentlyContinue
 	}
 	# what shows through the translucent window: the same region with the window hidden, without DWM's hide
 	# animation, once DWM has composed the desktop without it (two composition passes)
@@ -303,6 +371,21 @@ function Capture {
 	Answer 'window.txt' "captured ${cw}x${ch} ($clip; window raised to the front, input focus moved to it; frames $prev, $shown, $now, try $tries; reference frame $refFrame, $([math]::Round(((Get-Date) - $refAt).TotalSeconds, 1)) s before)"
 }
 
+# The dump's `blur: available, level <set>, shown <shown>` as (set, shown); an empty array without blur, $null
+# when the dump could not be read (loadout's rename of it in between)
+function Blur {
+	try {
+		$f = [System.IO.File]::Open((Here 'dump.txt'), 'Open', 'Read', 'ReadWrite, Delete')
+	} catch { return $null }
+	$r = New-Object System.IO.StreamReader $f
+	try {
+		while ($null -ne ($line = $r.ReadLine())) {
+			if ($line -match '^blur: available, level (\d+), shown (\d+)') { return @([int]$Matches[1], [int]$Matches[2]) }
+		}
+		return , @()
+	} finally { $r.Dispose() }
+}
+
 # loadout.exe is gone for good when it has not been seen for this long: at the start (run.cmd starts it
 # after this script) a cold start may take a while; once it ran, a moment covers a process lookup that
 # missed it
@@ -323,9 +406,28 @@ try {
 			break
 		}
 		if (Test-Path (Here 'capture.req')) {
+			# an empty request reads as $null
+			$inactive = "$(Get-Content -Raw -LiteralPath (Here 'capture.req'))".Trim() -eq 'inactive'
 			Remove-Item -Force -LiteralPath (Here 'capture.req')
 			Log 'capture.req'
-			try { Capture; Answer 'capture.ok' 'done'; Log 'capture.ok' } catch { Fault 'capture' $_; Answer 'capture.err' "$_" }
+			try { Capture $inactive; Answer 'capture.ok' 'done'; Log 'capture.ok' } catch { Fault 'capture' $_; Answer 'capture.err' "$_" }
+		}
+		if (Test-Path (Here 'click.req')) {
+			$at = (Get-Content -Raw -LiteralPath (Here 'click.req')).Trim() -split '\s+'
+			Remove-Item -Force -LiteralPath (Here 'click.req')
+			Log "click.req $at"
+			try {
+				$h = Window (Loadout)
+				Raise $h
+				$pt = New-Object LoadoutWin+POINT
+				$pt.X = [int]$at[0]; $pt.Y = [int]$at[1]
+				if (-not [LoadoutWin]::ClientToScreen($h, [ref]$pt)) { throw 'ClientToScreen failed' }
+				[void][LoadoutWin]::SetCursorPos($pt.X, $pt.Y)
+				[LoadoutWin]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)  # MOUSEEVENTF_LEFTDOWN
+				[LoadoutWin]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)  # MOUSEEVENTF_LEFTUP
+				Answer 'click.ok' "$($pt.X) $($pt.Y)"
+				Log "click.ok at screen $($pt.X),$($pt.Y)"
+			} catch { Fault 'click' $_; Answer 'click.err' "$_" }
 		}
 		if (Test-Path (Here 'close.req')) {
 			Remove-Item -Force -LiteralPath (Here 'close.req')

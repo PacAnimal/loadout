@@ -135,7 +135,7 @@ run_mac() {
 		echo "── Mac-native checks: skipped (this host is $(uname -s), not macOS) ──"
 		return "$LANE_SKIPPED"
 	fi
-	echo "── Mac-native checks (fmt, clippy, test, kitty/gui parity) ─────────"
+	echo "── Mac-native checks (fmt, clippy, test, kitty/gui parity, blur, settings clicks) ──"
 	cargo fmt --all --check || return 1
 	cargo clippy --workspace --all-targets -- -D warnings || return 1
 	# Metal presents nothing to a locked console, so tests/gui_smoke.rs may skip its GPU window runs then, but
@@ -143,13 +143,17 @@ run_mac() {
 	local root
 	root="$(/usr/sbin/ioreg -n Root -d1)" || return 1
 	if grep -qE '"CGSSessionScreenIsLocked" ?= ?Yes|"IOConsoleLocked" ?= ?Yes' <<<"$root"; then
-		echo "   note: the screen is locked, so the GPU window smoke tests and the kitty/gui parity are skipped" \
+		echo "   note: the screen is locked, so the GPU window smoke tests, the kitty/gui parity, the blur check and the settings clicks are skipped" \
 			"(unlock to cover them)"
 		LOADOUT_ALLOW_LOCKED_SKIP=1 cargo test --workspace
 	else
 		cargo test --workspace || return 1
 		# kitty with the reference config against the GUI, as windows on this display (testing/mac/parity.sh)
-		testing/mac/parity.sh
+		testing/mac/parity.sh || return 1
+		# windowBlur over a known pattern, judged off the screen (testing/mac/blur.sh)
+		testing/mac/blur.sh || return 1
+		# the Settings page's step arrows, clicked for real (testing/mac/settings.sh)
+		testing/mac/settings.sh
 	fi
 }
 
@@ -298,6 +302,60 @@ win_checks() {
 # loadout.exe in the desktop user's interactive session (testing/windows/gui-smoke.ps1), which the ssh session
 # (SYSTEM, session 0, no desktop) cannot reach. The dump, stderr and canvas.png come back to the Mac whether
 # or not it passed, since a failure is when they are wanted
+# The GUI runs need the desktop user's session on the box's console, unlocked: only there does Windows draw
+# blur (a Remote Desktop session has transparency effects off), and gui-smoke.ps1 moves it there with tscon,
+# which a locked console refuses. With LOADOUT_WINDOWS_VIEWER (a remote desktop viewer whose connection named
+# $LOADOUT_WINDOWS_VIEWER_NAME, default the host's name, is that desktop), the lane signs the session in
+# through that viewer (unlocking it), stops the viewer so the session is left disconnected, and afterwards
+# starts it again if it was running: a viewer left running reconnects within seconds and takes the session back.
+WIN_TS="${LOADOUT_WINDOWS_VIEWER:-}"
+WIN_TS_NAME="${LOADOUT_WINDOWS_VIEWER_NAME:-${WIN_HOST:-}}"
+WIN_TS_RESTART=0
+# win_session_is STATE — the desktop user's session on the box is STATE: rdp (connected over Remote Desktop) or
+# disc (disconnected)
+win_session_is() {
+	local bare="${2##*\\}" line
+	# query session exits 1 even when it lists the sessions
+	line="$(win_ps 'query session 2>&1 | Out-String | Write-Output; exit 0' 2>/dev/null |
+		grep -iE "[[:space:]]$bare[[:space:]]")" || return 1
+	case "$1" in
+		rdp) grep -qiE '^[ >]*rdp-tcp#[0-9]+[[:space:]].*Active' <<<"$line" ;;
+		disc) grep -qiE "^[ >]*$bare[[:space:]]+[0-9]+[[:space:]]+Disc" <<<"$line" ;;
+	esac
+}
+win_sign_in() {
+	[ -n "$WIN_TS" ] || return 0
+	local state
+	state="$("$WIN_TS" list | awk -v n="$WIN_TS_NAME" '$1 == n { print $6 }')" || return 1
+	if [ -z "$state" ]; then
+		echo "   $WIN_TS has no connection named $WIN_TS_NAME (LOADOUT_WINDOWS_VIEWER_NAME)" >&2
+		return 1
+	fi
+	[ "$state" = - ] || WIN_TS_RESTART=1
+	"$WIN_TS" start "$WIN_TS_NAME" >/dev/null || return 1
+	local deadline=$((SECONDS + 120))
+	until win_session_is rdp "$1"; do
+		[ "$SECONDS" -lt "$deadline" ] || { echo "   the viewer did not connect $1's session in 120 s" >&2; return 1; }
+		sleep 2
+	done
+	"$WIN_TS" stop "$WIN_TS_NAME" >/dev/null || return 1
+	deadline=$((SECONDS + 60))
+	until win_session_is disc "$1"; do
+		[ "$SECONDS" -lt "$deadline" ] || { echo "   $1's session did not disconnect in 60 s" >&2; return 1; }
+		sleep 2
+	done
+	echo "   signed $1 in through the viewer ($WIN_TS_NAME), then stopped it: the session is disconnected, unlocked"
+}
+# the viewer as it was before the lane: running again, or stopped (also when signing in failed half way)
+win_viewer_restore() {
+	[ -n "$WIN_TS" ] || return 0
+	if [ "$WIN_TS_RESTART" = 1 ]; then
+		"$WIN_TS" start "$WIN_TS_NAME" >/dev/null && echo "   the viewer ($WIN_TS_NAME) started again"
+	else
+		"$WIN_TS" stop "$WIN_TS_NAME" >/dev/null 2>&1 || true
+	fi
+}
+
 win_desktop_smoke() {
 	local user="${LOADOUT_WINDOWS_TEST_DESKTOP_USER:-}" out rc=0
 	if [ -z "$user" ]; then
@@ -307,12 +365,17 @@ win_desktop_smoke() {
 	fi
 	local smoke
 	smoke="& (Join-Path $(ps_quote "$WIN_DIR") 'testing\\windows\\gui-smoke.ps1') $(ps_quote "$user"); exit \$LASTEXITCODE"
-	win_ps "$smoke" || rc=$?
+	if win_sign_in "$user"; then
+		win_ps "$smoke" || rc=$?
+	else
+		rc=1
+	fi
+	win_viewer_restore
 	out="test-output/$(date -u +%Y%m%dT%H%M%SZ)-windows"
 	mkdir -p "$out" || return 1
-	# the runs: the default one into $out/, the GPU-fallback one into $out/fallback/, the CPU one into $out/cpu/
+	# the runs: the default one into $out/, each other one into $out/<run>/ (fallback, cpu, settings, blur0, blur5)
 	local src dst
-	for src in win-gui win-gui-fallback win-gui-cpu; do
+	for src in win-gui win-gui-fallback win-gui-cpu win-gui-settings win-gui-blur0 win-gui-blur5; do
 		dst="$out"
 		[ "$src" = win-gui ] || dst="$out/${src#win-gui-}"
 		mkdir -p "$dst" || return 1
@@ -322,6 +385,8 @@ win_desktop_smoke() {
 			if (-not (Test-Path -LiteralPath \$dir)) { exit 0 }
 			\$names = @('dump.txt', 'stderr.txt', 'rc.txt', 'canvas.png', 'canvas-ref.png', 'canvas-prev.png',
 				'canvas-before.png', 'canvas-after.png', 'window.png', 'backdrop.png', 'window.txt', 'window-clip.txt', 'close.err',
+				'window-active.png', 'canvas-active.png', 'clip-active.txt', 'window-inactive.png', 'canvas-inactive.png',
+				'clip-inactive.txt',
 				'agent.log') |
 				Where-Object { Test-Path -LiteralPath (Join-Path \$dir \$_) }
 			if (\$names.Count -eq 0) { exit 0 }
@@ -343,7 +408,7 @@ win_desktop_smoke() {
 		fi
 		rm -f "$dst/artifacts.tar"
 	done
-	echo "   gui smoke artifacts: $out/ (fallback run: $out/fallback/, cpu run: $out/cpu/)"
+	echo "   gui smoke artifacts: $out/ (other runs in $out/<run>/)"
 	return "$rc"
 }
 

@@ -68,6 +68,10 @@ check() {
 shot() {
 	if [ "$DESKTOP" = hyprland ]; then
 		[ -z "$HYPR_SIG" ] || U grim -t png - >"$OUT_D/$1.png" 2>/dev/null || true
+	elif [ "$DESKTOP" = kwin-drm ]; then
+		# the KMS scanout itself, as root: KWin offers no screenshot protocol a script can use without its plugin
+		ffmpeg -loglevel error -device /dev/dri/card0 -f kmsgrab -i - -frames:v 1 -vf hwdownload,format=bgr0 -y \
+			"$OUT_D/$1.png" 2>>"$WORK/kmsgrab.err" || true
 	else
 		[ -n "${DISPLAY:-}" ] && import -window root "$OUT_D/$1.png" 2>/dev/null || true
 	fi
@@ -78,8 +82,8 @@ e2e_init() {
 	exec {E2E_ERR}>&2
 	DESKTOP="$1"
 	case "$DESKTOP" in
-		x11 | sway | kwin | gnome | hyprland) ;;
-		*) echo "usage: $0 x11|sway|kwin|gnome|hyprland" >&2; exit 2 ;;
+		x11 | sway | kwin | gnome | hyprland | kwin-drm) ;;
+		*) echo "usage: $0 x11|sway|kwin|gnome|hyprland|kwin-drm" >&2; exit 2 ;;
 	esac
 	OUT_D="${OUT:-/src/test-output/e2e}/$DESKTOP"
 	mkdir -p "$OUT_D"
@@ -175,6 +179,20 @@ e2e_cleanup() {
 	[ "$DESKTOP" != kwin ] || rm -f /usr/local/bin/kwin_wayland
 }
 
+# --- windowBlur: what a desktop offers a client --------------------------------------------------------
+# blur_offered_wayland LOG — a client's WAYLAND_DEBUG log LOG shows the compositor blurring for it: KWin's blur
+# manager among the globals, or the ext background effect manager announcing its blur capability (bit 1)
+blur_offered_wayland() {
+	grep -qE 'global\([0-9]+, "org_kde_kwin_blur_manager"' "$1" && return 0
+	local caps
+	caps="$(grep -oE 'ext_background_effect_manager_v1[@#][0-9]+\.capabilities\([0-9]+\)' "$1" | tail -n 1 |
+		grep -oE '[0-9]+\)$' | tr -d ')')"
+	[ -n "$caps" ] && [ $((caps & 1)) = 1 ]
+}
+# blur_offered_x11 [PREFIX...] — the X11 window manager blurs: KWin announces it as a property of that name on
+# the root window; PREFIX runs xprop (as the client would connect)
+blur_offered_x11() { "$@" xprop -root | grep -q '^_KDE_NET_WM_BLUR_BEHIND_REGION('; }
+
 # --- desktops -----------------------------------------------------------------------------------------
 wayland() { [ "$DESKTOP" != x11 ]; }
 
@@ -184,6 +202,11 @@ desktop_start() {
 	if [ "$DESKTOP" = hyprland ]; then
 		start_hyprland
 		echo "   hyprland on $HYPR_MON: WAYLAND_DISPLAY=$WAYLAND_SOCK, user $SESSION_USER, no Xwayland"
+		return
+	fi
+	if [ "$DESKTOP" = kwin-drm ]; then
+		start_kwin_drm
+		echo "   kwin on the KMS device: WAYLAND_DISPLAY=$WAYLAND_SOCK, Xwayland $KWIN_XDISPLAY, user $SESSION_USER"
 		return
 	fi
 	# -displayfd: Xvfb picks a free display and writes its number once it accepts connections.
@@ -223,8 +246,11 @@ session_setup() {
 	chmod 700 "$XDG_RT"
 	SESSION_BASE=(HOME="$WORK/home" USER="$SESSION_USER" LOGNAME="$SESSION_USER" PATH="/usr/local/bin:/usr/bin:/bin"
 		XDG_RUNTIME_DIR="$XDG_RT" LC_ALL=C.UTF-8)
-	# the nested desktops render in software; Hyprland must not be told to (see start_hyprland)
-	[ "$DESKTOP" = hyprland ] || SESSION_BASE+=(LIBGL_ALWAYS_SOFTWARE=1)
+	# the nested desktops render in software; the ones on the KMS device must not be told to (see start_hyprland)
+	case "$DESKTOP" in
+		hyprland | kwin-drm) ;;
+		*) SESSION_BASE+=(LIBGL_ALWAYS_SOFTWARE=1) ;;
+	esac
 }
 
 # wait_socket NAME — the compositor's Wayland socket $XDG_RT/NAME (a glob picks the first wayland-N)
@@ -428,13 +454,52 @@ gnome_eval() {
 # --- hyprland: Hyprland on the machine's KMS device, as a login would start it ------------------------------
 H() { U env HYPRLAND_INSTANCE_SIGNATURE="$HYPR_SIG" hyprctl "$@"; }
 
-start_hyprland() {
-	# mesa opens the DRM nodes itself, beside the fd seatd hands Hyprland
+# start_seatd — seatd hands the session user the KMS device; mesa opens the DRM nodes itself beside it
+start_seatd() {
 	usermod -aG video,render,input "$SESSION_USER" ||
 		fail "could not add $SESSION_USER to the video, render and input groups"
 	seatd -g "$SESSION_USER" >"$WORK/seatd.log" 2>&1 &
 	DESKTOP_PIDS+=($!)
 	wait_for "seatd creates /run/seatd.sock" 15 test -S /run/seatd.sock
+}
+
+# --- kwin-drm: kwin_wayland on the KMS device (testing/vm's machine), with Xwayland --------------------------
+start_kwin_drm() {
+	start_seatd
+	# KWin turns its blur effect on by default on hardware renderers only; here mesa renders in software
+	mkdir -p "$WORK/home/.config"
+	printf '[Plugins]\nblurEnabled=true\n' >"$WORK/home/.config/kwinrc"
+	chown -R "$SESSION_USER" "$WORK/home/.config"
+	start_session_bus
+	# Xwayland's socket directory, which systemd-tmpfiles makes on an installed system
+	install -d -m 1777 /tmp/.X11-unix
+	as_user "${SESSION_BASE[@]}" LIBSEAT_BACKEND=seatd QT_LOGGING_RULES="kwin_scripting=true;kwin_xwl.debug=true" kwin_wayland --drm --xwayland --socket wayland-e2e --no-lockscreen \
+		--no-global-shortcuts --no-kactivities >"$WORK/kwin.log" 2>&1 &
+	DESKTOP_PIDS+=($!)
+	wait_socket wayland-e2e
+	SESSION_ENV=("${SESSION_BASE[@]}" WAYLAND_DISPLAY="$WAYLAND_SOCK")
+	kwin_ready() { U dbus-send --session --print-reply --dest=org.kde.KWin /Scripting org.freedesktop.DBus.Peer.Ping; }
+	wait_for "KWin's scripting answers on the session bus" 30 kwin_ready
+	# Xwayland's display, for X11 clients: KWin listens on it and starts Xwayland for the first one
+	xwayland() {
+		local s
+		for s in /tmp/.X11-unix/X*; do [ -S "$s" ] && KWIN_XDISPLAY=":${s##*/X}"; done
+		[ -n "${KWIN_XDISPLAY:-}" ]
+	}
+	wait_for "KWin listens for X11 clients (Xwayland)" 20 xwayland
+}
+# kwin_x11_env — KWIN_X11_ENV, the environment of an X11 client of KWin's Xwayland: the session's without
+# WAYLAND_DISPLAY, with KWin's cookie once it has made one
+kwin_x11_env() {
+	local a
+	KWIN_X11_ENV=("${SESSION_BASE[@]}" DISPLAY="$KWIN_XDISPLAY")
+	for a in "$XDG_RT"/xauth_*; do
+		if [ -s "$a" ]; then KWIN_X11_ENV+=(XAUTHORITY="$a"); fi
+	done
+}
+
+start_hyprland() {
+	start_seatd
 	cat >"$WORK/hyprland.conf" <<-'EOF'
 		monitor = , preferred, 0x0, 1
 		general {
@@ -538,7 +603,7 @@ VIEW_PID=''
 # frame with any decorations. Both in output coordinates
 compositor_view() {
 	case "$DESKTOP" in
-		kwin) kwin_view "$1" ;;
+		kwin | kwin-drm) kwin_view "$1" ;;
 		gnome) gnome_view "$1" ;;
 		hyprland) hypr_view "$1" ;;
 		sway)
@@ -558,7 +623,7 @@ view_focused() {
 	f="$(cut -d' ' -f5 <<<"$VIEW_INFO")"
 	[ "$f" = true ] && return 0
 	case "$DESKTOP" in
-		kwin) kwin_eval "const w = workspace.windowList().find(w => w.pid === $1 && w.normalWindow);
+		kwin | kwin-drm) kwin_eval "const w = workspace.windowList().find(w => w.pid === $1 && w.normalWindow);
 			if (w) workspace.activeWindow = w; return 'ok';" ;;
 		gnome) gnome_eval "${GNOME_WIN//PID/$1}.activate(global.get_current_time()); 'ok'" ;;
 		hyprland) H dispatch focuswindow "pid:$1" >/dev/null ;;
@@ -582,7 +647,7 @@ view_resize() {
 view_resize_once() {
 	case "$DESKTOP" in
 		sway) sway_resize "$1" "$2" "$3" ;;
-		kwin) kwin_eval "const w = workspace.windowList().find(w => w.pid === $1 && w.normalWindow); if (!w) return 'none';
+		kwin | kwin-drm) kwin_eval "const w = workspace.windowList().find(w => w.pid === $1 && w.normalWindow); if (!w) return 'none';
 			if (w.maximizeMode !== 0) w.setMaximize(false, false); const f = w.frameGeometry, b = w.bufferGeometry;
 			w.frameGeometry = { x: 40, y: 40, width: $2 + f.width - b.width, height: $3 + f.height - b.height };
 			return 'ok';" && [ "$KWIN_OUT" = ok ] ;;
@@ -603,7 +668,7 @@ view_resize_once() {
 view_maximize() {
 	case "$DESKTOP" in
 		sway) sway_unfloat "$1" ;;
-		kwin) kwin_eval "const w = workspace.windowList().find(w => w.pid === $1 && w.normalWindow); if (!w) return 'none';
+		kwin | kwin-drm) kwin_eval "const w = workspace.windowList().find(w => w.pid === $1 && w.normalWindow); if (!w) return 'none';
 			w.setMaximize(true, true); return 'ok';" && [ "$KWIN_OUT" = ok ] ;;
 		gnome) gnome_eval "(() => { const w = ${GNOME_WIN//PID/$1}; if (!w) return 'none'; w.maximize(3); return 'ok'; })()" &&
 			[ "$GNOME_OUT" = ok ] ;;
@@ -648,8 +713,8 @@ view_geometry() {
 			# the client surface's offset into its frame: the decorations above and left of the grid
 			VIEW_DX=$((VIEW_X - fx)) VIEW_DY=$((VIEW_Y - fy))
 		fi
-		# Hyprland's coordinates are the screen's; the nested ones are inside their X window
-		[ "$DESKTOP" != hyprland ] || { [ "$VIEW_W" -gt 0 ] && [ "$VIEW_H" -gt 0 ]; return; }
+		# coordinates on the KMS device are the screen's; the nested ones are inside their X window
+		case "$DESKTOP" in hyprland | kwin-drm) [ "$VIEW_W" -gt 0 ] && [ "$VIEW_H" -gt 0 ]; return ;; esac
 		eval "$(xdotool getwindowgeometry --shell "$NESTED_XWIN" | grep -E '^(X|Y)=')"
 		[ -n "$X" ] && [ -n "$Y" ] || return 1
 		VIEW_X=$((VIEW_X + X)) VIEW_Y=$((VIEW_Y + Y))

@@ -1400,9 +1400,14 @@ dependencies = [
  "rustybuzz",
  "serde_json",
  "softbuffer",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
  "wgpu",
+ "windows",
  "windows-sys 0.61.2",
  "winit",
+ "x11-dl",
 ]
 
 [[package]]

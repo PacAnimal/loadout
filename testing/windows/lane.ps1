@@ -15,6 +15,8 @@ $steps = [ordered]@{
     clippy = { cargo clippy --workspace --all-targets -- -D warnings }
     test = { cargo test --workspace }
     build = { cargo build -p loadout }
+    # the window blur run's backdrop and judge (gui-smoke.ps1)
+    examples = { cargo build -p loadout --example pattern --example blurcheck }
     # the real binary on the real OS: a non-zero exit fails the lane. Piped, because PowerShell neither waits
     # for a GUI-subsystem exe whose output goes to the console nor sets $LASTEXITCODE from it
     dump = { & .\target\debug\loadout.exe --dump 2>&1 | Out-Default }

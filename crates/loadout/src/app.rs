@@ -73,6 +73,8 @@ pub struct App {
     /// the sampling speed last given to the engine and the graph clock
     speed_sent: UpdateSpeed,
     pub notice: Option<String>,
+    /// whether the window system blurs behind the window (`windowBlur`); set by the GUI
+    pub window_blur: Option<bool>,
     pub quit: bool,
     /// a kitty in-band resize arrived; the loop re-reads sizes
     pub resize_pending: bool,
@@ -152,6 +154,7 @@ impl App {
             paused: false,
             speed_sent,
             notice: None,
+            window_blur: None,
             quit: false,
             resize_pending: false,
             screen_cols: 0,
@@ -692,6 +695,7 @@ impl App {
                 focused,
                 now_ns,
                 gauges: &mut self.gauges,
+                window_blur: self.window_blur,
             };
             self.pages[self.current].draw(f, body, &mut ctx);
         }
@@ -1183,6 +1187,55 @@ mod tests {
         a.settings.graph_scroll = crate::settings::GraphScroll::Efficient;
         render(&mut a, 120, 50);
         assert_eq!(a.slots.step_interval, Some(Duration::from_millis(50)));
+    }
+
+    #[test]
+    fn the_blur_row_says_where_the_window_system_cannot_blur() {
+        let mut a = app();
+        a.go_page(3);
+        let row = |a: &mut App| {
+            let s = render(a, 120, 50);
+            s.lines().find(|l| l.contains("Window blur")).unwrap().to_string()
+        };
+        assert!(!row(&mut a).contains("not available"));
+        a.window_blur = Some(true);
+        assert!(!row(&mut a).contains("not available"));
+        // where it cannot blur, said only once blur is asked for
+        a.window_blur = Some(false);
+        assert!(!row(&mut a).contains("not available"));
+        a.settings.window_blur = 5;
+        assert!(
+            row(&mut a).contains("‹ 5 of 10 › not available on this desktop"),
+            "{}",
+            row(&mut a)
+        );
+    }
+
+    #[test]
+    fn settings_arrows_step_their_way_on_click() {
+        let mut a = app();
+        a.go_page(3);
+        a.settings.window_blur = 5;
+        let click = |a: &mut App, glyph: char| {
+            let s = render(a, 120, 50);
+            let (row, line) = s.lines().enumerate().find(|(_, l)| l.contains("Window blur")).unwrap();
+            let col = line.chars().position(|c| c == glyph).unwrap() as u16;
+            a.on_event(Event::Mouse(MouseEvent {
+                kind: MouseKind::Down,
+                button: MouseButton::Left,
+                x: u32::from(col),
+                y: row as u32,
+                pixel: false,
+                col,
+                row: row as u16,
+                modifiers: Modifiers::NONE,
+            }));
+            a.settings.window_blur
+        };
+        // an arrow steps its row whether it was selected or not
+        assert_eq!(click(&mut a, '‹'), 4);
+        assert_eq!(click(&mut a, '‹'), 3);
+        assert_eq!(click(&mut a, '›'), 4);
     }
 
     #[test]

@@ -56,6 +56,7 @@ fn render(p: &mut Performance, w: &World, s: &Settings, cols: u16, rows: u16) ->
             focused: true,
             now_ns: 0,
             gauges: &mut gauges,
+            window_blur: None,
         };
         p.draw(f, f.area(), &mut ctx);
     })

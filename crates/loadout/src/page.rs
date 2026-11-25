@@ -35,6 +35,8 @@ pub struct Ctx<'a> {
     pub now_ns: u64,
     /// live odometers of counting readouts (meters, rates), stepped once per draw
     pub gauges: &'a mut crate::odometer::Gauges,
+    /// whether the window system blurs behind the window (`windowBlur`); `None` outside the GUI
+    pub window_blur: Option<bool>,
 }
 
 /// Input routed to a page.

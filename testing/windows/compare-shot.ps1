@@ -4,8 +4,9 @@
 # ref: loadout's frame from at least 5 s before the screen copy (agent.ps1 takes it first);
 # prev / before / after: loadout's frames around the screen copy (agent.ps1 asks for all three; the copy
 # is taken while before's frame is the latest presented, so the desktop shows it or, lagging, prev's);
-# x, y, w, h: where window.png sits in them (agent.ps1's window-clip.txt); backdrop: the same screen region
-# with the window hidden (agent.ps1), what a translucent window shows through.
+# x, y, w, h: where window.png sits in them (agent.ps1's window-clip.txt); backdrop (optional): the same screen
+# region with the window hidden (agent.ps1), what a translucent window shows through; without it (a blurred
+# window, which shows the desktop changed) the translucent part is not checked.
 #
 # Live values (percentages, meters, process rows) change
 # from frame to frame and graphs scroll a pixel or so, so pixels are not compared one by one: all three
@@ -228,6 +229,7 @@ if ($live -lt $liveMin) {
 	exit 2
 }
 if ($livePct -lt 98) { throw "the screen does not show loadout's current frame (stale?): only $livePct % of live blocks match" }
+if (-not $Backdrop) { exit 0 }
 $back = Pixels $Backdrop
 if ($back.Width -ne $W -or $back.Height -ne $H) { throw "backdrop.png is $($back.Width)x$($back.Height), the clip says ${W}x${H}" }
 $t = [BlockCompare]::Translucent($win.Bytes, $win.Stride, $back.Bytes, $back.Stride, $pre.Bytes, $can.Bytes, $aft.Bytes,

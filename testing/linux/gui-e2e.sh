@@ -137,6 +137,12 @@ echo "   size: $(header size)"
 check "dump says 'renderer: gpu …' (the GPU renderer, not the CPU fallback)" renderer_is_gpu
 echo "   renderer: $(header renderer)"
 wait_for "loadout's window is mapped and focused" 20 gui_window
+# windowBlur is offered exactly where the compositor can blur for a client: KWin's or the ext background effect
+# protocol among the probe's Wayland globals, KWin's blur property on the root window on X11 (its announcement)
+blur_offered() { if wayland; then blur_offered_wayland "$WORK/wayland-debug.log"; else blur_offered_x11; fi; }
+if blur_offered; then BLUR_WANT='available, level 0, shown 0'; else BLUR_WANT=unavailable; fi
+blur_is() { [ "$(header blur)" = "$BLUR_WANT" ]; }
+wait_for "dump says 'blur: $BLUR_WANT', as $DESKTOP offers blur to clients or not" 15 blur_is
 if [ "$DESKTOP" = x11 ]; then
 	# the window's first size is the toolkit's choice; start from a known large one (sway tiles it full-output)
 	xdotool windowsize "$VIEW_XID" 1400 900
@@ -223,6 +229,25 @@ shot confirm
 key y
 wait_for "marker PID $MARKER_PID is gone after confirming End task" 15 exited "$MARKER_PID"
 wait_for "confirmation dialog closed" 10 not_on_screen 'END 1 PROCESS?'
+
+# --- 7b. the Settings page's step arrows, clicked -------------------------------------------------------
+key 4
+wait_for "settings page '[ SETTINGS ]' after key 4" 15 on_screen '[ SETTINGS ]'
+transparency_is() { local t; t="$(screen | grep -F 'Window transparency')" && [[ "$t" == *"‹ $1 ›"* ]]; }
+wait_for "settings page shows 'Window transparency (GUI) ‹ 15 % ›'" 15 transparency_is '15 %'
+check "cell grid known from the size line" cells
+# arrow GLYPH — a click in the middle of GLYPH's cell on the Window transparency row
+arrow() {
+	local row col
+	row="$(row_of 'Window transparency')" && col="$(col_of "$row" "$1")" ||
+		fail "no $1 on the Window transparency row"
+	view_click "$((CELL_X + col * CELL_W + CELL_W / 2))" "$((CELL_Y + row * CELL_H + CELL_H / 2))"
+}
+arrow '‹'
+wait_for "a click on ‹ steps the transparency down to 10 %" 10 transparency_is '10 %'
+arrow '›'
+wait_for "a click on › steps it back up to 15 %" 10 transparency_is '15 %'
+shot settings
 
 # --- 8. resize changes the size line ------------------------------------------------------------------
 size || fail "no size line before resizing"

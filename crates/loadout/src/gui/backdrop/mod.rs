@@ -1,17 +1,80 @@
 //! `windowBlur`: the window system blurs what shows through the translucent window. Only macOS takes a
-//! strength; KWin on Wayland (its blur protocol, through winit) and Windows 11 (the acrylic backdrop) blur
-//! or not; elsewhere it does nothing.
+//! strength; Windows 11 (the acrylic backdrop) and Linux compositors ([`linux`]) blur or not. Where the system
+//! cannot blur, nothing is asked of it: a backdrop it cannot draw would make the window opaque (Windows with
+//! transparency effects off, as over Remote Desktop; and Windows draws every blur backdrop solid while the
+//! window is inactive, so there it is asked for only while the window has the focus).
+
+#[cfg(all(unix, not(target_os = "macos")))]
+mod linux;
 
 use winit::window::Window;
 
-/// Blurs what shows through `window` at `level` (0 = none, up to `settings::MAX_WINDOW_BLUR`).
-pub fn set_blur(window: &Window, level: u32) {
-    #[cfg(target_os = "macos")]
-    macos::set_blur_radius(window, level * MACOS_RADIUS_PER_LEVEL);
-    #[cfg(windows)]
-    windows::set_acrylic(window, level > 0);
+/// The blur behind one window.
+pub struct Backdrop {
+    /// the level the window system was last given; 0 = none
+    applied: u32,
+    focused: bool,
     #[cfg(all(unix, not(target_os = "macos")))]
-    window.set_blur(level > 0);
+    linux: linux::Blur,
+    #[cfg(windows)]
+    effects: Option<::windows::UI::ViewManagement::UISettings>,
+}
+
+impl Backdrop {
+    pub fn new(window: &Window) -> Self {
+        Self {
+            applied: 0,
+            focused: window.has_focus(),
+            #[cfg(all(unix, not(target_os = "macos")))]
+            linux: linux::Blur::new(window),
+            #[cfg(windows)]
+            effects: ::windows::UI::ViewManagement::UISettings::new().ok(),
+        }
+    }
+
+    /// The level the window system was last given.
+    pub fn shown(&self) -> u32 {
+        self.applied
+    }
+
+    pub fn set_focused(&mut self, focused: bool) {
+        self.focused = focused;
+    }
+
+    /// Whether the window system blurs behind this window now.
+    pub fn available(&self) -> bool {
+        // Accessibility › Display › Reduce transparency: macOS draws no blur
+        #[cfg(target_os = "macos")]
+        return !objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceTransparency();
+        // Windows draws a backdrop material only with transparency effects on (Settings › Personalisation ›
+        // Colours), which Remote Desktop and energy saver turn off; else a solid colour
+        #[cfg(windows)]
+        return self
+            .effects
+            .as_ref()
+            .is_some_and(|e| e.AdvancedEffectsEnabled().unwrap_or(false));
+        #[cfg(all(unix, not(target_os = "macos")))]
+        return self.linux.available();
+    }
+
+    /// Blurs at `level` (0 = none, up to `settings::MAX_WINDOW_BLUR`) where [`Backdrop::available`] (and on
+    /// Windows while focused), else takes the blur away; true when that changed what was asked of the window
+    /// system, which takes effect at the next present.
+    pub fn sync(&mut self, window: &Window, level: u32) -> bool {
+        let shown = self.available() && (self.focused || !cfg!(windows));
+        let level = if shown { level } else { 0 };
+        if level == self.applied {
+            return false;
+        }
+        self.applied = level;
+        #[cfg(target_os = "macos")]
+        macos::set_blur_radius(window, level * MACOS_RADIUS_PER_LEVEL);
+        #[cfg(windows)]
+        windows::set_acrylic(window, level > 0);
+        #[cfg(all(unix, not(target_os = "macos")))]
+        self.linux.set(window, level > 0);
+        true
+    }
 }
 
 /// Blur radius (points) per level: level 10 is winit's own 80 less a little, as kitty warns of artefacts

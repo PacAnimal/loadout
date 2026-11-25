@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# The GUI e2e on Hyprland, in a throwaway virtual machine on this Mac: Hyprland renders only through a KMS
-# device, which a container lacks.
+# The GUI e2e on Hyprland and the window blur check on Hyprland and on KWin, in a throwaway virtual machine on
+# this Mac: both render only through a KMS device (KWin's blur needs its OpenGL compositing), which a container
+# lacks.
 #
 #   testing/vm/hyprland.sh
 #
@@ -8,7 +9,8 @@
 # Hypervisor.framework, on a copy-on-write disk of its own, with a virtio GPU (a KMS device; Mesa renders in
 # software), no display window and QEMU's user networking (ssh on a localhost port only). cloud-init makes a
 # user with an ssh key made for this run; over ssh the loadout binary (built in testing/linux's arm64 image)
-# goes in, testing/linux/gui-e2e.sh runs as root on its `hyprland` desktop (testing/linux/lib.sh), and its artifacts
+# goes in, testing/linux/gui-e2e.sh runs as root on its `hyprland` desktop (testing/linux/lib.sh), then
+# testing/linux/blur.sh on `hyprland` and `kwin-drm`, each its own step with its own verdict, and the artifacts
 # come back to test-output/<UTC>-hyprland/.
 #
 # The image is one release, named here with its sha256, so every run boots the same. The packages go into a
@@ -25,7 +27,8 @@ url=https://cloud-images.ubuntu.com/releases/26.04/release-$release/ubuntu-26.04
 sha256=cf3b8472b84e7de37cdc2d2e9a9bf82b3edf0ab97113a1422eff048f26688e2f
 # the archive as it was on the image's release day, so the package layer is the same whoever builds it
 snapshot=${release}T000000Z
-packages=(hyprland seatd grim wtype wlrctl jq stress-ng libgl1-mesa-dri libegl-mesa0 libgbm1 mesa-vulkan-drivers libvulkan1)
+packages=(hyprland seatd grim wtype wlrctl jq stress-ng libgl1-mesa-dri libegl-mesa0 libgbm1 mesa-vulkan-drivers libvulkan1
+	kwin-wayland xwayland x11-utils dbus-daemon ffmpeg)
 cache="${XDG_CACHE_HOME:-$HOME/.cache}/loadout-vm"
 stamp="$(date -u +%Y%m%dT%H%M%SZ)"
 out="$src/test-output/$stamp-hyprland"
@@ -171,14 +174,18 @@ if [ ! -s "$layer" ]; then
 fi
 
 # the binary: built in testing/linux's arm64 image, copied out of its target volume
-say "building loadout for aarch64 Linux"
-"$src/testing/linux/cargo.sh" build -p loadout || die "could not build loadout in the Linux image"
+say "building loadout, and the pattern and blurcheck examples, for aarch64 Linux"
+"$src/testing/linux/cargo.sh" build -p loadout --bin loadout --example pattern --example blurcheck ||
+	die "could not build loadout in the Linux image"
 mkdir -p "$work/payload"
-docker run --rm -v loadout-linux-target:/target loadout-linux cat /target/debug/loadout >"$work/payload/loadout" ||
-	die "could not copy loadout out of the loadout-linux-target volume"
-chmod 755 "$work/payload/loadout"
-# gui-e2e.sh sources lib.sh beside it; lib.sh counts lit pixels with lit.py beside it (no ImageMagick there)
-cp "$src/testing/linux/lib.sh" "$src/testing/linux/gui-e2e.sh" "$src/testing/vm/lit.py" "$work/payload/"
+for bin in loadout examples/pattern examples/blurcheck; do
+	docker run --rm -v loadout-linux-target:/target loadout-linux cat "/target/debug/$bin" >"$work/payload/${bin##*/}" ||
+		die "could not copy $bin out of the loadout-linux-target volume"
+	chmod 755 "$work/payload/${bin##*/}"
+done
+# the scripts source lib.sh beside them; lib.sh counts lit pixels with lit.py beside it (no ImageMagick there)
+cp "$src/testing/linux/lib.sh" "$src/testing/linux/gui-e2e.sh" "$src/testing/linux/blur.sh" "$src/testing/vm/lit.py" \
+	"$work/payload/"
 
 qemu-img create -q -f qcow2 -b "$layer" -F qcow2 "$work/disk.qcow2" 12G || die "could not make the machine's disk"
 say "booting Ubuntu 26.04 arm64 (hvf)"
@@ -186,25 +193,34 @@ boot "$work/disk.qcow2" || die "the machine did not boot"
 COPYFILE_DISABLE=1 tar cf - --no-xattrs -C "$work/payload" . | G 'mkdir -p e2e && tar xf - -C e2e' ||
 	die "could not copy the test into the machine"
 
-say "running testing/linux/gui-e2e.sh hyprland in the machine"
-t0=$SECONDS
-rc=0
-G "sudo OUT=/var/tmp/e2e-out LOADOUT_BIN=\$HOME/e2e/loadout timeout -k 10 ${LOADOUT_VM_TIMEOUT:-600} \
-	bash e2e/gui-e2e.sh hyprland" 2>&1 |
-	tee "$work/e2e.log"
-rc=${PIPESTATUS[0]}
-say "guest e2e finished in $((SECONDS - t0))s (exit $rc)"
-
+# step SCRIPT DESKTOP PASS — one script in the machine, its output in $work/SCRIPT-DESKTOP.log; fails unless it
+# exits 0 and prints PASS. ssh's own failure (255) is the link, not the test
+FAILED=()
+step() {
+	local log="$work/${1%.sh}-$2.log" rc=0
+	say "running testing/linux/$1 $2 in the machine"
+	t0=$SECONDS
+	G "sudo OUT=/var/tmp/e2e-out LOADOUT_BIN=\$HOME/e2e/loadout LOADOUT_EXAMPLES=\$HOME/e2e \
+		timeout -k 10 ${LOADOUT_VM_TIMEOUT:-600} bash e2e/$1 $2" 2>&1 | tee "$log"
+	rc=${PIPESTATUS[0]}
+	say "$1 $2 finished in $((SECONDS - t0))s (exit $rc)"
+	[ "$rc" -ne 255 ] || { console; die "the ssh link to the machine dropped"; }
+	if [ "$rc" -ne 0 ] || ! grep -qx "$3" "$log"; then
+		say "$1 $2 did not report a pass" >&2
+		FAILED+=("$1 $2")
+	fi
+	cp "$log" "$out/" 2>/dev/null || true
+}
 mkdir -p "$out"
-if ! G 'sudo tar cf - -C /var/tmp/e2e-out/hyprland .' >"$work/artifacts.tar" || ! tar xf "$work/artifacts.tar" -C "$out"; then
+step gui-e2e.sh hyprland 'e2e: passed'
+step blur.sh hyprland 'blur: passed'
+step blur.sh kwin-drm 'blur: passed'
+
+if ! G 'sudo tar cf - -C /var/tmp/e2e-out .' >"$work/artifacts.tar" || ! tar xf "$work/artifacts.tar" -C "$out"; then
 	say "could not copy the artifacts back" >&2
 fi
-cp "$work/e2e.log" "$work/serial.log" "$out/"
+cp "$work/serial.log" "$out/"
 say "artifacts: test-output/$stamp-hyprland/"
-
-# ssh's own failure (255) is the link, not the test
-[ "$rc" -ne 255 ] || { console; die "the ssh link to the machine dropped"; }
-[ "$rc" -eq 0 ] || exit 1
-grep -q '^e2e: passed$' "$work/e2e.log" || { say "the guest e2e did not report a pass" >&2; exit 1; }
+[ "${#FAILED[@]}" -eq 0 ] || { say "failed: ${FAILED[*]}" >&2; exit 1; }
 # run-tests.sh counts `test result:` lines: one for this run's checks
-echo "test result: ok. $(grep -c '^ok: ' "$work/e2e.log") passed; 0 failed (hyprland gui e2e checks)"
+echo "test result: ok. $(cat "$work"/*.log | grep -c '^ok: ') passed; 0 failed (hyprland gui e2e and blur checks)"

@@ -14,7 +14,15 @@ set "APPDATA=%~dp0appdata\Roaming"
 set "LOCALAPPDATA=%~dp0appdata\Local"
 mkdir "%APPDATA%" "%LOCALAPPDATA%" 2>nul
 start "" /b powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "%~dp0agent.ps1"
-"%~dp0loadout.exe" 2>"%~dp0stderr.txt"
+rem the settings and blur runs: gui-smoke.ps1 writes loadout's arguments; the blur runs want the pattern behind it
+set "LOADOUT_ARGS="
+if exist "%~dp0args.txt" set /p LOADOUT_ARGS=<"%~dp0args.txt"
+if exist "%~dp0pattern.exe" (
+  start "" "%~dp0pattern.exe"
+  powershell.exe -NoProfile -NonInteractive -Command "$t = (Get-Date).AddSeconds(30); while (-not (Get-Process pattern -ErrorAction SilentlyContinue | Where-Object MainWindowHandle -ne 0)) { if ((Get-Date) -gt $t) { exit 1 }; Start-Sleep -Milliseconds 100 }"
+)
+"%~dp0loadout.exe" %LOADOUT_ARGS% 2>"%~dp0stderr.txt"
 rem redirection first: `echo 0>file` would redirect handle 0 instead of writing 0
 >"%~dp0rc.tmp" echo %ERRORLEVEL%
+if exist "%~dp0pattern.exe" powershell.exe -NoProfile -NonInteractive -Command "Get-Process pattern -ErrorAction SilentlyContinue | Where-Object Path -eq '%~dp0pattern.exe' | Stop-Process -Force"
 move /y "%~dp0rc.tmp" "%~dp0rc.txt" >nul
