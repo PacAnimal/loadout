@@ -37,6 +37,8 @@
 # Every lane ends with a stated verdict line (── <name>: passed ── / FAILED / skipped). A lane whose log
 # shows no `test result:` lines, or whose results add up to 0 passed, covered nothing and FAILS.
 #
+# The test hosts and users come from the environment or from run-tests.env (see run-tests.env.example).
+#
 # Usage:
 #   ./run-tests.sh          # default: mac, linux, hyprland, then windows (each runs even if an earlier one fails)
 #   ./run-tests.sh mac      # only the Mac run (here, or on $LOADOUT_MAC_TEST_HOST)
@@ -46,6 +48,20 @@
 set -euo pipefail
 
 cd "$(dirname "$0")"
+
+# Local settings: run-tests.env beside this script (gitignored; run-tests.env.example shows the keys). Lines
+# KEY=value, # comments; only LOADOUT_* keys, and only those the environment does not set already. The file is
+# read, never run.
+if [ -f run-tests.env ]; then
+	while IFS= read -r line || [ -n "$line" ]; do
+		case "$line" in '' | '#'*) continue ;; esac
+		key="${line%%=*}" value="${line#*=}"
+		case "$key" in
+			LOADOUT_[A-Z0-9_]*) [ -n "${!key+x}" ] || export "$key=$value" ;;
+			*) echo "run-tests.env: ignored line: $line" >&2 ;;
+		esac
+	done < run-tests.env
+fi
 
 # a lane that had nothing to run says so with its own code, so run_lane never calls a skip a pass.
 # 97 collides with nothing a lane's tools return (cargo 0/1/101, docker 125-127, ssh 255, signals 128+n)
@@ -143,6 +159,7 @@ MAC_DIR="${LOADOUT_MAC_TEST_PATH:-.cache/loadout-test}"   # on the Mac, under th
 # permission) and this side waits for its exit code. The hyprland lane needs no screen and runs over ssh.
 mac_remote() {
 	local lane="$1" ssh=(ssh -o BatchMode=yes -o ConnectTimeout=10 "$MAC_HOST")
+	# shellcheck disable=SC2016 # expands on the Mac
 	if ! "${ssh[@]}" 'test "$(uname -s)" = Darwin' 2>/dev/null; then
 		echo "   LOADOUT_MAC_TEST_HOST names '$MAC_HOST', which is not reachable over ssh or is not a Mac." >&2
 		return 1
@@ -178,7 +195,7 @@ mac_remote() {
 	dirs="$("${ssh[@]}" "ls $MAC_DIR/src/test-output 2>/dev/null" | awk -v s="$stamp" '/-mac$/ && $0 >= s' | tr '\n' ' ')"
 	if [ -n "$dirs" ]; then
 		mkdir -p test-output
-		"${ssh[@]}" "cd $MAC_DIR/src/test-output && tar cf - $dirs" | tar xf - -C test-output &&
+		"${ssh[@]}" "cd $MAC_DIR/src/test-output && COPYFILE_DISABLE=1 tar cf - --no-xattrs $dirs" | tar xf - -C test-output &&
 			echo "   artifacts: test-output/ ($dirs)"
 	fi
 	echo "   ran on $MAC_HOST in kitty (started $stamp)"
@@ -382,10 +399,10 @@ win_session_is() {
 	local bare="${2##*\\}" line
 	# query session exits 1 even when it lists the sessions
 	line="$(win_ps 'query session 2>&1 | Out-String | Write-Output; exit 0' 2>/dev/null |
-		grep -iE "[[:space:]]$bare[[:space:]]")" || return 1
+		grep -iE "[[:space:]]${bare}[[:space:]]")" || return 1
 	case "$1" in
 		rdp) grep -qiE '^[ >]*rdp-tcp#[0-9]+[[:space:]].*Active' <<<"$line" ;;
-		disc) grep -qiE "^[ >]*$bare[[:space:]]+[0-9]+[[:space:]]+Disc" <<<"$line" ;;
+		disc) grep -qiE "^[ >]*${bare}[[:space:]]+[0-9]+[[:space:]]+Disc" <<<"$line" ;;
 	esac
 }
 win_sign_in() {
