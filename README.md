@@ -34,6 +34,19 @@ keyboard and mouse protocols for smooth graphs and full input, and falls back to
 input in other terminals. The window (`--gui`) draws the same screen with the GPU (wgpu), and with the
 CPU when no GPU is available. On Windows, the window is the only front end.
 
+## Install
+
+[Releases](https://github.com/PacAnimal/loadout/releases) have an archive for each platform:
+
+- **macOS** (Apple silicon and Intel): unzip and move `LoadOut.app` to Applications. It is not notarized:
+  the first time, right-click it and choose Open. For the terminal UI, link its binary into your PATH:
+  `ln -s /Applications/LoadOut.app/Contents/MacOS/loadout ~/bin/loadout`.
+- **Linux** (x86_64, glibc 2.35 or later): unpack and run `./install`. It puts `loadout` in `~/.local/bin`
+  and adds LoadOut to the application menu. `./install --remove` takes it away.
+- **Windows** 10 and 11 (x86_64): unzip and run `loadout.exe`.
+
+The archives also hold the built-in themes as files, to start your own from.
+
 ## Build
 
 Rust 1.89 or later (edition 2024).

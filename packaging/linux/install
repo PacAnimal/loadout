@@ -1,0 +1,19 @@
+#!/bin/sh
+# Installs LoadOut for the current user: the binary in ~/.local/bin, the icon and the menu entry.
+#   ./install            from the unpacked release archive
+#   ./install --remove   removes what it installed
+set -eu
+here="$(cd "$(dirname "$0")" && pwd)"
+bin="$HOME/.local/bin"
+data="${XDG_DATA_HOME:-$HOME/.local/share}"
+if [ "${1:-}" = --remove ]; then
+	rm -f "$bin/loadout" "$data/applications/loadout.desktop" "$data/icons/hicolor/256x256/apps/loadout.png"
+	echo "LoadOut removed"
+	exit 0
+fi
+mkdir -p "$bin" "$data/applications" "$data/icons/hicolor/256x256/apps"
+install -m 755 "$here/loadout" "$bin/loadout"
+install -m 644 "$here/loadout.png" "$data/icons/hicolor/256x256/apps/loadout.png"
+sed "s|^Exec=loadout|Exec=$bin/loadout|" "$here/loadout.desktop" >"$data/applications/loadout.desktop"
+command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$data/applications" || true
+echo "LoadOut installed: $bin/loadout"

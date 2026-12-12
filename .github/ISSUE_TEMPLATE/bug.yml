@@ -1,0 +1,47 @@
+name: Bug
+description: Something LoadOut does wrong, or does not do
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happens, and what you expected
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The release, or the commit you built
+      placeholder: v0.1.0
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System
+      description: macOS, Windows or Linux version and desktop; the GPU
+      placeholder: Debian 13, GNOME 48 on Wayland, Intel UHD 620
+    validations:
+      required: true
+  - type: dropdown
+    id: front
+    attributes:
+      label: Front end
+      options:
+        - Terminal UI in kitty
+        - Terminal UI in another terminal (name it above)
+        - Window (--gui)
+    validations:
+      required: true
+  - type: textarea
+    id: dump
+    attributes:
+      label: loadout --dump
+      description: For a wrong reading, the output of `loadout --dump`
+      render: text
+  - type: textarea
+    id: picture
+    attributes:
+      label: Screenshot
+      description: For something drawn wrong, a screenshot

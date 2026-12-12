@@ -87,6 +87,18 @@ the lane leaves the viewer running or stopped as it found it.
   (RGB, or straight RGBA when translucent; physical px) and the request is deleted; for screenshots where the OS can't capture (disconnected RDP). It shows
   what loadout drew; on Windows the window capture `window.png` checks what reached the screen.
 
+## CI and releases
+
+`.github/workflows/test.yml` runs on every push: `cargo fmt`, `ci/shellcheck` (shellcheck pinned), `cargo deny`
+(`deny.toml`), a build on the `rust-version` toolchain, `./run-tests.sh linux`, and clippy, tests and `--dump` on
+macOS and Windows runners. The mac, hyprland and windows lanes of `run-tests.sh` (real desktops, real screens)
+run only locally.
+
+A release is a `v<version>` tag on a commit whose tests passed, with that version in `Cargo.toml` and a
+`## v<version>` section in `CHANGELOG.md` (the release notes). `release.yml` builds the archives: Linux
+(`packaging/linux/`: an install script and the menu entry), macOS (a universal `LoadOut.app` from
+`packaging/macos/Info.plist`, ad-hoc signed) and Windows.
+
 ## Style
 
 - Edition 2024. Lines up to 120 chars (`rustfmt.toml`).

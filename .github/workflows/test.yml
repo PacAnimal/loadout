@@ -1,0 +1,136 @@
+# Format, lint and shellcheck; check the dependencies and the build on the oldest Rust it supports; the
+# Linux lane of run-tests.sh (clippy for Linux and Windows, the tests, and the kitty and GUI end-to-end tests
+# on X11, sway, KWin and GNOME with the pixel parity test); clippy, tests and a run on macOS and Windows.
+name: test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+          components: rustfmt
+      - run: cargo fmt --all --check
+
+  # every shell script, at every severity; shellcheck pinned, as its checks differ between versions
+  shellcheck:
+    runs-on: ubuntu-latest
+    env:
+      SHELLCHECK: v0.11.0
+      SHELLCHECK_SHA256: 8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: shellcheck ${{ env.SHELLCHECK }}
+        run: |
+          f="shellcheck-$SHELLCHECK.linux.x86_64.tar.xz"
+          curl -sSfLo "$RUNNER_TEMP/$f" "https://github.com/koalaman/shellcheck/releases/download/$SHELLCHECK/$f"
+          echo "$SHELLCHECK_SHA256  $RUNNER_TEMP/$f" | sha256sum -c -
+          tar xJf "$RUNNER_TEMP/$f" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/shellcheck-$SHELLCHECK" >>"$GITHUB_PATH"
+      - run: ci/shellcheck
+
+  # the dependencies' licences, advisories, duplicates and sources, as deny.toml says
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
+        with:
+          command: check advisories bans licenses sources
+
+  # it builds on the oldest Rust it says it does: rust-version in Cargo.toml
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.89"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: The toolchain is the rust-version
+        run: test "$(rustc --version | cut -d' ' -f2 | cut -d. -f1,2)" = "$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)"
+      - run: cargo build --locked --workspace --all-targets
+
+  # ./run-tests.sh linux: everything in the Debian test image (testing/linux/Dockerfile)
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: ./run-tests.sh linux
+      - name: The screenshots
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-test-output
+          path: test-output/
+          if-no-files-found: ignore
+
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: cargo test
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: cargo test --workspace --no-fail-fast
+      - run: cargo build -p loadout
+      - run: target/debug/loadout --dump
+      - name: The goldens that differed
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-goldens
+          path: ${{ runner.temp }}/loadout-golden-*.png
+          if-no-files-found: ignore
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: cargo test
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: cargo test --workspace --no-fail-fast
+      - run: cargo build -p loadout
+      # a GUI-subsystem exe: piped, so PowerShell waits for it and takes its exit status
+      - name: loadout --dump
+        shell: pwsh
+        run: |
+          & .\target\debug\loadout.exe --dump 2>&1 | Out-Default
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: The goldens that differed
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-goldens
+          path: ${{ runner.temp }}/loadout-golden-*.png
+          if-no-files-found: ignore

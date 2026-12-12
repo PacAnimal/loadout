@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Making a theme
+    url: https://github.com/PacAnimal/loadout/blob/main/THEMES.md
+    about: Every colour role, and a theme file that inherits from another

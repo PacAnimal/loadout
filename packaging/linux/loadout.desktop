@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=LoadOut
+GenericName=Task Manager
+Comment=Processes, performance and the machine's readings
+Exec=loadout --gui
+Icon=loadout
+Terminal=false
+Categories=System;Monitor;
+StartupWMClass=loadout

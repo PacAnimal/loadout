@@ -1,0 +1,155 @@
+# On a version tag (v1.2.3): build for Linux, macOS and Windows and attach an archive for each to a GitHub
+# release. The tag is the version in Cargo.toml; the release notes are its section of CHANGELOG.md.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # the tag names the version Cargo.toml has, CHANGELOG.md has a section for it, and the tests passed on it
+  check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The tag, Cargo.toml and CHANGELOG.md agree
+        id: version
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          test "$GITHUB_REF_NAME" = "v$version" || { echo "tag $GITHUB_REF_NAME, Cargo.toml $version"; exit 1; }
+          grep -q "^## $GITHUB_REF_NAME\b" CHANGELOG.md || { echo "no ## $GITHUB_REF_NAME in CHANGELOG.md"; exit 1; }
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+      - name: The tagged commit passed the tests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # waits for a run still going (a tag pushed with its commit), up to two hours
+        run: |
+          runs() { gh run list --repo "$GITHUB_REPOSITORY" --workflow test.yml --commit "$GITHUB_SHA" --json status,conclusion --jq "$1"; }
+          for i in $(seq 120); do
+            test "$(runs '[.[] | select(.conclusion == "success")] | length')" -gt 0 && exit 0
+            # none running: done, unless the tag's own run is not listed yet (the first minutes)
+            test "$(runs '[.[] | select(.status != "completed")] | length')" -gt 0 || test "$i" -le 5 || break
+            sleep 60
+          done
+          echo "the test workflow has not passed on $GITHUB_SHA: tag a commit whose tests pass, then run this again"
+          exit 1
+
+  linux:
+    needs: check
+    # its glibc (2.35): the binary runs there, on Debian 12 and on anything newer
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+      - run: cargo build --release --locked -p loadout
+      - name: Archive
+        run: |
+          d="loadout-$GITHUB_REF_NAME-linux-x86_64"
+          mkdir -p "$d/themes"
+          cp target/release/loadout packaging/linux/install packaging/linux/loadout.desktop "$d/"
+          cp crates/loadout/assets/icon/loadout-256.png "$d/loadout.png"
+          cp crates/loadout/themes/*.toml "$d/themes/"
+          cp LICENSE README.md THEMES.md CHANGELOG.md "$d/"
+          tar czf "$d.tar.gz" "$d"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux
+          path: loadout-*.tar.gz
+
+  macos:
+    needs: check
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - name: Build for Apple silicon and Intel
+        run: |
+          cargo build --release --locked -p loadout --target aarch64-apple-darwin
+          cargo build --release --locked -p loadout --target x86_64-apple-darwin
+      - name: LoadOut.app, one binary for both
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          d="loadout-$GITHUB_REF_NAME-macos"
+          app="$d/LoadOut.app"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$d/themes"
+          lipo -create -output "$app/Contents/MacOS/loadout" \
+            target/aarch64-apple-darwin/release/loadout target/x86_64-apple-darwin/release/loadout
+          sed "s/@VERSION@/$VERSION/g" packaging/macos/Info.plist >"$app/Contents/Info.plist"
+          plutil -lint "$app/Contents/Info.plist"
+          cp crates/loadout/assets/icon/Loadout.icns "$app/Contents/Resources/"
+          codesign --force --sign - "$app"
+          cp crates/loadout/themes/*.toml "$d/themes/"
+          cp LICENSE README.md THEMES.md CHANGELOG.md "$d/"
+          ditto -c -k --keepParent "$d" "$d.zip"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos
+          path: loadout-*.zip
+
+  windows:
+    needs: check
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+      - run: cargo build --release --locked -p loadout
+      - name: Archive
+        shell: pwsh
+        run: |
+          $d = "loadout-$env:GITHUB_REF_NAME-windows-x86_64"
+          New-Item -ItemType Directory -Path "$d/themes" | Out-Null
+          Copy-Item target/release/loadout.exe, LICENSE, README.md, THEMES.md, CHANGELOG.md $d
+          Copy-Item crates/loadout/themes/*.toml "$d/themes"
+          Compress-Archive -Path $d -DestinationPath "$d.zip"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows
+          path: loadout-*.zip
+
+  release:
+    needs: [linux, macos, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # every tag, to find whether this one is the newest
+          fetch-depth: 0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: archives
+          merge-multiple: true
+      - name: The release, with the archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -l archives
+          # this version's section of CHANGELOG.md, without its heading
+          awk -v v="## $GITHUB_REF_NAME" '/^## / { on = ($0 == v || index($0, v " ") == 1); next } on' CHANGELOG.md >notes.md
+          (cd archives && sha256sum -- * >SHA256SUMS)
+          # the latest release only if this is the newest version
+          newest="$(git tag --list 'v*' --sort=-v:refname | head -1)"
+          latest=false
+          test "$newest" = "$GITHUB_REF_NAME" && latest=true
+          gh release create "$GITHUB_REF_NAME" archives/* --repo "$GITHUB_REPOSITORY" \
+            --title "LoadOut $GITHUB_REF_NAME" --notes-file notes.md --latest="$latest"

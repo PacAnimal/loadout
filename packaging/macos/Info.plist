@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- LoadOut.app/Contents/Info.plist. The executable is loadout itself: started without a terminal, it opens
+     its window. The release workflow sets the version -->
+<plist version="1.0">
+<dict>
+	<key>CFBundleName</key><string>LoadOut</string>
+	<key>CFBundleDisplayName</key><string>LoadOut</string>
+	<key>CFBundleIdentifier</key><string>io.github.pacanimal.loadout</string>
+	<key>CFBundleExecutable</key><string>loadout</string>
+	<key>CFBundleIconFile</key><string>Loadout</string>
+	<key>CFBundlePackageType</key><string>APPL</string>
+	<key>CFBundleShortVersionString</key><string>@VERSION@</string>
+	<key>CFBundleVersion</key><string>@VERSION@</string>
+	<key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
+	<key>LSMinimumSystemVersion</key><string>11.0</string>
+	<key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
