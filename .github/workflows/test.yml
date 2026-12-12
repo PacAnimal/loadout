@@ -1,6 +1,7 @@
 # Format, lint and shellcheck; check the dependencies and the build on the oldest Rust it supports; the
 # Linux lane of run-tests.sh (clippy for Linux and Windows, the tests, and the kitty and GUI end-to-end tests
-# on X11, sway, KWin and GNOME with the pixel parity test); clippy, tests and a run on macOS and Windows.
+# on X11, sway, KWin and GNOME with the pixel parity test); clippy, tests and a run on macOS (Apple silicon
+# and Intel) and Windows.
 name: test
 
 on:
@@ -79,8 +80,14 @@ jobs:
           path: test-output/
           if-no-files-found: ignore
 
+  # Apple silicon and Intel: the release's app is one binary for both
   macos:
-    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-latest, macos-15-intel]
+    name: macos (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -100,7 +107,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: macos-goldens
+          name: macos-goldens-${{ matrix.runner }}
           path: ${{ runner.temp }}/loadout-golden-*.png
           if-no-files-found: ignore
 
