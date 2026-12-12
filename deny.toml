@@ -1,0 +1,39 @@
+# cargo deny check: the dependencies' licences, advisories, duplicates and where they come from
+
+[graph]
+all-features = true
+
+[advisories]
+# every advisory fails the check, unmaintained crates and yanked versions too
+unmaintained = "all"
+yanked = "deny"
+
+[licenses]
+# the dependencies' licences: each one sits with the program's GPL-3.0
+allow = [
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.9
+# the workspace's own crates
+exceptions = [
+    { crate = "loadout", allow = ["GPL-3.0-only"] },
+    { crate = "loadout-core", allow = ["GPL-3.0-only"] },
+    { crate = "loadout-kitty", allow = ["GPL-3.0-only"] },
+    { crate = "loadout-providers", allow = ["GPL-3.0-only"] },
+    { crate = "loadout-render", allow = ["GPL-3.0-only"] },
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
