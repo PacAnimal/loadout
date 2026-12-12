@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Makes the README's terminal/window pair from a mac parity run (testing/mac/parity.sh): kitty and
+# `loadout --gui` on the same page, as macOS captured each window.
+#   screenshots/make test-output/<stamp>-mac/parity
+# Each window is flattened over a dark backdrop (it is translucent, windowOpacity), its rounded corners stay
+# transparent, metadata is stripped, and it is scaled to half (Retina pixels to points). Runs ImageMagick in
+# the Linux test image (testing/linux/Dockerfile).
+set -euo pipefail
+[[ $# == 1 && -d $1 ]] || { sed -n '4s/^# \{0,3\}//p' "$0" >&2; exit 2; }
+here="$(cd "$(dirname "$0")" && pwd)"
+src="$(cd "$1" && pwd)"
+docker build -q -t loadout-linux "$here/../testing/linux" >/dev/null
+docker run --rm -v "$src:/in:ro" -v "$here:/out" loadout-linux bash -c '
+	set -euo pipefail
+	for pair in summary-kitty:terminal-summary summary-gui:window-summary; do
+		in="/in/${pair%%:*}.png" out="/out/${pair##*:}.png"
+		convert "$in" \( +clone -background "#121212" -flatten \) \( -clone 0 -alpha extract -threshold 50% \) \
+			-delete 0 -alpha off -compose copy_opacity -composite -strip -resize 50% "$out"
+		identify -format "%f %wx%h\n" "$out"
+	done'

@@ -3,14 +3,31 @@
 A retro task manager, written in Rust. It runs in the terminal, and in a native window on macOS, Linux
 and Windows. Amber phosphor by default, and themeable down to every colour.
 
-![The Summary page in the phosphor theme](crates/loadout/tests/golden/summary.png)
+The terminal UI and the window are the same app, and they look the same:
 
 <table>
 <tr>
+<td><img src="screenshots/terminal-summary.png" alt="LoadOut in kitty, the Summary page"></td>
+<td><img src="screenshots/window-summary.png" alt="LoadOut's own window, the Summary page"></td>
+</tr>
+<tr>
+<td align="center"><code>loadout</code> in kitty</td>
+<td align="center"><code>loadout --gui</code>, its own window</td>
+</tr>
+</table>
+
+The window draws the terminal's cell grid with kitty's font metrics, text shaping and glyph blending, so
+nothing changes when you move between them. A parity test holds it to that: it runs both side by side on
+macOS and on Linux (sway, at scale 1 and 2) and compares every page, cell by cell and pixel by pixel.
+
+<table>
+<tr>
+<td><img src="crates/loadout/tests/golden/summary.png" alt="The Summary page in the phosphor theme"></td>
 <td><img src="crates/loadout/tests/golden/summary-synthwave.png" alt="The Summary page in the synthwave theme"></td>
 <td><img src="crates/loadout/tests/golden/performance-glacier.png" alt="The Performance page in the glacier theme"></td>
 </tr>
 <tr>
+<td align="center"><code>phosphor</code> (default)</td>
 <td align="center"><code>--theme synthwave</code></td>
 <td align="center"><code>--theme glacier</code></td>
 </tr>

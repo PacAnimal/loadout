@@ -99,6 +99,12 @@ A release is a `v<version>` tag on a commit whose tests passed, with that versio
 (`packaging/linux/`: an install script and the menu entry), macOS (a universal `LoadOut.app` from
 `packaging/macos/Info.plist`, ad-hoc signed) and Windows.
 
+## Screenshots
+
+The README's terminal/window pair (`screenshots/`) comes from a mac parity run:
+`screenshots/make test-output/<stamp>-mac/parity` (after `./run-tests.sh mac`). The theme and page pictures are
+the goldens in `crates/loadout/tests/golden/`.
+
 ## Style
 
 - Edition 2024. Lines up to 120 chars (`rustfmt.toml`).
