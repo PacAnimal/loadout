@@ -7,14 +7,24 @@ all-features = true
 # every advisory fails the check, unmaintained crates and yanked versions too
 unmaintained = "all"
 yanked = "deny"
+ignore = [
+    # rustybuzz shapes text as kitty does (parity with the terminal depends on it); its successor,
+    # harfrust, is a port to evaluate against the parity tests before switching
+    { id = "RUSTSEC-2026-0206", reason = "rustybuzz unmaintained; harfrust migration pending" },
+    # ttf-parser comes with rustybuzz and with winit's window decorations (sctk-adwaita, ab_glyph)
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser unmaintained; used by rustybuzz and winit" },
+]
 
 [licenses]
 # the dependencies' licences: each one sits with the program's GPL-3.0
 allow = [
     "Apache-2.0",
+    "BSD-2-Clause",
     "BSD-3-Clause",
+    "BSL-1.0",
     "ISC",
     "MIT",
+    "MPL-2.0",
     "Unicode-3.0",
     "Zlib",
 ]
