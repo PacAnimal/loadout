@@ -12,7 +12,8 @@ use crossterm::terminal;
 use loadout_kitty::caps::{self, Caps};
 use loadout_kitty::input::{ESC_TIMEOUT, Event, Parser};
 use loadout_kitty::term::{
-    DEFAULT_BG_RESET, PointerShape, TITLE_POP, TITLE_PUSH, default_bg, pointer_shape, window_title,
+    DEFAULT_BG_RESET, DEFAULT_FG_RESET, PointerShape, TITLE_POP, TITLE_PUSH, default_bg, default_fg, pointer_shape,
+    window_title,
 };
 use loadout_kitty::tty::{Tty, WinSize};
 use loadout_kitty::{keyboard, mouse, signals};
@@ -49,6 +50,7 @@ fn restore_sequence(caps: &Caps) -> String {
     }
     if let Some(bg) = caps.default_bg {
         // 111 first (ignored where unsupported), then the queried colour so both kinds end on it
+        s.push_str(DEFAULT_FG_RESET);
         s.push_str(DEFAULT_BG_RESET);
         s.push_str(&default_bg(bg));
     }
@@ -56,13 +58,18 @@ fn restore_sequence(caps: &Caps) -> String {
     s
 }
 
-/// `bg`: the default background colour for the session, set with OSC 11 only when the terminal
-/// answered the OSC 11 query (otherwise the theme paints it explicitly)
-fn setup_sequence(caps: &Caps, bg: [u8; 3]) -> String {
-    let mut s = String::new();
-    if caps.default_bg.is_some() {
-        s.push_str(&default_bg(bg));
+/// The theme's default colours: OSC 11 background and OSC 10 foreground, only for a terminal that
+/// answered the OSC 11 query (otherwise the theme paints its background explicitly).
+pub fn theme_colors(caps: &Caps, bg: [u8; 3], fg: [u8; 3]) -> String {
+    match caps.default_bg {
+        Some(_) => default_bg(bg) + &default_fg(fg),
+        None => String::new(),
     }
+}
+
+/// `bg`, `fg`: the default colours for the session ([`theme_colors`])
+fn setup_sequence(caps: &Caps, bg: [u8; 3], fg: [u8; 3]) -> String {
+    let mut s = theme_colors(caps, bg, fg);
     if caps.kitty_keyboard.is_some() {
         s.push_str(&keyboard::push(keyboard::DEFAULT_FLAGS));
     }
@@ -78,8 +85,8 @@ fn setup_sequence(caps: &Caps, bg: [u8; 3]) -> String {
 }
 
 /// Enters raw mode and the alternate screen, detects capabilities and enables input modes.
-/// `bg` becomes the terminal default background for the session.
-pub fn setup(bg: [u8; 3]) -> io::Result<Session> {
+/// `bg` and `fg` become the terminal default colours for the session.
+pub fn setup(bg: [u8; 3], fg: [u8; 3]) -> io::Result<Session> {
     terminal::enable_raw_mode()?;
     ACTIVE.store(true, Ordering::SeqCst);
     install_panic_hook();
@@ -92,7 +99,7 @@ pub fn setup(bg: [u8; 3]) -> io::Result<Session> {
     if let Ok(mut r) = RESTORE.lock() {
         *r = restore_sequence(&caps);
     }
-    out.write_all(setup_sequence(&caps, bg).as_bytes())?;
+    out.write_all(setup_sequence(&caps, bg, fg).as_bytes())?;
     out.flush()?;
     Ok(Session {
         caps,
@@ -248,7 +255,7 @@ mod tests {
             ..Caps::default()
         };
         assert!(
-            restore_sequence(&c).ends_with("\x1b]111\x1b\\\x1b]11;#fafaf0\x1b\\\x1b[23;0t"),
+            restore_sequence(&c).ends_with("\x1b]110\x1b\\\x1b]111\x1b\\\x1b]11;#fafaf0\x1b\\\x1b[23;0t"),
             "{:?}",
             restore_sequence(&c)
         );
@@ -257,17 +264,20 @@ mod tests {
     #[test]
     fn setup_sequence_matches_caps() {
         let mut c = Caps::default();
-        let plain = setup_sequence(&c, [0x1c, 0x08, 0x03]);
-        assert!(!plain.contains("\x1b]11"), "unknown default bg: no osc 11");
+        let plain = setup_sequence(&c, [0x1c, 0x08, 0x03], [0xe8, 0x9b, 0x64]);
+        assert!(!plain.contains("\x1b]1"), "unknown default bg: no osc 10 or 11");
         assert!(plain.contains(TITLE_PUSH));
         assert!(plain.find(TITLE_PUSH) < plain.find("\x1b]2;LoadOut"));
         assert!(!plain.contains(mouse::IN_BAND_RESIZE_ON));
         c.is_kitty = true;
         c.kitty_keyboard = Some(0);
-        let k = setup_sequence(&c, [0, 0, 0]);
+        let k = setup_sequence(&c, [0, 0, 0], [0, 0, 0]);
         assert!(k.contains(mouse::IN_BAND_RESIZE_ON));
         assert!(k.contains(&keyboard::push(keyboard::DEFAULT_FLAGS)));
         c.default_bg = Some([0xff, 0xff, 0xff]);
-        assert!(setup_sequence(&c, [0x1c, 0x08, 0x03]).starts_with("\x1b]11;#1c0803\x1b\\\x1b[>"));
+        assert!(
+            setup_sequence(&c, [0x1c, 0x08, 0x03], [0xe8, 0x9b, 0x64])
+                .starts_with("\x1b]11;#1c0803\x1b\\\x1b]10;#e89b64\x1b\\\x1b[>")
+        );
     }
 }

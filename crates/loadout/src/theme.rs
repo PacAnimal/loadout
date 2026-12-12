@@ -24,12 +24,29 @@ impl Default for Theme {
 }
 
 impl Theme {
+    /// The default theme under `tint`.
     pub fn new(tint: DisplayTint) -> Self {
+        Self::themed(crate::themes::DEFAULT, tint)
+    }
+
+    /// Theme `id` (the default when there is none by that id) under `tint`.
+    pub fn themed(id: &str, tint: DisplayTint) -> Self {
         Self {
-            palette: Palette::phosphor().tinted(tint, None),
+            palette: Palette::from_roles(&crate::themes::registry().get(id).roles).tinted(tint, None),
             tint,
             explicit_bg: false,
         }
+    }
+
+    /// The theme and tint `settings` choose.
+    pub fn for_settings(settings: &crate::settings::Settings) -> Self {
+        Self::themed(&settings.theme, settings.tint())
+    }
+
+    /// the default text colour: the terminal's default foreground under the TUI (OSC 10)
+    pub fn text_rgb(&self) -> [u8; 3] {
+        let [r, g, b, _] = self.palette.text.to_rgba8();
+        [r, g, b]
     }
 
     /// `explicit`: the terminal's default background can't be set (no OSC 11 reply)

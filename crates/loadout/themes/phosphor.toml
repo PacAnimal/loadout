@@ -1,0 +1,18 @@
+# Amber phosphor: the default theme. Every role is set here; THEMES.md says what each one colours.
+name = "Phosphor"
+
+[colors]
+base = "#280d05"
+shadow = "#1c0803"
+deep = "#2a0a03"
+ramp = ["#5a1e0a", "#7a2c10", "#9a3c16", "#ba501c", "#d26a2a", "#e8823f"]
+sun_top = "#f8cc98"
+sun_bottom = "#a8401a"
+title_top = "#ffe0b8"
+title_light = "#f5b888"
+title_bottom = "#c8501c"
+glow = "#f0a167"
+ridge = "#e0905c"
+caption = "#a0603a"
+bracket = "#7a4020"
+text = "#e89b64"

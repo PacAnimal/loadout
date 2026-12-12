@@ -185,6 +185,8 @@ pub struct Settings {
     pub process_table_sort_column: String,
     pub process_table_sort_direction: SortDirection,
     pub process_table_hidden_columns: Vec<String>,
+    /// theme id: a built-in or a file in the user's themes directory (crate::themes)
+    pub theme: String,
     pub display_mode: String,
     pub combined_disks: bool,
     pub combined_network: bool,
@@ -229,6 +231,7 @@ impl Default for Settings {
             process_table_sort_column: "memory".into(),
             process_table_sort_direction: SortDirection::Descending,
             process_table_hidden_columns: Vec::new(),
+            theme: crate::themes::DEFAULT.into(),
             display_mode: "color".into(),
             combined_disks: true,
             combined_network: true,
@@ -295,7 +298,7 @@ pub struct Loaded {
     pub errors: Vec<String>,
 }
 
-const KNOWN_KEYS: [&str; 35] = [
+const KNOWN_KEYS: [&str; 36] = [
     "schemaVersion",
     "windowOpacity",
     "windowBlur",
@@ -322,6 +325,7 @@ const KNOWN_KEYS: [&str; 35] = [
     "processTableSortColumn",
     "processTableSortDirection",
     "processTableHiddenColumns",
+    "theme",
     "displayMode",
     "combinedDisks",
     "combinedNetwork",
@@ -490,6 +494,8 @@ impl Settings {
             None => s.process_table_sort_direction = direction,
         }
         r.strings("processTableHiddenColumns", &mut s.process_table_hidden_columns);
+        // any non-empty id is kept: a theme file may come back; a missing one shows the default
+        r.token("theme", |t| (!t.is_empty()).then(|| t.to_lowercase()), &mut s.theme);
         r.one_of("displayMode", &DISPLAY_MODES, &mut s.display_mode);
         r.bool("combinedDisks", &mut s.combined_disks);
         r.bool("combinedNetwork", &mut s.combined_network);
@@ -638,6 +644,7 @@ impl Settings {
             "processTableHiddenColumns",
             self.process_table_hidden_columns.clone().into(),
         );
+        put("theme", self.theme.clone().into());
         put("displayMode", self.display_mode.clone().into());
         put("combinedDisks", self.combined_disks.into());
         put("combinedNetwork", self.combined_network.into());
@@ -694,6 +701,17 @@ impl Settings {
         transparency.is_some() || blur.is_some()
     }
 
+    /// `--theme`: sets theme `id` when there is one by that name; returns whether it did, or why not.
+    pub fn apply_theme(&mut self, id: Option<&str>) -> Result<bool, String> {
+        let Some(id) = id else { return Ok(false) };
+        let reg = crate::themes::registry();
+        if !reg.ids().contains(&id) {
+            return Err(format!("no theme {id:?}; there are: {}", reg.ids().join(", ")));
+        }
+        self.theme = id.into();
+        Ok(true)
+    }
+
     pub fn tint(&self) -> loadout_render::DisplayTint {
         loadout_render::DisplayTint::from_token(&self.display_mode)
     }
@@ -702,6 +720,7 @@ impl Settings {
 /// One row of the Settings page. Order follows
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Item {
+    Theme,
     DisplayMode,
     WindowTransparency,
     WindowBlur,
@@ -731,6 +750,7 @@ pub const GROUPS: [(&str, &[Item]); 4] = [
     (
         "Appearance",
         &[
+            Item::Theme,
             Item::DisplayMode,
             Item::VisualBloomLevel,
             Item::TemperatureUnit,
@@ -782,8 +802,40 @@ fn step_in<T: PartialEq + Copy>(all: &[T], cur: T, delta: i32) -> T {
     all[(i + delta).rem_euclid(n) as usize]
 }
 
+/// The theme `delta` steps from `cur` among those there are; from an unknown one, the first that way.
+pub fn step_theme(cur: &str, delta: i32) -> String {
+    let ids = crate::themes::registry().ids();
+    let n = ids.len() as i32;
+    let i = match ids.iter().position(|t| *t == cur) {
+        Some(i) => i as i32 + delta,
+        None if delta > 0 => 0,
+        None => n - 1,
+    };
+    ids[i.rem_euclid(n) as usize].to_string()
+}
+
 fn step_clamped(cur: u32, delta: i32, min: u32, max: u32) -> u32 {
     (cur as i64 + delta as i64).clamp(min as i64, max as i64) as u32
+}
+
+/// What the status bar shows at start: the first problem with the settings, else with the themes.
+pub fn first_notice(loaded: &Loaded) -> Option<String> {
+    loaded
+        .errors
+        .first()
+        .or_else(|| crate::themes::registry().errors.first())
+        .cloned()
+}
+
+/// Applies `--theme` to `loaded`; an unknown name becomes the first notice. Returns whether it set one.
+pub fn apply_theme_arg(loaded: &mut Loaded, id: Option<&str>) -> bool {
+    match loaded.settings.apply_theme(id) {
+        Ok(set) => set,
+        Err(e) => {
+            loaded.errors.insert(0, e);
+            false
+        }
+    }
 }
 
 /// One step of `step` (`delta` ±1); a value off the grid goes to the next grid value that way.
@@ -815,6 +867,7 @@ impl Item {
 
     pub fn label(self) -> &'static str {
         match self {
+            Item::Theme => "Theme",
             Item::DisplayMode => "Display colour",
             Item::VisualBloomLevel => "Colour strength (bloom)",
             Item::TemperatureUnit => "Temperature unit",
@@ -843,6 +896,7 @@ impl Item {
 
     pub fn value(self, s: &Settings) -> String {
         match self {
+            Item::Theme => crate::themes::registry().get(&s.theme).name.clone(),
             Item::DisplayMode => title_case(&s.display_mode),
             Item::VisualBloomLevel => format!("{} of 11", s.visual_bloom_level),
             Item::WindowTransparency => format!("{} %", 100 - s.window_opacity),
@@ -888,6 +942,7 @@ impl Item {
     pub fn adjust(self, s: &mut Settings, delta: i32) {
         let flip = |b: &mut bool| *b = !*b;
         match self {
+            Item::Theme => s.theme = step_theme(&s.theme, delta),
             Item::DisplayMode => {
                 let cur = DISPLAY_MODES.iter().position(|m| *m == s.display_mode).unwrap_or(0);
                 s.display_mode = step_in(&DISPLAY_MODES, DISPLAY_MODES[cur], delta).into();
@@ -1485,6 +1540,42 @@ mod tests {
         assert_eq!(Item::GraphScroll.value(&s), "Smooth");
         Item::GraphScroll.adjust(&mut s, 1);
         assert_eq!(Item::GraphScroll.value(&s), "Efficient — 20/sec");
-        assert_eq!(Item::all().count(), 23);
+        Item::Theme.adjust(&mut s, -1);
+        assert_eq!(s.theme, "glacier");
+        assert_eq!(Item::Theme.value(&s), "Glacier");
+        s.theme = "gone".into();
+        assert_eq!(
+            Item::Theme.value(&s),
+            "Phosphor",
+            "a missing theme shows as the default"
+        );
+        Item::Theme.adjust(&mut s, 1);
+        assert_eq!(s.theme, "phosphor");
+        assert_eq!(Item::all().count(), 24);
+    }
+
+    #[test]
+    fn theme_arg_sets_a_known_theme_and_reports_an_unknown_one() {
+        let mut l = Loaded::default();
+        assert!(!apply_theme_arg(&mut l, None));
+        assert!(apply_theme_arg(&mut l, Some("glacier")));
+        assert_eq!(l.settings.theme, "glacier");
+        assert!(!apply_theme_arg(&mut l, Some("nope")));
+        assert_eq!(l.settings.theme, "glacier");
+        assert_eq!(
+            l.errors[0],
+            "no theme \"nope\"; there are: phosphor, synthwave, glacier"
+        );
+    }
+
+    #[test]
+    fn theme_round_trips_and_keeps_an_unknown_id() {
+        let mut s = Settings::default();
+        assert_eq!(s.theme, "phosphor");
+        s.theme = "mine".into();
+        let back = Settings::from_json_text(s.to_json().to_string().as_bytes())
+            .unwrap()
+            .settings;
+        assert_eq!(back.theme, "mine", "a theme file may come back");
     }
 }

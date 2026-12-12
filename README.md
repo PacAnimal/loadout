@@ -1,15 +1,33 @@
 # LoadOut
 
-A task manager with an amber phosphor look, written in Rust. It runs in the terminal, and in a native
-window on macOS, Linux and Windows.
+A retro task manager, written in Rust. It runs in the terminal, and in a native window on macOS, Linux
+and Windows. Amber phosphor by default, and themeable down to every colour.
 
-![The Summary page](crates/loadout/tests/golden/summary.png)
+![The Summary page in the phosphor theme](crates/loadout/tests/golden/summary.png)
+
+<table>
+<tr>
+<td><img src="crates/loadout/tests/golden/summary-synthwave.png" alt="The Summary page in the synthwave theme"></td>
+<td><img src="crates/loadout/tests/golden/performance-glacier.png" alt="The Performance page in the glacier theme"></td>
+</tr>
+<tr>
+<td align="center"><code>--theme synthwave</code></td>
+<td align="center"><code>--theme glacier</code></td>
+</tr>
+</table>
 
 - **Summary**: CPU, memory, disk and network at a glance, with the top processes by CPU and memory.
 - **Performance**: CPU, memory, every disk and every network interface, with history graphs and device
   details.
 - **Processes**: a sortable, filterable process table, as a list or a tree, with process actions.
-- **Settings**: update speed, colours, glow, graph style, window transparency and blur.
+- **Settings**: theme, update speed, colours, glow, graph style, window transparency and blur.
+
+<table>
+<tr>
+<td><img src="crates/loadout/tests/golden/processes.png" alt="The Processes page"></td>
+<td><img src="crates/loadout/tests/golden/settings.png" alt="The Settings page"></td>
+</tr>
+</table>
 
 The terminal UI is made for [kitty](https://sw.kovidgoyal.net/kitty/). It uses kitty's graphics,
 keyboard and mouse protocols for smooth graphs and full input, and falls back to text graphs and plain
@@ -18,7 +36,7 @@ CPU when no GPU is available. On Windows, the window is the only front end.
 
 ## Build
 
-Rust 1.88 or later (edition 2024).
+Rust 1.89 or later (edition 2024).
 
 ```sh
 cargo build --release -p loadout
@@ -31,7 +49,7 @@ On Linux, the window needs the Wayland or X11 client libraries, which every desk
 ## Use
 
 ```
-loadout [--gui] [--page <slug>] [--demo[=still]] [--transparency <%>] [--blur <0-10>]
+loadout [--gui] [--page <slug>] [--theme <name>] [--demo[=still]] [--transparency <%>] [--blur <0-10>]
 loadout --dump [--demo]
 ```
 
@@ -39,6 +57,7 @@ loadout --dump [--demo]
 |---|---|
 | `--gui` | Open the window. This is the default when stdin is not a terminal (a menu, Spotlight, the Dock) and on Windows |
 | `--page <slug>` | Start page: `summary`, `performance`, `processes` or `settings` |
+| `--theme <name>` | `phosphor`, `synthwave`, `glacier`, or a theme file's name. Saved |
 | `--transparency <%>` | Window transparency, 0 to 70. Saved |
 | `--blur <0-10>` | Blur of what shows through the window, where the window system can draw it. 0 is none. Saved |
 | `--demo` | A made-up machine with live readings. The settings file is not read or written, and process actions do nothing |
@@ -46,11 +65,29 @@ loadout --dump [--demo]
 | `--dump` | Print one sample as text and exit |
 
 Keys: `1`–`4` or `Tab` change the page, `/` filters, `p` pauses, `+` and `-` change the update speed,
-`t` changes the colour, `?` shows every key, `:` opens the command palette, `q` quits. The mouse
+`Ctrl+T` changes the theme, `t` the display colour, `?` shows every key, `:` opens the command palette, `q` quits. The mouse
 works everywhere.
 
 Settings are saved in `<config dir>/loadout/settings.json`: `~/.config` on Linux,
 `~/Library/Application Support` on macOS, `%APPDATA%` on Windows.
+
+## Themes
+
+Three themes are built in: `phosphor` (the default), `synthwave` and `glacier`. A theme file is a few lines
+of TOML in `<config dir>/loadout/themes/`. It sets the colours it changes and inherits the rest from another
+theme:
+
+```toml
+# ~/.config/loadout/themes/dusk.toml
+inherit = "glacier"
+
+[colors]
+shadow = "#1a1426"
+text = "#f0c8a0"
+```
+
+Every colour role, and what it paints, is in [THEMES.md](THEMES.md). On top of any theme, the display colour
+(`t`) tints the screen mono, green, amber, blue, red or purple.
 
 ## Platforms
 

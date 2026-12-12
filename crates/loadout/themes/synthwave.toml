@@ -1,0 +1,18 @@
+# Synthwave: neon magenta on deep purple, cyan second lines, meters from pink to sunset gold.
+name = "Synthwave"
+
+[colors]
+base = "#1a0b2e"
+shadow = "#120621"
+deep = "#1d0a33"
+ramp = ["#4a1453", "#6b1d6e", "#8e2589", "#b52ea3", "#dc3cbc", "#ff5fd2"]
+sun_top = "#ffd56b"
+sun_bottom = "#ff2e88"
+title_top = "#ffe9fb"
+title_light = "#ff9ce6"
+title_bottom = "#c2187e"
+glow = "#ff7fe0"
+ridge = "#36e2ff"
+caption = "#9a6bb8"
+bracket = "#5d2f7a"
+text = "#e58ad6"

@@ -1400,6 +1400,7 @@ dependencies = [
  "rustybuzz",
  "serde_json",
  "softbuffer",
+ "toml",
  "wayland-backend",
  "wayland-client",
  "wayland-protocols",

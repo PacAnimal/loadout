@@ -947,6 +947,7 @@ struct Gui {
     /// `--transparency` and `--blur`
     transparency: Option<u32>,
     blur: Option<u32>,
+    theme: Option<String>,
     proxy: EventLoopProxy<UserEvent>,
     dump: Option<PathBuf>,
     shot: Option<PathBuf>,
@@ -1012,13 +1013,15 @@ impl Gui {
             }));
         }
         let mut loaded = self.loaded.take().unwrap_or_default();
-        let overridden = loaded.settings.apply_window_overrides(self.transparency, self.blur);
-        let bg = crate::theme::Theme::new(loaded.settings.tint()).bg_rgb();
+        let themed = crate::settings::apply_theme_arg(&mut loaded, self.theme.as_deref());
+        let overridden = loaded.settings.apply_window_overrides(self.transparency, self.blur) | themed;
+        let bg = crate::theme::Theme::for_settings(&loaded.settings).bg_rgb();
         let caps = screen::caps(&screen.metrics, px, bg);
+        let notice = crate::settings::first_notice(&loaded);
         let mut app = App::new(loaded.settings, caps, self.page.as_deref());
         app.tail_ease_ns = TAIL_EASE.as_nanos() as u64;
         app.settings_path = self.settings_path.take();
-        app.notice = loaded.errors.first().cloned();
+        app.notice = notice;
         if overridden {
             app.save();
         }
@@ -1266,6 +1269,7 @@ pub fn run(args: crate::Args) -> io::Result<()> {
         page: args.page,
         transparency: args.transparency,
         blur: args.blur,
+        theme: args.theme,
         proxy: event_loop.create_proxy(),
         dump: std::env::var_os(DUMP_ENV).filter(|v| !v.is_empty()).map(PathBuf::from),
         shot: std::env::var_os(SHOT_ENV).filter(|v| !v.is_empty()).map(PathBuf::from),

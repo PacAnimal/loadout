@@ -10,7 +10,7 @@ pub mod raster;
 pub mod timex;
 
 pub use clock::{GraphClock, graph_interval_ns};
-pub use color::{DisplayTint, Palette, Rgba, VfdColors, VfdTextColor, bloom_multiplier};
+pub use color::{DisplayTint, Palette, Rgba, ThemeRoles, VfdColors, VfdTextColor, bloom_multiplier};
 pub use meter::{Orientation, Rect, SegmentLayout, lit_count, segment_count};
 pub use path::{AxisRange, GraphGeometry, PathCmd, PlotRect, Point, SeriesPath, build_series_path, memory_range_for};
 pub use raster::{

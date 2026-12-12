@@ -146,6 +146,7 @@ impl Screen {
     pub fn draw(&mut self, app: &mut App, history: &History) -> bool {
         let done = self.terminal.draw(|f| app.draw(f, history)).unwrap_or_else(never);
         let look = Look {
+            fg: app.theme.text_rgb(),
             opacity: alpha_of(app.settings.window_opacity),
             coretext: self.fonts.coretext,
             ..Look::on(app.theme.bg_rgb())

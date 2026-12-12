@@ -24,6 +24,7 @@ pub mod term;
 #[cfg(test)]
 mod testkit;
 pub mod theme;
+pub mod themes;
 #[cfg(unix)]
 pub mod tui;
 
@@ -42,16 +43,21 @@ pub struct Args {
     pub transparency: Option<u32>,
     /// `--blur <0-10>`: of what shows through the window, set and saved
     pub blur: Option<u32>,
+    /// `--theme <name>`: set and saved
+    pub theme: Option<String>,
 }
 
 /// `--help` text.
 pub const HELP: &str = "\
-usage: loadout [--gui] [--page <slug>] [--demo[=still]] [--transparency <%>] [--blur <0-10>]
+usage: loadout [--gui] [--page <slug>] [--theme <name>] [--demo[=still]] [--transparency <%>]
+               [--blur <0-10>]
        loadout --dump [--demo]
 
   --gui            open the native window instead of the terminal UI (the default
                    without a terminal on stdin, and on Windows)
   --page <slug>    start page: summary, processes, performance, settings
+  --theme <name>   phosphor, synthwave, glacier or a theme file's name (saved);
+                   theme files: <config dir>/loadout/themes/<name>.toml
   --transparency <%>
                    window transparency in percent, 0 to 70 (GUI; saved)
   --blur <0-10>    blur of what shows through the window, 0 = none (GUI; saved)
@@ -64,7 +70,7 @@ usage: loadout [--gui] [--page <slug>] [--demo[=still]] [--transparency <%>] [--
 ";
 
 impl Args {
-    /// Recognises `--page`, `--transparency` and `--blur` (each `<flag> <value>` or `<flag>=<value>`),
+    /// Recognises `--page`, `--theme`, `--transparency` and `--blur` (each `<flag> <value>` or `<flag>=<value>`),
     /// `--gui`, `--demo[=still]` and `--help`; the first item is the program name.
     pub fn parse(args: impl IntoIterator<Item = String>) -> Self {
         let mut out = Args::default();
@@ -78,6 +84,8 @@ impl Args {
                 out.demo = mode;
             } else if let Some(v) = value("--page", &a, &mut it) {
                 out.page = Some(v);
+            } else if let Some(v) = value("--theme", &a, &mut it) {
+                out.theme = Some(v.to_lowercase());
             } else if let Some(v) = value("--transparency", &a, &mut it) {
                 out.transparency = v.parse().ok();
             } else if let Some(v) = value("--blur", &a, &mut it) {
@@ -148,6 +156,14 @@ mod tests {
         assert_eq!((a.transparency, a.blur), (Some(37), Some(4)));
         let a = parse(&["loadout", "--transparency=20", "--blur", "0"]);
         assert_eq!((a.transparency, a.blur), (Some(20), Some(0)));
+        assert_eq!(
+            parse(&["loadout", "--theme", "Glacier"]).theme.as_deref(),
+            Some("glacier")
+        );
+        assert_eq!(
+            parse(&["loadout", "--theme=synthwave"]).theme.as_deref(),
+            Some("synthwave")
+        );
         let a = parse(&["loadout", "--transparency", "lots", "--blur"]);
         assert_eq!((a.transparency, a.blur), (None, None));
     }

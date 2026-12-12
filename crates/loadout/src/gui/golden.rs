@@ -89,7 +89,7 @@ fn world() -> (EngineFrame, History) {
 
 /// The app on `page` drawn and painted at 110×34 cells, scale 1.
 fn render(page: &str, world: &(EngineFrame, History)) -> (Canvas, Vec<String>) {
-    render_with(page, world, None)
+    render_with(page, world, None, crate::themes::DEFAULT)
 }
 
 /// [`render`] on the GPU with `renderer` when given (the frame read back from it).
@@ -97,6 +97,7 @@ fn render_with(
     page: &str,
     world: &(EngineFrame, History),
     renderer: Option<super::gpu::Renderer>,
+    theme: &str,
 ) -> (Canvas, Vec<String>) {
     let fonts = golden_fonts();
     let m = fonts.metrics(1.0);
@@ -109,8 +110,11 @@ fn render_with(
         screen.use_gpu(r);
     }
     assert_eq!(screen.grid(), (COLS, ROWS));
-    let settings = Settings::default();
-    let bg = crate::theme::Theme::new(settings.tint()).bg_rgb();
+    let settings = Settings {
+        theme: theme.into(),
+        ..Settings::default()
+    };
+    let bg = crate::theme::Theme::for_settings(&settings).bg_rgb();
     let mut app = App::new(settings, caps(&screen.metrics, px, bg), Some(page));
     assert_eq!(app.page().slug(), page);
     app.resize(COLS);
@@ -178,7 +182,7 @@ fn gpu_matches_cpu_on_every_page() {
     let mut renderer = Some(r);
     for page in ["summary", "performance", "processes", "settings"] {
         let (cpu, _) = render(page, &world);
-        let (gpu, _) = render_with(page, &world, renderer.take());
+        let (gpu, _) = render_with(page, &world, renderer.take(), crate::themes::DEFAULT);
         assert_same(page, &gpu, &cpu);
         renderer = Some(test_renderer());
     }
@@ -196,7 +200,7 @@ fn a_lost_gpu_device_falls_back_to_the_cpu_painter() {
     let mut screen = Screen::new(fonts, 1.0, px);
     screen.use_gpu(test_renderer());
     let settings = Settings::default();
-    let bg = crate::theme::Theme::new(settings.tint()).bg_rgb();
+    let bg = crate::theme::Theme::for_settings(&settings).bg_rgb();
     let mut app = App::new(settings, caps(&screen.metrics, px, bg), Some("summary"));
     app.resize(COLS);
     app.on_frame(world.0.clone());
@@ -237,7 +241,7 @@ fn gpu_scrolls_graphs_as_the_cpu_does() {
             graph_scroll: crate::settings::GraphScroll::Smooth,
             ..Settings::default()
         };
-        let bg = crate::theme::Theme::new(settings.tint()).bg_rgb();
+        let bg = crate::theme::Theme::for_settings(&settings).bg_rgb();
         let mut app = App::new(settings, caps(&screen.metrics, px, bg), Some("performance"));
         app.resize(COLS);
         let t0 = prev.0.snapshot.timestamp_ns;
@@ -361,11 +365,20 @@ fn compare(actual: &[u8], expected: &[u8], width: u32) -> (usize, u8, Option<Bou
 }
 
 fn check(page: &str, world: &(EngineFrame, History), must_show: &[&str]) {
-    let (canvas, rows) = render(page, world);
+    check_themed(page, crate::themes::DEFAULT, world, must_show);
+}
+
+/// [`check`] in `theme`; the golden is `<page>.png` for the default theme, else `<page>-<theme>.png`.
+fn check_themed(page: &str, theme: &str, world: &(EngineFrame, History), must_show: &[&str]) {
+    let (canvas, rows) = render_with(page, world, None, theme);
     let text = rows.join("\n");
     for s in must_show {
         assert!(text.contains(s), "{page}: {s:?} missing from\n{text}");
     }
+    let page = &match theme {
+        crate::themes::DEFAULT => page.to_string(),
+        t => format!("{page}-{t}"),
+    };
     let path = golden_dir().join(format!("{page}.png"));
     if std::env::var_os("LOADOUT_BLESS").is_some_and(|v| v == "1") {
         std::fs::create_dir_all(golden_dir()).unwrap();
@@ -404,6 +417,15 @@ fn golden_pages() {
     check("performance", &world, &["PERFORMANCE"]);
     check("processes", &world, &["PROCESSES", "firefox"]);
     check("settings", &world, &["SETTINGS"]);
+}
+
+#[test]
+fn golden_themes() {
+    let world = world();
+    for theme in ["synthwave", "glacier"] {
+        check_themed("summary", theme, &world, &["SUMMARY"]);
+        check_themed("performance", theme, &world, &["PERFORMANCE"]);
+    }
 }
 
 #[test]

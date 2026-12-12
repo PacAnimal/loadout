@@ -102,15 +102,17 @@ pub fn write_effects(out: &mut String, effects: &[Effect], caps: &Caps) {
 pub fn run(args: crate::Args) -> io::Result<()> {
     // `--demo` runs on defaults: the settings file is neither read nor written
     let path = crate::settings::default_path().filter(|_| !crate::demo::active());
-    let loaded = path.as_deref().map(Settings::load).unwrap_or_default();
-    let session = match crate::term::setup(Theme::new(loaded.settings.tint()).bg_rgb()) {
+    let mut loaded = path.as_deref().map(Settings::load).unwrap_or_default();
+    let themed = crate::settings::apply_theme_arg(&mut loaded, args.theme.as_deref());
+    let theme = Theme::for_settings(&loaded.settings);
+    let session = match crate::term::setup(theme.bg_rgb(), theme.text_rgb()) {
         Ok(s) => s,
         Err(e) => {
             crate::term::restore();
             return Err(e);
         }
     };
-    let result = run_session(args, loaded, path, session);
+    let result = run_session(args, loaded, path, session, themed);
     crate::term::restore();
     result
 }
@@ -120,6 +122,7 @@ fn run_session(
     loaded: crate::settings::Loaded,
     path: Option<PathBuf>,
     term: crate::term::Session,
+    themed: bool,
 ) -> io::Result<()> {
     use ratatui::Terminal;
     use ratatui::backend::CrosstermBackend;
@@ -128,11 +131,12 @@ fn run_session(
     if let Some(ws) = crate::term::winsize() {
         caps.apply_winsize(ws);
     }
+    let notice = crate::settings::first_notice(&loaded);
     let mut settings = loaded.settings;
-    let overridden = settings.apply_window_overrides(args.transparency, args.blur);
+    let overridden = settings.apply_window_overrides(args.transparency, args.blur) | themed;
     let mut app = App::new(settings, caps.clone(), args.page.as_deref());
     app.settings_path = path;
-    app.notice = loaded.errors.first().cloned();
+    app.notice = notice;
     if overridden {
         app.save();
     }
@@ -157,12 +161,19 @@ fn run_session(
     app.resize(size.0);
     let mut dirty = true;
 
+    let mut colors = (app.theme.bg_rgb(), app.theme.text_rgb());
     while !app.quit && !crate::term::terminate_requested() {
         if dirty {
             app.now_ns = session.now_ns();
             let backend = terminal.backend_mut();
             if app.caps.sync_output {
                 backend.write_all(loadout_kitty::term::SYNC_BEGIN.as_bytes())?;
+            }
+            // a new theme or tint moves the terminal's default colours with it
+            let now = (app.theme.bg_rgb(), app.theme.text_rgb());
+            if now != colors {
+                colors = now;
+                backend.write_all(crate::term::theme_colors(&app.caps, now.0, now.1).as_bytes())?;
             }
             {
                 let history = session.history();

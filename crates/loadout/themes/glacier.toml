@@ -1,0 +1,18 @@
+# Glacier: ice blue on deep navy, teal second lines.
+name = "Glacier"
+
+[colors]
+base = "#08141f"
+shadow = "#050d15"
+deep = "#0a1826"
+ramp = ["#0f3247", "#164661", "#1e5d7e", "#29789e", "#3a96bf", "#5ab4dc"]
+sun_top = "#e6f7ff"
+sun_bottom = "#2a6f9a"
+title_top = "#f2fbff"
+title_light = "#bfe6f7"
+title_bottom = "#3f8fb8"
+glow = "#9ad8f2"
+ridge = "#7fe0d0"
+caption = "#5f8aa3"
+bracket = "#24475e"
+text = "#9cc9de"

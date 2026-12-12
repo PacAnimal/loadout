@@ -112,7 +112,7 @@ pub fn derive_options(s: &Settings) -> DeriveOptions {
 
 /// the app theme; paints its base bg explicitly when the terminal can't take it via osc 11
 fn theme_for(settings: &Settings, caps: &Caps) -> Theme {
-    Theme::new(settings.tint()).with_explicit_bg(caps.default_bg.is_none())
+    Theme::for_settings(settings).with_explicit_bg(caps.default_bg.is_none())
 }
 
 impl App {
@@ -276,7 +276,7 @@ impl App {
         if s == old {
             return;
         }
-        if s.display_mode != old.display_mode {
+        if s.display_mode != old.display_mode || s.theme != old.theme {
             self.theme = theme_for(s, &self.caps);
         }
         if s.visual_frame_rate != old.visual_frame_rate {
@@ -331,6 +331,7 @@ impl App {
                     .unwrap_or(0);
                 self.settings.display_mode = DISPLAY_MODES[(i + 1) % DISPLAY_MODES.len()].into();
             }
+            Action::Theme => self.settings.theme = crate::settings::step_theme(&self.settings.theme, 1),
             Action::ToggleSidebar => self.settings.sidebar_visible = !self.settings.sidebar_visible,
             Action::ToggleStatusBar => self.settings.status_bar_visible = !self.settings.status_bar_visible,
             Action::Help => {
@@ -1281,6 +1282,20 @@ mod tests {
         assert_eq!(a.settings.update_speed, UpdateSpeed::High);
         a.on_event(key('t'));
         assert_eq!(a.settings.display_mode, "mono");
+        // the first row is the theme
+        a.on_event(code(KeyCode::Right));
+        assert_eq!(a.settings.theme, "synthwave");
+        a.on_event(code(KeyCode::Left));
+        assert_eq!(a.settings.theme, "phosphor");
+        a.on_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('t'),
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::NONE
+            },
+        )));
+        assert_eq!(a.settings.theme, "synthwave");
+        a.on_event(code(KeyCode::Down));
         a.on_event(code(KeyCode::Right));
         assert_eq!(a.settings.display_mode, "green");
         a.on_event(code(KeyCode::Down));

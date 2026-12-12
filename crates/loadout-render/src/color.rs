@@ -317,6 +317,80 @@ pub fn skin_positional(i: usize, n: usize) -> Rgba {
 /// terminal background instead of an opaque box.
 pub const GROUND_ALPHA: f32 = 0.5;
 
+/// A theme's colours by role, as a theme file gives them. The first group is required (a theme
+/// file inherits what it leaves out from another theme); each drawing role in the second group is
+/// picked from the first when `None` ([`Palette::from_roles`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThemeRoles {
+    pub base: Rgba,
+    pub shadow: Rgba,
+    pub deep: Rgba,
+    pub ramp: [Rgba; 6],
+    pub sun_top: Rgba,
+    pub sun_bottom: Rgba,
+    pub title_top: Rgba,
+    pub title_light: Rgba,
+    pub title_bottom: Rgba,
+    pub glow: Rgba,
+    pub ridge: Rgba,
+    pub caption: Rgba,
+    pub bracket: Rgba,
+    pub text: Rgba,
+
+    pub graph_bg: Option<Rgba>,
+    pub grid: Option<Rgba>,
+    pub frame: Option<Rgba>,
+    pub series: Option<[Rgba; 3]>,
+    pub series_glow: Option<[Rgba; 3]>,
+    pub marker_fill: Option<Rgba>,
+    pub marker_outline: Option<Rgba>,
+    pub meter_lit_start: Option<Rgba>,
+    pub meter_lit_end: Option<Rgba>,
+    /// Unlit meter segments; when `None` they follow the lit colour (19 % rule).
+    pub meter_ghost: Option<Rgba>,
+    pub meter_bg: Option<Rgba>,
+}
+
+impl ThemeRoles {
+    /// The amber phosphor theme's roles.
+    pub fn phosphor() -> Self {
+        Self {
+            base: Rgba::hex(0x280d05),
+            shadow: Rgba::hex(0x1c0803),
+            deep: Rgba::hex(0x2a0a03),
+            ramp: [
+                Rgba::hex(0x5a1e0a),
+                Rgba::hex(0x7a2c10),
+                Rgba::hex(0x9a3c16),
+                Rgba::hex(0xba501c),
+                Rgba::hex(0xd26a2a),
+                Rgba::hex(0xe8823f),
+            ],
+            sun_top: Rgba::hex(0xf8cc98),
+            sun_bottom: Rgba::hex(0xa8401a),
+            title_top: Rgba::hex(0xffe0b8),
+            title_light: Rgba::hex(0xf5b888),
+            title_bottom: Rgba::hex(0xc8501c),
+            glow: Rgba::hex(0xf0a167),
+            ridge: Rgba::hex(0xe0905c),
+            caption: Rgba::hex(0xa0603a),
+            bracket: Rgba::hex(0x7a4020),
+            text: Rgba::hex(0xe89b64),
+            graph_bg: None,
+            grid: None,
+            frame: None,
+            series: None,
+            series_glow: None,
+            marker_fill: None,
+            marker_outline: None,
+            meter_lit_start: None,
+            meter_lit_end: None,
+            meter_ghost: None,
+            meter_bg: None,
+        }
+    }
+}
+
 /// Theme supplied by the caller; every drawing function takes its colours from here.
 ///
 /// The raw theme colours (`base` … `bracket`) are the app theme's roles: the TUI draws panels,
@@ -346,6 +420,8 @@ pub struct Palette {
     pub caption: Rgba,
     /// Borders and brackets.
     pub bracket: Rgba,
+    /// Default text: the terminal's default foreground under the TUI, and the window's.
+    pub text: Rgba,
 
     /// Graph background; images paint it at [`GROUND_ALPHA`].
     pub graph_bg: Rgba,
@@ -377,50 +453,43 @@ pub struct Palette {
 }
 
 impl Palette {
-    /// The "amber phosphor" theme.
+    /// The "amber phosphor" theme, the default.
     pub fn phosphor() -> Self {
-        let ramp = [
-            Rgba::hex(0x5a1e0a),
-            Rgba::hex(0x7a2c10),
-            Rgba::hex(0x9a3c16),
-            Rgba::hex(0xba501c),
-            Rgba::hex(0xd26a2a),
-            Rgba::hex(0xe8823f),
-        ];
-        let base = Rgba::hex(0x280d05);
-        let caption = Rgba::hex(0xa0603a);
-        let glow = Rgba::hex(0xf0a167);
-        let ridge = Rgba::hex(0xe0905c);
-        let sun_top = Rgba::hex(0xf8cc98);
-        let sun_bottom = Rgba::hex(0xa8401a);
-        let title_top = Rgba::hex(0xffe0b8);
+        Self::from_roles(&ThemeRoles::phosphor())
+    }
+
+    /// The palette of a theme: its roles as given, and each drawing role it leaves out picked from
+    /// them as the phosphor theme picks it.
+    pub fn from_roles(t: &ThemeRoles) -> Self {
+        let ramp = t.ramp;
         Self {
-            base,
-            shadow: Rgba::hex(0x1c0803),
-            deep: Rgba::hex(0x2a0a03),
+            base: t.base,
+            shadow: t.shadow,
+            deep: t.deep,
             ramp,
-            sun_top,
-            sun_bottom,
-            title_top,
-            title_light: Rgba::hex(0xf5b888),
-            title_bottom: Rgba::hex(0xc8501c),
-            glow,
-            ridge,
-            caption,
-            bracket: Rgba::hex(0x7a4020),
-            graph_bg: base,
-            grid: caption.with_alpha(0.22),
-            frame: Rgba::hex(0x7a4020),
-            series: [ramp[4], ridge, sun_bottom],
-            series_glow: [glow, ramp[2], sun_bottom],
-            marker_fill: title_top,
-            marker_outline: Rgba::hex(0x1c0803),
-            meter_lit_start: ramp[2],
-            meter_lit_end: sun_top,
-            meter_ghost: ramp[0].with_alpha(0.35),
-            meter_bg: base,
+            sun_top: t.sun_top,
+            sun_bottom: t.sun_bottom,
+            title_top: t.title_top,
+            title_light: t.title_light,
+            title_bottom: t.title_bottom,
+            glow: t.glow,
+            ridge: t.ridge,
+            caption: t.caption,
+            bracket: t.bracket,
+            text: t.text,
+            graph_bg: t.graph_bg.unwrap_or(t.base),
+            grid: t.grid.unwrap_or(t.caption.with_alpha(0.22)),
+            frame: t.frame.unwrap_or(t.bracket),
+            series: t.series.unwrap_or([ramp[4], t.ridge, t.sun_bottom]),
+            series_glow: t.series_glow.unwrap_or([t.glow, ramp[2], t.sun_bottom]),
+            marker_fill: t.marker_fill.unwrap_or(t.title_top),
+            marker_outline: t.marker_outline.unwrap_or(t.shadow),
+            meter_lit_start: t.meter_lit_start.unwrap_or(ramp[2]),
+            meter_lit_end: t.meter_lit_end.unwrap_or(t.sun_top),
+            meter_ghost: t.meter_ghost.unwrap_or(ramp[0].with_alpha(0.35)),
+            meter_bg: t.meter_bg.unwrap_or(t.base),
             high_contrast: false,
-            meter_ghost_override: false,
+            meter_ghost_override: t.meter_ghost.is_some(),
             tint: DisplayTint::Color,
         }
     }
@@ -473,6 +542,7 @@ impl Palette {
             &mut p.ridge,
             &mut p.caption,
             &mut p.bracket,
+            &mut p.text,
             &mut p.grid,
             &mut p.frame,
             &mut p.marker_fill,
