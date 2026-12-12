@@ -40,7 +40,7 @@ header() { sed -n "s/^$1: //p" "$DUMP" 2>/dev/null | head -n 1; }
 rows() { awk 'h && /^[a-z]+: / { next } { h = 0; print }' h=1 "$DUMP"; }
 row_text() { rows | grep -F 'Window transparency'; }
 shows() { [[ "$(row_text)" == *"‹ $1 ›"* ]]; }
-bounds() { read -r _ WX WY WW WH _ < <("$WORK/windows" "$GUI_PID" | head -n 1) && [ -n "${WH:-}" ]; }
+bounds() { read -r _ WX WY _ WH _ < <("$WORK/windows" "$GUI_PID" | head -n 1) && [ -n "${WH:-}" ]; }
 wait_for "the Settings page shows 'Window transparency (GUI) ‹ 15 % ›'" 30 shows '15 %'
 wait_for "loadout's window is on screen" 15 bounds
 

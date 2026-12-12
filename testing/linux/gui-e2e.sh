@@ -139,6 +139,7 @@ echo "   renderer: $(header renderer)"
 wait_for "loadout's window is mapped and focused" 20 gui_window
 # windowBlur is offered exactly where the compositor can blur for a client: KWin's or the ext background effect
 # protocol among the probe's Wayland globals, KWin's blur property on the root window on X11 (its announcement)
+# shellcheck disable=SC2119 # no prefix: xprop runs here
 blur_offered() { if wayland; then blur_offered_wayland "$WORK/wayland-debug.log"; else blur_offered_x11; fi; }
 if blur_offered; then BLUR_WANT='available, level 0, shown 0'; else BLUR_WANT=unavailable; fi
 blur_is() { [ "$(header blur)" = "$BLUR_WANT" ]; }
@@ -239,8 +240,9 @@ check "cell grid known from the size line" cells
 # arrow GLYPH — a click in the middle of GLYPH's cell on the Window transparency row
 arrow() {
 	local row col
-	row="$(row_of 'Window transparency')" && col="$(col_of "$row" "$1")" ||
+	if ! row="$(row_of 'Window transparency')" || ! col="$(col_of "$row" "$1")"; then
 		fail "no $1 on the Window transparency row"
+	fi
 	view_click "$((CELL_X + col * CELL_W + CELL_W / 2))" "$((CELL_Y + row * CELL_H + CELL_H / 2))"
 }
 arrow '‹'

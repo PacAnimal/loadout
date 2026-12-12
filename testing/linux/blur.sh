@@ -79,8 +79,11 @@ run() {
 	wait_for "$client blur $blur: loadout's window is mapped" 20 mapped "$pid"
 	if [ "$DESKTOP" = hyprland ]; then
 		# Hyprland tiles a new window beside the pattern: float it over the pattern instead
-		H dispatch setfloating "pid:$pid" >/dev/null && H dispatch resizewindowpixel exact 1280 800,"pid:$pid" >/dev/null &&
-			H dispatch movewindowpixel exact 160 100,"pid:$pid" >/dev/null || fail "could not float loadout on Hyprland"
+		if ! { H dispatch setfloating "pid:$pid" >/dev/null &&
+			H dispatch resizewindowpixel exact 1280 800,"pid:$pid" >/dev/null &&
+			H dispatch movewindowpixel exact 160 100,"pid:$pid" >/dev/null; }; then
+			fail "could not float loadout on Hyprland"
+		fi
 		at() { mapped "$pid" && [ "$VIEW_X" = 160 ] && [ "$VIEW_Y" = 100 ] && [ "$VIEW_W" = 1280 ]; }
 		wait_for "$client blur $blur: loadout floats over the pattern at 160,100" 15 at
 	fi
