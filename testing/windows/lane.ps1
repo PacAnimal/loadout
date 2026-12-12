@@ -1,5 +1,5 @@
 # The Windows lane's steps, run ON the Windows box (PowerShell 7, as SYSTEM) from the synced tree.
-# run-tests.sh syncs the tree and starts this; it is not meant to be run from the Mac.
+# run-tests.sh syncs the tree and starts this; it is not meant to be run by hand.
 #   pwsh -File testing/windows/lane.ps1
 $ErrorActionPreference = 'Stop'
 Set-Location (Join-Path $PSScriptRoot '..\..')

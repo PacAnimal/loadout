@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # loadout test runner — four lanes.
 #
-#   - mac   → natively on this Mac: cargo fmt --check, clippy -D warnings, cargo test. On any other host
-#             it is a clean skip, because that host never claimed to be a Mac.
+#   - mac   → on a Mac: cargo fmt --check, clippy -D warnings, cargo test, then the kitty/GUI parity, blur and
+#             Settings click tests. On a Mac it runs natively. On any other host it runs on the Mac named by
+#             $LOADOUT_MAC_TEST_HOST over ssh (see mac_remote below); unset is a clean skip, set but
+#             unreachable is a FAILURE.
 #   - linux → inside the Debian image built from testing/linux (same cache volumes as testing/linux/cargo.sh):
 #             clippy -D warnings, cargo test, cargo build -p loadout, then eight e2e sub-steps, each with its
 #             own verdict line, all run even if one fails: kitty-<desktop> (testing/linux/e2e.sh: the TUI in kitty)
@@ -13,7 +15,7 @@
 #             A desktop that cannot start fails its sub-step. Screenshots and dumps land in
 #             test-output/<UTC timestamp>-linux/<kitty|gui>/<x11|sway|kwin|gnome>/.
 #             No docker is a FAILURE, not a skip: this lane is claimed by default.
-#   - hyprland → on this (arm64) Mac: testing/vm/hyprland.sh boots an Ubuntu arm64 VM (QEMU + Hypervisor.framework,
+#   - hyprland → on an arm64 Mac (this one, or $LOADOUT_MAC_TEST_HOST as for mac): testing/vm/hyprland.sh boots an Ubuntu arm64 VM (QEMU + Hypervisor.framework,
 #             virtio GPU as the KMS device Hyprland needs) and runs testing/linux/gui-e2e.sh hyprland there:
 #             `loadout --gui` as a native Wayland client of Hyprland, driven by wtype, hyprctl, wlrctl, screenshots by
 #             grim, all in
@@ -37,9 +39,9 @@
 #
 # Usage:
 #   ./run-tests.sh          # default: mac, linux, hyprland, then windows (each runs even if an earlier one fails)
-#   ./run-tests.sh mac      # only the Mac-native run
+#   ./run-tests.sh mac      # only the Mac run (here, or on $LOADOUT_MAC_TEST_HOST)
 #   ./run-tests.sh linux    # only the container lane (unit tests + kitty and gui e2e on x11, sway, kwin, gnome)
-#   ./run-tests.sh hyprland # only the Hyprland VM lane (gui e2e on Hyprland, arm64 Mac host)
+#   ./run-tests.sh hyprland # only the Hyprland VM lane (gui e2e on Hyprland, arm64 Mac, here or remote)
 #   ./run-tests.sh windows  # only the Windows box lane (sync, then clippy, tests, build, --dump, gui smoke there)
 set -euo pipefail
 
@@ -130,10 +132,68 @@ run_lane() {
 	echo "── $name: passed ──"
 }
 
+MAC_HOST="${LOADOUT_MAC_TEST_HOST:-}"
+MAC_DIR="${LOADOUT_MAC_TEST_PATH:-.cache/loadout-test}"   # on the Mac, under the ssh user's home
+
+# mac_remote LANE — runs `./run-tests.sh LANE` on $MAC_HOST in a copy of this tree, and prints its log.
+# The copy is $MAC_DIR/src: tracked and new files, never anything ignored. Its target/ and test-output/ stay
+# between runs; everything else is replaced, so a file deleted here is gone there too.
+# The mac lane captures windows with screencapture, which needs the Screen Recording permission. An ssh
+# session does not have it, so the mac lane runs in a new kitty window on the Mac's desktop (kitty has the
+# permission) and this side waits for its exit code. The hyprland lane needs no screen and runs over ssh.
+mac_remote() {
+	local lane="$1" ssh=(ssh -o BatchMode=yes -o ConnectTimeout=10 "$MAC_HOST")
+	if ! "${ssh[@]}" 'test "$(uname -s)" = Darwin' 2>/dev/null; then
+		echo "   LOADOUT_MAC_TEST_HOST names '$MAC_HOST', which is not reachable over ssh or is not a Mac." >&2
+		return 1
+	fi
+	echo "   synced to $MAC_HOST:$MAC_DIR/src"
+	git ls-files -z --cached --others --exclude-standard |
+		while IFS= read -r -d '' f; do [ ! -e "$f" ] || printf '%s\0' "$f"; done |
+		tar cf - --null -T - |
+		"${ssh[@]}" "mkdir -p $MAC_DIR/src && cd $MAC_DIR/src &&
+			find . -mindepth 1 -maxdepth 1 ! -name target ! -name test-output -exec rm -rf {} + &&
+			tar xmf -" || return 1
+	if [ "$lane" = hyprland ]; then
+		# a login shell: Homebrew's PATH (cargo, qemu)
+		"${ssh[@]}" "zsh -lc 'cd $MAC_DIR/src && ./run-tests.sh hyprland'"
+		return
+	fi
+	local stamp rc
+	stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+	"${ssh[@]}" "rm -f $MAC_DIR/$lane.rc && open -na /Applications/kitty.app --args zsh -lc \
+		'cd ~/$MAC_DIR/src && ./run-tests.sh $lane > ~/$MAC_DIR/$lane.log 2>&1; echo \$? > ~/$MAC_DIR/$lane.rc'" ||
+		return 1
+	local deadline=$((SECONDS + 3600))
+	until rc="$("${ssh[@]}" "cat $MAC_DIR/$lane.rc 2>/dev/null")" && [ -n "$rc" ]; do
+		if [ "$SECONDS" -ge "$deadline" ]; then
+			echo "   the $lane lane on $MAC_HOST did not finish in 60 min" >&2
+			return 1
+		fi
+		sleep 10
+	done
+	"${ssh[@]}" "cat $MAC_DIR/$lane.log"
+	# artifacts of this run (directories named <UTC stamp>-mac, from this run's stamp on) come back to test-output/
+	local dirs
+	dirs="$("${ssh[@]}" "ls $MAC_DIR/src/test-output 2>/dev/null" | awk -v s="$stamp" '/-mac$/ && $0 >= s' | tr '\n' ' ')"
+	if [ -n "$dirs" ]; then
+		mkdir -p test-output
+		"${ssh[@]}" "cd $MAC_DIR/src/test-output && tar cf - $dirs" | tar xf - -C test-output &&
+			echo "   artifacts: test-output/ ($dirs)"
+	fi
+	echo "   ran on $MAC_HOST in kitty (started $stamp)"
+	return "$rc"
+}
+
 run_mac() {
 	if [ "$(uname -s)" != Darwin ]; then
-		echo "── Mac-native checks: skipped (this host is $(uname -s), not macOS) ──"
-		return "$LANE_SKIPPED"
+		if [ -z "$MAC_HOST" ]; then
+			echo "── Mac checks: skipped (this host is $(uname -s), and no LOADOUT_MAC_TEST_HOST) ──"
+			return "$LANE_SKIPPED"
+		fi
+		echo "── Mac checks on $MAC_HOST (fmt, clippy, test, kitty/gui parity, blur, settings clicks) ──"
+		mac_remote mac
+		return
 	fi
 	echo "── Mac-native checks (fmt, clippy, test, kitty/gui parity, blur, settings clicks) ──"
 	cargo fmt --all --check || return 1
@@ -205,6 +265,11 @@ run_linux() {
 
 # the VM script exits 2 when it could not run (no image, no boot): a failure here, since the host can run it
 run_hyprland() {
+	if [ "$(uname -s)" != Darwin ] && [ -n "$MAC_HOST" ]; then
+		echo "── Hyprland VM on $MAC_HOST ──"
+		mac_remote hyprland
+		return
+	fi
 	if [ "$(uname -s)" != Darwin ] || [ "$(uname -m)" != arm64 ]; then
 		echo "── Hyprland VM: skipped ($(uname -s) $(uname -m) is not an arm64 Mac: the aarch64 guest needs hvf) ──"
 		return "$LANE_SKIPPED"
@@ -300,7 +365,7 @@ win_checks() {
 }
 
 # loadout.exe in the desktop user's interactive session (testing/windows/gui-smoke.ps1), which the ssh session
-# (SYSTEM, session 0, no desktop) cannot reach. The dump, stderr and canvas.png come back to the Mac whether
+# (SYSTEM, session 0, no desktop) cannot reach. The dump, stderr and canvas.png come back to this host whether
 # or not it passed, since a failure is when they are wanted
 # The GUI runs need the desktop user's session on the box's console, unlocked: only there does Windows draw
 # blur (a Remote Desktop session has transparency effects off), and gui-smoke.ps1 moves it there with tscon,
